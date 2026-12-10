@@ -33,7 +33,6 @@ extern struct uae_prefs currprefs;
 /*static*/ extern int baseclock;
 
 // from custom.cpp
-/*static*/ extern struct color_entry current_colors;
 extern uae_u8 *save_custom(size_t *len, uae_u8 *dstptr, int full);
 extern int debug_safe_addr(uaecptr addr, int size);
 
@@ -202,6 +201,7 @@ namespace barto_gdbserver {
 	std::string profile_outname;
 	int profile_num_frames{};
 	int profile_frame_count{};
+	int profile_dma_start{ -1 }; // DMA ring position when this frame's profile began
 	std::unique_ptr<cpu_profiler_unwind[]> profile_unwind{};
 
 	enum class state {
@@ -778,6 +778,8 @@ namespace barto_gdbserver {
 													continue;
 												bpn.value1 = adr;
 												bpn.type = BREAKPOINT_REG_PC;
+												bpn.chain = -1; // WinUAE 6 chains breakpoints: -1 = none (0 would chain slot 0 to itself)
+												bpn.cnt = 0;
 												bpn.oper = BREAKPOINT_CMP_EQUAL;
 												bpn.enabled = 1;
 												trace_mode = 0;
@@ -1021,6 +1023,8 @@ start_profile:
 
 			// store custom registers
 			profile_custom_regs = save_custom(&profile_custom_regs_size, nullptr, TRUE);
+			if(profile_custom_regs && profile_custom_regs_size >= 4)
+				profile_custom_regs[2] &= ~1; // WinUAE 6 ORs 0x100 into the chipset mask; the analyzer reads any bit as ECS
 			profile_custom_agacolors = save_custom_agacolors(&profile_custom_agacolors_size, nullptr);
 
 			// reset idle
@@ -1031,7 +1035,9 @@ start_profile:
 
 			// start profiler
 			start_cpu_profiler(baseText, baseText + sizeText, profile_unwind.get());
+			record_dma_reset(1); // allocates the DMA ring and sets debug_dma
 			debug_dma = 1;
+			profile_dma_start = barto_dma_record_position();
 			profile_start_cycles = static_cast<uae_u32>(get_cycles() / cpucycleunit);
 			//barto_log("GDBSERVER: Start CPU Profiler @ %u cycles\n", get_cycles() / cpucycleunit);
 			debugger_state = state::profiling;
@@ -1044,15 +1050,9 @@ start_profile:
 			//barto_log("GDBSERVER: Stop CPU Profiler @ %u cycles => %u cycles\n", profile_end_cycles, profile_end_cycles - profile_start_cycles);
 
 			// process dma records
-			static constexpr int NR_DMA_REC_HPOS_IN = 256, NR_DMA_REC_VPOS_IN = 1000;
 			static constexpr int NR_DMA_REC_HPOS_OUT = 227, NR_DMA_REC_VPOS_OUT = 313;
-			auto dma_in = get_dma_records();
-			auto dma_out = std::make_unique<dma_rec[]>(NR_DMA_REC_HPOS_OUT * NR_DMA_REC_VPOS_OUT);
-			for(size_t y = 0; y < NR_DMA_REC_VPOS_OUT; y++) {
-				for(size_t x = 0; x < NR_DMA_REC_HPOS_OUT; x++) {
-					dma_out[y * NR_DMA_REC_HPOS_OUT + x] = dma_in[y * NR_DMA_REC_HPOS_IN + x];
-				}
-			}
+			auto dma_out = std::make_unique<barto_profile_dma_rec[]>(NR_DMA_REC_HPOS_OUT * NR_DMA_REC_VPOS_OUT);
+			barto_dma_records_since(profile_dma_start, dma_out.get(), NR_DMA_REC_HPOS_OUT, NR_DMA_REC_VPOS_OUT);
 
 			int profile_cycles = profile_end_cycles - profile_start_cycles;
 
@@ -1089,11 +1089,11 @@ start_profile:
 			profile_custom_agacolors = nullptr;
 
 			// DMA
-			int dmarec_size = sizeof(dma_rec);
+			int dmarec_size = sizeof(barto_profile_dma_rec);
 			int dmarec_count = NR_DMA_REC_HPOS_OUT * NR_DMA_REC_VPOS_OUT;
 			fwrite(&dmarec_size, sizeof(int), 1, profile_outfile);
 			fwrite(&dmarec_count, sizeof(int), 1, profile_outfile);
-			fwrite(dma_out.get(), sizeof(dma_rec), NR_DMA_REC_HPOS_OUT * NR_DMA_REC_VPOS_OUT, profile_outfile);
+			fwrite(dma_out.get(), sizeof(barto_profile_dma_rec), NR_DMA_REC_HPOS_OUT * NR_DMA_REC_VPOS_OUT, profile_outfile);
 
 			// resources
 			int resource_size = sizeof(barto_debug_resource);
@@ -1254,6 +1254,8 @@ start_profile:
 						continue;
 					bpn.value1 = KPutCharX;
 					bpn.type = BREAKPOINT_REG_PC;
+					bpn.chain = -1; // WinUAE 6 chains breakpoints: -1 = none (0 would chain slot 0 to itself)
+					bpn.cnt = 0;
 					bpn.oper = BREAKPOINT_CMP_EQUAL;
 					bpn.enabled = 1;
 					barto_log("GDBSERVER: Breakpoint for KPutCharX at 0x%x installed\n", bpn.value1);
@@ -1267,6 +1269,8 @@ start_profile:
 						continue;
 					bpn.value1 = Trap7;
 					bpn.type = BREAKPOINT_REG_PC;
+					bpn.chain = -1; // WinUAE 6 chains breakpoints: -1 = none (0 would chain slot 0 to itself)
+					bpn.cnt = 0;
 					bpn.oper = BREAKPOINT_CMP_EQUAL;
 					bpn.enabled = 1;
 					barto_log("GDBSERVER: Breakpoint for TRAP#7 at 0x%x installed\n", bpn.value1);
@@ -1279,6 +1283,8 @@ start_profile:
 						continue;
 					bpn.value1 = AddressError;
 					bpn.type = BREAKPOINT_REG_PC;
+					bpn.chain = -1; // WinUAE 6 chains breakpoints: -1 = none (0 would chain slot 0 to itself)
+					bpn.cnt = 0;
 					bpn.oper = BREAKPOINT_CMP_EQUAL;
 					bpn.enabled = 1;
 					barto_log("GDBSERVER: Breakpoint for AddressError at 0x%x installed\n", bpn.value1);
@@ -1291,6 +1297,8 @@ start_profile:
 						continue;
 					bpn.value1 = IllegalError;
 					bpn.type = BREAKPOINT_REG_PC;
+					bpn.chain = -1; // WinUAE 6 chains breakpoints: -1 = none (0 would chain slot 0 to itself)
+					bpn.cnt = 0;
 					bpn.oper = BREAKPOINT_CMP_EQUAL;
 					bpn.enabled = 1;
 					barto_log("GDBSERVER: Breakpoint for IllegalError at 0x%x installed\n", bpn.value1);

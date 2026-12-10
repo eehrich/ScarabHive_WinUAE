@@ -13,28 +13,18 @@
 
 #ifdef WINDDK
 
-#include "traps.h"
-#include "memory.h"
 #include "threaddep/thread.h"
 #include "blkdev.h"
 #include "scsidev.h"
 #include "gui.h"
-#ifdef RETROPLATFORM
-#include "rp.h"
-#endif
 
-#include <stddef.h>
-
-#include <devioctl.h>
-#include <ntddstor.h>
 #include <winioctl.h>
-#include <initguid.h>   // Guid definition
 #include <devguid.h>    // Device guids
 #include <setupapi.h>   // for SetupDiXxx functions.
 #include <ntddscsi.h>
-#include <mmsystem.h>
 
 #include "cda_play.h"
+#include "od-generic/blkdev_ioctl_common.h"
 
 #define INQUIRY_SIZE 36
 
@@ -73,25 +63,17 @@ static int unittable[MAX_TOTAL_SCSI_DEVICES];
 static int total_devices;
 static int bus_open;
 
-static int getunitnum (struct dev_info_spti *di)
+static int getunitnum(struct dev_info_spti *device)
 {
-	if (!di)
-		return -1;
-	int idx = addrdiff(di, &dev_info[0]);
-	for (int i = 0; i < MAX_TOTAL_SCSI_DEVICES; i++) {
-		if (unittable[i] - 1 == idx)
-			return i;
-	}
+    if (!device)
 	return -1;
+    return host_cd_unit_number(unittable, MAX_TOTAL_SCSI_DEVICES, (int)(device - &dev_info[0]));
 }
 
 static struct dev_info_spti *unitcheck (int unitnum)
 {
-	if (unitnum < 0 || unitnum >= MAX_TOTAL_SCSI_DEVICES)
-		return NULL;
-	if (unittable[unitnum] <= 0)
-		return NULL;
-	unitnum = unittable[unitnum] - 1;
+	unitnum = host_cd_unit_index(unittable, MAX_TOTAL_SCSI_DEVICES, unitnum);
+	if (unitnum < 0) return NULL;
 //	if (dev_info[unitnum].drvletter == 0)
 //		return NULL;
 	return &dev_info[unitnum];
@@ -970,7 +952,7 @@ static int rescan (void)
 			}
 		}
 	}
-	if (currprefs.win32_uaescsimode == UAESCSI_SPTISCAN) {
+	if (currprefs.host_uaescsimode == UAESCSI_SPTISCAN) {
 		write_log (_T("SCSI adapter enumeration..\n"));
 		scanscsi ();
 		write_log (_T("SCSI adapter enumeration ends\n"));
@@ -982,84 +964,34 @@ static int rescan (void)
 /* pause/unpause CD audio */
 static int ioctl_command_pause(int unitnum, int paused)
 {
-	struct dev_info_spti *di = unitisopen(unitnum);
-	if (!di)
-		return -1;
-	int old = di->cda.cdda_paused;
-	if ((paused && di->cda.cdda_play) || !paused)
-		di->cda.cdda_paused = paused;
-	return old;
+    struct dev_info_spti *device = unitisopen(unitnum);
+    return host_cd_pause(device ? &device->cda : NULL, paused);
 }
 
 
 /* stop CD audio */
 static int ioctl_command_stop(int unitnum)
 {
-	struct dev_info_spti *di = unitisopen(unitnum);
-	if (!di)
-		return 0;
-
-	ciw_cdda_stop(&di->cda);
-
-	return 1;
+    struct dev_info_spti *device = unitisopen(unitnum);
+    return host_cd_stop(device ? &device->cda : NULL);
 }
 
 static uae_u32 ioctl_command_volume(int unitnum, uae_u16 volume_left, uae_u16 volume_right)
 {
-	struct dev_info_spti *di = unitisopen(unitnum);
-	if (!di)
-		return -1;
-	uae_u32 old = (di->cda.cdda_volume[1] << 16) | (di->cda.cdda_volume[0] << 0);
-	di->cda.cdda_volume[0] = volume_left;
-	di->cda.cdda_volume[1] = volume_right;
-	return old;
+    struct dev_info_spti *device = unitisopen(unitnum);
+    return host_cd_volume(device ? &device->cda : NULL, volume_left, volume_right);
 }
 
 /* play CD audio */
-static int ioctl_command_play(int unitnum, int startlsn, int endlsn, int scan, play_status_callback statusfunc, play_subchannel_callback subfunc)
+static int ioctl_command_play(int unitnum, int startlsn, int endlsn, int scan,
+			      play_status_callback statusfunc, play_subchannel_callback subfunc)
 {
-	struct dev_info_spti *di = unitisopen(unitnum);
-	if (!di)
-		return 0;
-
-	di->cda.di = &di->di;
-	di->cda.subcodevalid = false;
-	di->cda.cdda_play_finished = 0;
-	di->cda.cdda_subfunc = subfunc;
-	di->cda.cdda_statusfunc = statusfunc;
-	di->cda.cdda_scan = scan > 0 ? 10 : (scan < 0 ? 10 : 0);
-	di->cda.cdda_delay = ciw_cdda_setstate(&di->cda, -1, -1);
-	di->cda.cdda_delay_frames = ciw_cdda_setstate(&di->cda, -2, -1);
-	ciw_cdda_setstate(&di->cda, AUDIO_STATUS_NOT_SUPPORTED, -1);
-	di->cda.read_block = read_block_cda;
-
-	if (!isaudiotrack(&di->di.toc, startlsn)) {
-		ciw_cdda_setstate(&di->cda, AUDIO_STATUS_PLAY_ERROR, -1);
-		return 0;
-	}
-	if (!di->cda.cdda_play) {
-		uae_start_thread(_T("ioctl_cdda_play"), ciw_cdda_play, &di->cda, NULL);
-	}
-	di->cda.cdda_start = startlsn;
-	di->cda.cdda_end = endlsn;
-	di->cda.cd_last_pos = di->cda.cdda_start;
-	di->cda.cdda_play++;
-
-	return 1;
-}
-
-static void sub_deinterleave(const uae_u8 *s, uae_u8 *d)
-{
-	for (int i = 0; i < 8 * 12; i++) {
-		int dmask = 0x80;
-		int smask = 1 << (7 - (i / 12));
-		(*d) = 0;
-		for (int j = 0; j < 8; j++) {
-			(*d) |= (s[(i % 12) * 8 + j] & smask) ? dmask : 0;
-			dmask >>= 1;
-		}
-		d++;
-	}
+    struct dev_info_spti *device = unitisopen(unitnum);
+    if (!device)
+	return 0;
+    host_cd_backend backend = {};
+    return host_cd_play(&device->cda, &device->di, backend, read_block_cda, startlsn, endlsn, scan,
+			statusfunc, subfunc, true);
 }
 
 /* read qcode */
@@ -1093,7 +1025,7 @@ static int ioctl_command_qcode(int unitnum, uae_u8 *buf, int sector, bool all)
 	if (cd->subcodevalid) {
 		uae_sem_wait(&di->cda.sub_sem2);
 		uae_u8 subbuf[SUB_CHANNEL_SIZE];
-		sub_deinterleave(di->cda.subcodebuf, subbuf);
+		sub_to_deinterleaved(di->cda.subcodebuf, subbuf);
 		memcpy(p, subbuf + 12, 12);
 		uae_sem_post(&di->cda.sub_sem2);
 	} else {

@@ -20,7 +20,6 @@
 #include "autoconf.h"
 #include "rommgr.h"
 #include "newcpu.h"
-#include "custom.h"
 #include "gayle.h"
 #include "cia.h"
 #include "devices.h"
@@ -147,6 +146,14 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 	data_len = sd->data_len;
 	data_len2 = 0;
 	cmd_len = scsicmdsizes[sd->cmd[0] >> 5];
+	if (sd->device_type == UAEDEV_NET) {
+		sd->cmd_len = cmd_len;
+		if (!scsi_net_analyze(sd->cmd, &sd->data_len, &sd->direction)) {
+			goto nocmd;
+		}
+		scsi_grow_buffer(sd, sd->data_len);
+		return true;
+	}
 	if (sd->hdhfd && sd->hdhfd->ansi_version < 2 && cmd_len > 10)
 		goto nocmd;
 	sd->cmd_len = cmd_len;
@@ -188,11 +195,11 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 		data_len = 4;
 		break;
 	case 0x28: // READ(10)
-		data_len2 = ((sd->cmd[7] << 8) | (sd->cmd[8] << 0)) * (uae_s64)sd->blocksize;
+		data_len2 = ((sd->cmd[7] << 8) | (sd->cmd[8] << 0)) * sd->blocksize;
 		scsi_grow_buffer(sd, data_len2);
 	break;
 	case 0xa8: // READ(12)
-		data_len2 = ((sd->cmd[6] << 24) | (sd->cmd[7] << 16) | (sd->cmd[8] << 8) | (sd->cmd[9] << 0)) * (uae_s64)sd->blocksize;
+		data_len2 = ((sd->cmd[6] << 24) | (sd->cmd[7] << 16) | (sd->cmd[8] << 8) | (sd->cmd[9] << 0)) * sd->blocksize;
 		scsi_grow_buffer(sd, data_len2);
 	break;
 	case 0x0f: // WRITE SECTOR BUFFER
@@ -208,13 +215,13 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 	case 0x2a: // WRITE(10)
 		if (sd->device_type == UAEDEV_CD)
 			goto nocmd;
-		data_len = ((sd->cmd[7] << 8) | (sd->cmd[8] << 0)) * (uae_s64)sd->blocksize;
+		data_len = ((sd->cmd[7] << 8) | (sd->cmd[8] << 0)) * sd->blocksize;
 		scsi_grow_buffer(sd, data_len);
 	break;
 	case 0xaa: // WRITE(12)
 		if (sd->device_type == UAEDEV_CD)
 			goto nocmd;
-		data_len = ((sd->cmd[6] << 24) | (sd->cmd[7] << 16) | (sd->cmd[8] << 8) | (sd->cmd[9] << 0)) * (uae_s64)sd->blocksize;
+		data_len = ((sd->cmd[6] << 24) | (sd->cmd[7] << 16) | (sd->cmd[8] << 8) | (sd->cmd[9] << 0)) * sd->blocksize;
 		scsi_grow_buffer(sd, data_len);
 	break;
 	case 0xbe: // READ CD
@@ -230,7 +237,7 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 	break;
 	case 0x2f: // VERIFY
 		if (sd->cmd[1] & 2) {
-			sd->data_len = ((sd->cmd[7] << 8) | (sd->cmd[8] << 0)) * (uae_s64)sd->blocksize;
+			sd->data_len = ((sd->cmd[7] << 8) | (sd->cmd[8] << 0)) * sd->blocksize;
 			scsi_grow_buffer(sd, sd->data_len);
 			sd->direction = 1;
 		} else {
@@ -238,6 +245,15 @@ bool scsi_emulate_analyze (struct scsi_data *sd)
 			sd->direction = 0;
 		}
 		return true;
+	case 0x15: // MODE SELECT (6)
+	case 0x55: // MODE SELECT (10)
+		if (cmd_len == 6) {
+			data_len = sd->cmd[4];
+		} else {
+			data_len = (sd->cmd[7] << 8) | sd->cmd[8];
+		}
+		scsi_grow_buffer(sd, data_len);
+	break;
 	}
 	if (data_len < 0) {
 		if (cmd_len == 6) {
@@ -462,6 +478,19 @@ void scsi_emulate_cmd(struct scsi_data *sd)
 			}
 		}
 
+	} else if (sd->device_type == UAEDEV_NET) {
+
+		if (handle_ca(sd)) {
+			if (sd->cmd[0] == 0x03) { /* REQUEST SENSE */
+				scsi_net_emulate(sd->net, sd->cmd, 0, 0, 0, 0, 0, sd->sense, &sd->sense_len);
+				copysense(sd);
+			} else {
+				sd->status = scsi_net_emulate(sd->net,
+					sd->cmd, sd->cmd_len, sd->buffer, &sd->data_len, sd->reply, &sd->reply_len, sd->sense, &sd->sense_len);
+				copyreply(sd);
+			}
+		}
+
 	} else if (sd->device_type == UAEDEV_DIR) {
 
 		uae_u32 ua = 0;
@@ -585,6 +614,20 @@ struct scsi_data *scsi_alloc_tape(int id, const TCHAR *tape_directory, bool read
 	return sd;
 }
 
+struct scsi_data *scsi_alloc_net(int id, const TCHAR *name, int uae_unitnum)
+{
+	struct scsi_data *sd = xcalloc(struct scsi_data, 1);
+	sd->id = id;
+	sd->nativescsiunit = -1;
+	sd->cd_emu_unit = -1;
+	sd->blocksize = 512;
+	sd->net = net_alloc(uae_unitnum, name);
+	sd->device_type = UAEDEV_NET;
+	sd->uae_unitnum = uae_unitnum;
+	allocscsibuf(sd);
+	return sd;
+}
+
 struct scsi_data *scsi_alloc_native(int id, int nativeunit)
 {
 	struct scsi_data *sd;
@@ -620,6 +663,7 @@ void scsi_free(struct scsi_data *sd)
 		sd->cd_emu_unit = -1;
 	}
 	tape_free (sd->tape);
+	net_free(sd->net);
 	xfree(sd->buffer);
 	xfree(sd);
 }
@@ -709,8 +753,18 @@ int add_scsi_tape (struct scsi_data **sd, int ch, const TCHAR *tape_directory, b
 	return *sd ? 1 : 0;
 }
 
+int add_scsi_net(struct scsi_data **sd, int ch, const TCHAR *name)
+{
+	free_scsi(*sd);
+	*sd = scsi_alloc_net(ch, name, ch);
+	return *sd ? 1 : 0;
+}
+
 int add_scsi_device(struct scsi_data **sd, int ch, struct uaedev_config_info *ci, struct romconfig *rc)
 {
+	if (ci->type == UAEDEV_NET) {
+		return add_scsi_net(sd, ch, ci->rootdir);
+	}
 	if (ci->type == UAEDEV_CD)
 		return add_scsi_cd(sd, ch, ci->device_emu_unit);
 	else if (ci->type == UAEDEV_TAPE)
@@ -1458,8 +1512,8 @@ static void supra_do_dma(struct soft_scsi *ncr)
 	}
 }
 
-uae_u8 aic_bget_dma(struct soft_scsi *scsi, bool *phaseerr);
-void aic_bput_dma(struct soft_scsi *scsi, uae_u8 v, bool *phaseerr);
+static uae_u8 aic_bget_dma(struct soft_scsi *scsi, bool *phaseerr);
+static void aic_bput_dma(struct soft_scsi *scsi, uae_u8 v, bool *phaseerr);
 
 static void hardframe_do_dma(struct soft_scsi *ncr)
 {
@@ -4327,7 +4381,7 @@ static struct soft_scsi *getscsi(struct romconfig *rc)
 {
 	device_add_rethink(ncr80_rethink);
 	device_add_reset(soft_scsi_reset);
-	device_add_exit(soft_scsi_free);
+	device_add_exit(soft_scsi_free, NULL);
 	if (rc->unitdata)
 		return (struct soft_scsi *)rc->unitdata;
 	return NULL;
@@ -5682,6 +5736,8 @@ void overdrive_add_scsi_unit(int ch, struct uaedev_config_info *ci, struct romco
 	generic_soft_scsi_add(ch, ci, rc, NCR5380_OVERDRIVE, 65536, 32768, ROMTYPE_OVERDRIVE);
 }
 
+#ifdef WITH_X86
+
 // x86 bridge scsi rancho rt1000
 void x86_rt1000_bput(int portnum, uae_u8 v)
 {
@@ -5709,7 +5765,7 @@ uae_u8 x86_rt1000_bget(int portnum)
 extern void x86_rt1000_bios(struct zfile*, struct romconfig *rc);
 bool x86_rt1000_init(struct autoconfig_info *aci)
 {
-	static const int parent[] = { ROMTYPE_A1060, ROMTYPE_A2088, ROMTYPE_A2088T, ROMTYPE_A2286, ROMTYPE_A2386, 0 };
+	static const int parent[] = { ROMTYPE_A1060, ROMTYPE_A2088, ROMTYPE_A2088T, ROMTYPE_A2286, ROMTYPE_A2386, ROMTYPE_ATONCE, 0 };
 	aci->parent_romtype = parent;
 	scsi_add_reset();
 	if (!aci->doinit)
@@ -5735,3 +5791,5 @@ void x86_rt1000_add_unit(int ch, struct uaedev_config_info *ci, struct romconfig
 {
 	generic_soft_scsi_add(ch, ci, rc, NCR5380_X86_RT1000, 0, 0, ROMTYPE_X86_RT1000);
 }
+
+#endif // WITH_X86

@@ -7,31 +7,7 @@
 
 #define MAX_DISPLAYS 10
 
-struct ScreenResolution
-{
-	uae_u32 width;  /* in pixels */
-	uae_u32 height; /* in pixels */
-};
-
-#define MAX_PICASSO_MODES 300
-#define MAX_REFRESH_RATES 100
-
-#define REFRESH_RATE_RAW 1
-#define REFRESH_RATE_LACE 2
-
-struct PicassoResolution
-{
-	struct ScreenResolution res;
-	int depth;   /* depth in bytes-per-pixel */
-	int residx;
-	int refresh[MAX_REFRESH_RATES]; /* refresh-rates in Hz */
-	int refreshtype[MAX_REFRESH_RATES]; /* 0=normal,1=raw,2=lace */
-	TCHAR name[25];
-	/* Bit mask of RGBFF_xxx values.  */
-	uae_u32 colormodes;
-	int rawmode;
-	bool lace; // all modes lace
-};
+#include "od-generic/display_modes.h"
 
 struct MultiDisplay {
 	bool primary;
@@ -54,12 +30,11 @@ extern int amigamonid;
 
 struct winuae_currentmode {
 	unsigned int flags;
-	int native_width, native_height, native_depth, pitch;
-	int current_width, current_height, current_depth;
+	int native_width, native_height;
+	int current_width, current_height;
 	int amiga_width, amiga_height;
 	int initdone;
 	int fullfill;
-	int vsync;
 	int freq;
 };
 
@@ -100,7 +75,6 @@ struct AmigaMonitor {
 	HBRUSH hStatusBkgB;
 
 	struct winuae_currentmode currentmode;
-	struct uae_filter *usedfilter;
 };
 extern struct AmigaMonitor *amon;
 extern struct AmigaMonitor AMonitors[MAX_AMIGAMONITORS];
@@ -113,6 +87,6 @@ typedef enum
 } DirectDraw_Mask_e;
 
 extern const TCHAR *DXError(HRESULT hr);
-extern TCHAR *outGUID (const GUID *guid);
+extern const TCHAR *outGUID (const GUID *guid);
 
 #endif

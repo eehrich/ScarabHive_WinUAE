@@ -1,13 +1,27 @@
+#include "sysconfig.h"
+#include "sysdeps.h"
+
+#include <windows.h>
+#include <winioctl.h>
+
+#include "options.h"
+#include "traps.h"
+#include "memory.h"
+#include "filesys.h"
+#include "autoconf.h"
+#include "uae.h"
+
 
 
 /* Determines if this drive-letter currently has a disk inserted */
-int CheckRM (const TCHAR *DriveName)
+static int CheckRM (const TCHAR *DriveName)
 {
 	TCHAR filename[MAX_DPATH];
 	DWORD dwHold;
 	BOOL result = FALSE;
 
 	_stprintf (filename, _T("\\\\?\\%s"), DriveName);
+	write_log(_T("Checking drive '%s'\n"), filename);
 	dwHold = GetFileAttributes (filename);
 	if(dwHold != 0xFFFFFFFF)
 		result = TRUE;
@@ -29,12 +43,7 @@ static int valid_volumename (struct uaedev_mount_info *mountinfo, const TCHAR *v
 	}
 	/* if result is still good, we've passed the illegal names check, and must check for duplicates now */
 	if(result && fullcheck) {
-		for (i = 0; i < MAX_FILESYSTEM_UNITS; i++) {
-			if (mountinfo->ui[i].open && mountinfo->ui[i].volname && _tcsicmp (mountinfo->ui[i].volname, volumename) == 0) {
-				result = 0;
-				break;
-			}
-		}
+		result = !filesys_volume_name_exists(mountinfo, volumename);
 	}
 	return result;
 }
@@ -143,53 +152,52 @@ static int hfdcheck (TCHAR drive)
 
 void filesys_addexternals (void)
 {
-	int drive, drivetype;
 	UINT errormode;
 	DWORD dwDriveMask;
 	int drvnum = 0;
 	int cnt = 0;
 
-	if (!currprefs.win32_automount_cddrives && !currprefs.win32_automount_netdrives
-		&& !currprefs.win32_automount_drives && !currprefs.win32_automount_removabledrives)
+	if (!currprefs.host_automount_cddrives && !currprefs.host_automount_netdrives
+		&& !currprefs.host_automount_drives && !currprefs.host_automount_removabledrives)
 		return;
+
+	write_log("Mouting drives...\n");
+
 	errormode = SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
 	dwDriveMask = GetLogicalDrives ();
 	dwDriveMask >>= 2; // Skip A and B drives...
 
-	for(drive = 'C'; drive <= 'Z'; ++drive) {
+	for(int drive = 'C'; drive <= 'Z'; ++drive) {
 		struct uaedev_config_info ci = { 0 };
 		_stprintf (ci.rootdir, _T("%c:\\"), drive);
 		/* Is this drive-letter valid (it used to check for media in drive) */
 		if(dwDriveMask & 1) {
-			bool inserted = CheckRM (ci.rootdir) != 0; /* Is there a disk inserted? */
 			int nok = FALSE;
 			int rw = 1;
 
-			drivetype = GetDriveType (ci.rootdir);
-			if (inserted && drivetype != DRIVE_NO_ROOT_DIR && drivetype != DRIVE_UNKNOWN) {
-				if (hfdcheck (drive)) {
-					write_log (_T("Drive %c:\\ ignored, was configured as a harddrive\n"), drive);
-					continue;
-				}
-			}
+			int drivetype = GetDriveType (ci.rootdir);
 			for (;;) {
-				if (!inserted) {
-					nok = TRUE;
+				if (drivetype == DRIVE_REMOTE && currprefs.host_automount_netdrives)
 					break;
-				}
-				if (drivetype == DRIVE_REMOTE && currprefs.win32_automount_netdrives)
+				if (drivetype == DRIVE_FIXED && currprefs.host_automount_drives)
 					break;
-				if (drivetype == DRIVE_FIXED && currprefs.win32_automount_drives)
-					break;
-				if (drivetype == DRIVE_REMOVABLE && currprefs.win32_automount_removabledrives)
+				if (drivetype == DRIVE_REMOVABLE && currprefs.host_automount_removabledrives)
 					break;
 				nok = TRUE;
 				break;
 			}
 			if (nok)
 				continue;
+			// check inserted status after checking type to prevent unnecessary queries
+			bool inserted = CheckRM(ci.rootdir) != 0; /* Is there a disk inserted? */
 			if (inserted) {
-				target_get_volume_name (&mountinfo, &ci, inserted, true, cnt++);
+				if (inserted && drivetype != DRIVE_NO_ROOT_DIR && drivetype != DRIVE_UNKNOWN) {
+					if (hfdcheck(drive)) {
+						write_log(_T("Drive %c:\\ ignored, was configured as a harddrive\n"), drive);
+						continue;
+					}
+				}
+				target_get_volume_name (NULL, &ci, inserted, true, cnt++);
 				if (!ci.volname[0])
 					_stprintf (ci.volname, _T("WinUNK_%c"), drive);
 			}
@@ -198,7 +206,7 @@ void filesys_addexternals (void)
 			else
 				_tcscat (ci.rootdir, _T(".."));
 #if 0
-			if (currprefs.win32_automount_drives > 1) {
+			if (currprefs.host_automount_drives > 1) {
 				devname[0] = drive;
 				devname[1] = 0;
 			}
@@ -206,7 +214,7 @@ void filesys_addexternals (void)
 			ci.readonly = !rw;
 			ci.bootpri = -20 - drvnum;
 			//write_log (_T("Drive type %d: '%s' '%s'\n"), drivetype, volumepath, volumename);
-			add_filesys_unit (&ci, true);
+			filesys_add_external_unit (&ci);
 			drvnum++;
 		} /* if drivemask */
 		dwDriveMask >>= 1;

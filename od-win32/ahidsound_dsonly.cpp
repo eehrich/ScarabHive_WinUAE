@@ -16,17 +16,10 @@
 
 #if defined(AHI)
 
-#include <ctype.h>
-#include <assert.h>
-
 #include <windows.h>
-#include <stdlib.h>
-#include <stdarg.h>
 #include <dsound.h>
-#include <stdio.h>
 
 #include "options.h"
-#include "audio.h"
 #include "memory.h"
 #include "events.h"
 #include "custom.h"
@@ -38,7 +31,6 @@
 #include "parser.h"
 #include "enforcer.h"
 #include "ahidsound.h"
-#include "picasso96_win.h"
 
 static long samples, playchannel, intcount;
 static int record_enabled;
@@ -298,14 +290,21 @@ static int ahi_init_record_win32 (void)
 	return 1;
 }
 
-void setvolume_ahi (LONG vol)
+void setvolume_ahi(LONG volume)
 {
 	HRESULT hr;
+
 	if (!lpDS2)
 		return;
-	hr = IDirectSoundBuffer_SetVolume (lpDSB2, vol);
-	if (FAILED (hr))
-		write_log (_T("AHI: SetVolume(%d) failed: %s\n"), vol, DXError (hr));
+
+	float adjvol = (100.0f - currprefs.sound_volume_board) * (100.0f - volume) / 100.0f;
+	LONG vol = DSBVOLUME_MIN;
+	if (adjvol > 0) {
+		vol = (LONG)((DSBVOLUME_MIN / 2) + (-DSBVOLUME_MIN / 2) * log(1 + (2.718281828 - 1) * (adjvol / 100.0)));
+	}
+	hr = IDirectSoundBuffer_SetVolume(lpDSB2, vol);
+	if (FAILED(hr))
+		write_log(_T("AHI: SetVolume(%d) failed: %s\n"), vol, DXError (hr));
 }
 
 static int ahi_init_sound_win32 (void)
@@ -337,10 +336,10 @@ static int ahi_init_sound_win32 (void)
 	ahisndbuffer = xmalloc (uae_u8, ahisndbufsize + 32);
 	if (!ahisndbuffer)
 		return 0;
-	if (sound_devices[currprefs.win32_soundcard]->type != SOUND_DEVICE_DS)
+	if (sound_devices[currprefs.host_soundcard]->type != SOUND_DEVICE_DS)
 		hr = DirectSoundCreate (NULL, &lpDS2, NULL);
 	else
-		hr = DirectSoundCreate (&sound_devices[currprefs.win32_soundcard]->guid, &lpDS2, NULL);
+		hr = DirectSoundCreate (&sound_devices[currprefs.host_soundcard]->guid, &lpDS2, NULL);
 	if (FAILED (hr)) {
 		write_log (_T("AHI: DirectSoundCreate() failure: %s\n"), DXError (hr));
 		return 0;

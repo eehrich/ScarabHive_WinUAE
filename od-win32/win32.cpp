@@ -15,8 +15,6 @@
 #define KBHOOK 0
 
 #include <stdlib.h>
-#include <stdarg.h>
-#include <signal.h>
 
 #include "sysconfig.h"
 
@@ -24,22 +22,19 @@
 #define _WIN32_WINNT 0x0A00
 
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
-#include <commdlg.h>
 #include <shellapi.h>
-#include <zmouse.h>
 #include <dbt.h>
-#include <math.h>
-#include <mmsystem.h>
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <dbghelp.h>
-#include <float.h>
 #include <WtsApi32.h>
-#include <Avrt.h>
 #include <Cfgmgr32.h>
 #include <shellscalingapi.h>
+#include <dinput.h>
+#include <dwmapi.h>
 
 #include "resource.h"
 
@@ -48,31 +43,31 @@
 #include <pktdef.h>
 
 #include "sysdeps.h"
+#include "gdb_server.h"
 #include "options.h"
+#include "hostcfg.h"
+#include "uae/dlopen.h"
+#include "target_dlopen.h"
 #include "audio.h"
 #include "sound.h"
 #include "uae.h"
 #include "memory.h"
 #include "rommgr.h"
 #include "custom.h"
-#include "events.h"
 #include "newcpu.h"
-#include "traps.h"
 #include "xwin.h"
 #include "keyboard.h"
 #include "inputdevice.h"
-#include "keybuf.h"
+#include "od-generic/focus.h"
 #include "drawing.h"
 #include "render.h"
 #include "picasso96_win.h"
-#include "bsdsocket.h"
 #include "win32.h"
 #include "win32gfx.h"
 #include "registry.h"
 #include "win32gui.h"
 #include "autoconf.h"
 #include "gui.h"
-#include "uae/mman.h"
 #include "avioutput.h"
 #include "ahidsound.h"
 #include "ahidsound_new.h"
@@ -86,26 +81,26 @@
 #include "lcd.h"
 #include "uaeipc.h"
 #include "ar.h"
-#include "akiko.h"
-#include "cdtv.h"
 #include "direct3d.h"
 #include "clipboard_win32.h"
 #include "blkdev.h"
 #include "inputrecord.h"
 #include "gfxboard.h"
 #include "statusline.h"
+#include "statusbar.h"
 #include "devices.h"
 #ifdef RETROPLATFORM
 #include "rp.h"
 #include "cloanto/RetroPlatformIPC.h"
 #endif
-#include "uae/ppc.h"
 #include "fsdb.h"
 #include "uae/time.h"
 #include "specialmonitors.h"
 #include "barto_gdbserver.h"
 #include "debug.h"
 #include "disasm.h"
+
+#include "darkmode.h"
 
 const static GUID GUID_DEVINTERFACE_HID =  { 0x4D1E55B2L, 0xF16F, 0x11CF,
 { 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
@@ -121,19 +116,23 @@ extern int log_a2065, a2065_promiscuous, log_ethernet;
 extern int rawinput_enabled_hid, rawinput_log;
 extern int log_filesys;
 extern int forcedframelatency;
-int log_scsi;
-int log_net;
-int log_vsync, debug_vsync_min_delay, debug_vsync_forced_delay;
+extern int log_dsp;
+extern int log_scsi;
+extern int log_net;
+extern int log_vsync, debug_vsync_min_delay, debug_vsync_forced_delay;
 static int log_winmouse;
-int uaelib_debug;
-int pissoff_value = 15000 * CYCLE_UNIT;
+extern int uaelib_debug;
+extern int pissoff_value;
+extern int pissoff_nojit_value;
 unsigned int fpucontrol;
 int extraframewait, extraframewait2;
 int busywait;
+extern int multithread_enabled;
 static int noNtDelayExecution;
 
 extern FILE *debugfile;
 extern int console_logging;
+extern TCHAR *conlogfile;
 OSVERSIONINFO osVersion;
 static SYSTEM_INFO SystemInfo;
 static int logging_started;
@@ -165,7 +164,6 @@ static int forceroms;
 static int start_data = 0;
 static void *tablet;
 HCURSOR normalcursor;
-static HWND hwndNextViewer;
 static bool clipboard_initialized;
 HANDLE AVTask;
 static int all_events_disabled;
@@ -185,7 +183,6 @@ HMODULE kerneldll;
 
 int pause_emulation;
 
-static int sound_closed;
 static int recapture;
 static int focus;
 static int mouseinside;
@@ -210,6 +207,7 @@ TCHAR start_path_exe[MAX_DPATH];
 TCHAR start_path_plugins[MAX_DPATH];
 TCHAR start_path_new1[MAX_DPATH]; /* AF2005 */
 TCHAR start_path_new2[MAX_DPATH]; /* AMIGAFOREVERDATA */
+TCHAR start_path_custom[MAX_DPATH];
 TCHAR bootlogpath[MAX_DPATH];
 TCHAR logpath[MAX_DPATH];
 bool winuaelog_temporary_enable;
@@ -243,6 +241,14 @@ typedef HRESULT(CALLBACK* GETDPIFORMONITOR)(HMONITOR, MONITOR_DPI_TYPE, UINT*, U
 static GETDPIFORMONITOR pGetDpiForMonitor;
 typedef UINT(CALLBACK* GETDPIFORWINDOW)(HWND);
 static GETDPIFORWINDOW pGetDpiForWindow;
+
+BOOL xSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags)
+{
+	if (rp_isactive()) {
+		uFlags |= SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOZORDER;
+	}
+	return SetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+}
 
 int getdpiformonitor(HMONITOR mon)
 {
@@ -375,7 +381,7 @@ void target_calibrate_spin(void)
 		uae_u64 v1;
 		int vp2;
 		for (;;) {
-			v1 = __rdtsc();
+			v1 = read_processor_time_rdtsc();
 			vp2 = target_get_display_scanline(-1);
 			if (vp2 <= -10)
 				goto fail;
@@ -389,7 +395,7 @@ void target_calibrate_spin(void)
 			if (vp2 <= -10)
 				goto fail;
 			if (vp2 == vp + cntlines * 2) {
-				uae_u64 scd = (__rdtsc() - v1) / cntlines;
+				uae_u64 scd = (read_processor_time_rdtsc() - v1) / cntlines;
 				if (sc > scd)
 					sc = scd;
 			}
@@ -476,18 +482,20 @@ static int sleep_millis2 (int ms, bool main)
 	HANDLE sound_event = get_sound_event();
 	bool wasneg = ms < 0;
 	bool pullcheck = false;
+
 	int ret = 0;
 
 	if (ms < 0)
 		ms = -ms;
 	if (main) {
 		if (sound_event) {
-			bool pullcheck = audio_is_event_frame_possible(ms);
+			pullcheck = audio_is_event_frame_possible(ms);
 			if (pullcheck) {
 				if (WaitForSingleObject(sound_event, 0) == WAIT_OBJECT_0) {
 					if (wasneg) {
 						write_log(_T("efw %d imm abort\n"), ms);
 					}
+					audio_got_pull_event();
 					return -1;
 				}
 			}
@@ -529,10 +537,13 @@ static int sleep_millis2 (int ms, bool main)
 			evt[c++] = sound_event;
 		}
 		DWORD status = WaitForMultipleObjects(c, evt, FALSE, ms);
-		if (sound_event_cnt >= 0 && status == WAIT_OBJECT_0 + sound_event_cnt)
+		if (sound_event_cnt >= 0 && status == WAIT_OBJECT_0 + sound_event_cnt) {
 			ret = -1;
-		if (vblank_event_cnt >= 0 && status == WAIT_OBJECT_0 + vblank_event_cnt)
+			audio_got_pull_event();
+		}
+		if (vblank_event_cnt >= 0 && status == WAIT_OBJECT_0 + vblank_event_cnt) {
 			ret = -1;
+		}
 		if (wasneg) {
 			if (sound_event_cnt >= 0 && status == WAIT_OBJECT_0 + sound_event_cnt) {
 				write_log(_T("efw %d delayed abort\n"), ms);
@@ -698,6 +709,8 @@ void resumesoundpaused (void)
 	resume_sound ();
 #ifdef AHI
 	ahi_open_sound ();
+#endif
+#ifdef AHI_V2
 	ahi2_pause_sound (0);
 #endif
 }
@@ -706,6 +719,8 @@ void setsoundpaused (void)
 	pause_sound ();
 #ifdef AHI
 	ahi_close_sound ();
+#endif
+#ifdef AHI_V2
 	ahi2_pause_sound (1);
 #endif
 }
@@ -735,6 +750,9 @@ bool setpaused(int priority)
 	//write_log (_T("pause %d (%d)\n"), priority, pause_emulation);
 	if (pause_emulation > priority)
 		return false;
+	if (!pause_emulation) {
+		wait_keyrelease();
+	}
 	pause_emulation = priority;
 	devices_pause();
 	setsoundpaused ();
@@ -794,6 +812,11 @@ void setpriority (struct threadpriorities *pri)
 	}
 }
 
+void host_priority_set(int index)
+{
+	setpriority(&priorities[index]);
+}
+
 static void setcursorshape(int monid)
 {
 	if (currprefs.input_tablet && (currprefs.input_mouse_untrap & MOUSEUNTRAP_MAGIC) && currprefs.input_magic_mouse_cursor == MAGICMOUSE_NATIVE_ONLY) {
@@ -802,6 +825,27 @@ static void setcursorshape(int monid)
 	}  else if (!picasso_setwincursor(monid)) {
 		if (GetCursor() != normalcursor)
 			SetCursor(normalcursor);
+	}
+}
+
+void set_showcursor(BOOL v)
+{
+	if (v) {
+		int vv = ShowCursor(TRUE);
+		if (vv > 1) {
+			ShowCursor(FALSE);
+		}
+	} else {
+		int max = 10;
+		while (max-- > 0) {
+			int vv = ShowCursor(FALSE);
+			if (vv < 0) {
+				while (vv < -1) {
+					vv = ShowCursor(TRUE);
+				}
+				break;
+			}
+		}
 	}
 }
 
@@ -814,14 +858,11 @@ void releasecapture(struct AmigaMonitor *mon)
 	GetCursorInfo(&pci);
 	write_log(_T("PCI %08x %p %d %d\n"), pci.flags, pci.hCursor, pci.ptScreenPos.x, pci.ptScreenPos.y);
 #endif
-	if (!mon_cursorclipped)
-		return;
 	if (!ClipCursor(NULL))
 		write_log(_T("ClipCursor %08x\n"), GetLastError());
 	if (!ReleaseCapture())
 		write_log(_T("ReleaseCapture %08x\n"), GetLastError());
-	int c = ShowCursor(TRUE);
-	write_log(_T("ShowCursor %d\n"), c);
+	set_showcursor(TRUE);
 	mon_cursorclipped = 0;
 }
 
@@ -993,16 +1034,20 @@ bool ismouseactive (void)
 	return mouseactive > 0;
 }
 
-void target_inputdevice_unacquire(void)
+void target_inputdevice_unacquire(bool full)
 {
 	close_tablet(tablet);
 	tablet = NULL;
+	if (full) {
+		rawinput_release();
+	}
 }
 void target_inputdevice_acquire(void)
 {
 	struct AmigaMonitor *mon = &AMonitors[0];
-	target_inputdevice_unacquire();
+	target_inputdevice_unacquire(false);
 	tablet = open_tablet(mon->hAmigaWnd);
+	rawinput_alloc();
 }
 
 int getfocusedmonitor(void)
@@ -1020,6 +1065,7 @@ static void setmouseactive2(struct AmigaMonitor *mon, int active, bool allowpaus
 #else
 	bool isrp = false;
 #endif
+	int lastmouseactive = mouseactive;
 
 	//write_log (_T("setmouseactive %d->%d cursor=%d focus=%d recap=%d\n"), mouseactive, active, mon_cursorclipped, focus, recapture);
 
@@ -1038,20 +1084,26 @@ static void setmouseactive2(struct AmigaMonitor *mon, int active, bool allowpaus
 			return;
 	}
 
+	//write_log(_T("setmouseactive(%d)\n"), active);
+
 	if (active < 0)
 		active = 1;
 
 	mouseactive = active ? mon->monitor_id + 1 : 0;
 
 	mon->mouseposx = mon->mouseposy = 0;
-	//write_log (_T("setmouseactive(%d)\n"), active);
-	releasecapture (mon);
-	recapture = 0;
 
-	if (isfullscreen () <= 0 && (currprefs.input_mouse_untrap & MOUSEUNTRAP_MAGIC) && currprefs.input_tablet > 0) {
-		if (mousehack_alive ())
-			return;
-		SetCursor (normalcursor);
+	if (isfullscreen() <= 0 && (currprefs.input_mouse_untrap & MOUSEUNTRAP_MAGIC)) {
+		if (currprefs.input_tablet > 0) {
+			if (mousehack_alive()) {
+				releasecapture(mon);
+				recapture = 0;
+				return;
+			}
+			SetCursor(normalcursor);
+		} else {
+			recapture = 0;
+		}
 	}
 
 	bool gotfocus = false;
@@ -1073,6 +1125,8 @@ static void setmouseactive2(struct AmigaMonitor *mon, int active, bool allowpaus
 		focus = 0;
 		mouseactive = 0;
 		active = 0;
+		releasecapture(mon);
+		recapture = 0;
 	}
 
 	if (mouseactive > 0)
@@ -1082,28 +1136,24 @@ static void setmouseactive2(struct AmigaMonitor *mon, int active, bool allowpaus
 
 	if (mouseactive) {
 		if (focus) {
-			if (GetActiveWindow() != mon->hMainWnd && GetActiveWindow() != mon->hAmigaWnd)
+			if (GetActiveWindow() != mon->hMainWnd && GetActiveWindow() != mon->hAmigaWnd) {
 				SetActiveWindow(mon->hMainWnd);
-			if (!mon_cursorclipped) {
-				//write_log(_T("setcapture\n"));
-#if MOUSECLIP_HIDE
-				ShowCursor (FALSE);
-#endif
-				SetCapture (mon->hAmigaWnd);
-				updatewinrect(mon, false);
-				mon_cursorclipped = mon->monitor_id + 1;
-				updatemouseclip(mon);
 			}
+			//write_log(_T("setcapture\n"));
+#if MOUSECLIP_HIDE
+			set_showcursor(FALSE);
+#endif
+			SetCapture (mon->hAmigaWnd);
+			updatewinrect(mon, false);
+			mon_cursorclipped = mon->monitor_id + 1;
+			updatemouseclip(mon);
 			setcursor(mon, -30000, -30000);
 		}
-		wait_keyrelease();
-		inputdevice_acquire(TRUE);
-		setpriority (&priorities[currprefs.win32_active_capture_priority]);
-		if (currprefs.win32_active_nocapture_pause) {
-			resumepaused(2);
-		} else if (currprefs.win32_active_nocapture_nosound && sound_closed < 0) {
-			resumesoundpaused();
+		if (lastmouseactive != mouseactive) {
+			wait_keyrelease();
 		}
+		inputdevice_acquire(TRUE);
+		focus_mouse_captured();
 		setmaintitle(mon->monitor_id);
 #if KBHOOK
 		if (!hhook) {
@@ -1122,12 +1172,7 @@ static void setmouseactive2(struct AmigaMonitor *mon, int active, bool allowpaus
 		inputdevice_releasebuttons();
 	}
 	if (!active && allowpause) {
-		if (currprefs.win32_active_nocapture_pause) {
-			setpaused (2);
-		} else if (currprefs.win32_active_nocapture_nosound) {
-			setsoundpaused ();
-			sound_closed = -1;
-		}
+		focus_mouse_released();
 		setmaintitle(mon->monitor_id);
 	}
 #ifdef RETROPLATFORM
@@ -1149,8 +1194,6 @@ static int hotkeys[] = { VK_VOLUME_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, -1 };
 
 static void winuae_active(struct AmigaMonitor *mon, HWND hwnd, int minimized)
 {
-	struct threadpriorities *pri;
-
 	//write_log (_T("winuae_active(%p,%d)\n"), hwnd, minimized);
 
 	monitor_off = 0;
@@ -1161,25 +1204,7 @@ static void winuae_active(struct AmigaMonitor *mon, HWND hwnd, int minimized)
 	timebegin ();
 
 	focus = mon->monitor_id + 1;
-	pri = &priorities[currprefs.win32_inactive_priority];
-	if (!minimized)
-		pri = &priorities[currprefs.win32_active_capture_priority];
-	setpriority(pri);
-
-	if (sound_closed) {
-		if (sound_closed < 0) {
-			resumesoundpaused ();
-		} else {
-			if (currprefs.win32_active_nocapture_pause) {
-				if (mouseactive)
-					resumepaused (2);
-			} else if (currprefs.win32_iconified_pause && !currprefs.win32_inactive_pause)
-				resumepaused (1);
-			else if (currprefs.win32_inactive_pause)
-				resumepaused (2);
-		}
-		sound_closed = 0;
-	}
+	focus_activated(minimized != 0, mouseactive != 0);
 #if 0
 	RegisterHotKey (mon->hAmigaWnd, IDHOT_SNAPDESKTOP, 0, VK_SNAPSHOT);
 	for (int i = 0; hotkeys[i] >= 0; i++)
@@ -1212,7 +1237,6 @@ static void winuae_active(struct AmigaMonitor *mon, HWND hwnd, int minimized)
 
 static void winuae_inactive(struct AmigaMonitor *mon, HWND hWnd, int minimized)
 {
-	struct threadpriorities *pri;
 	int wasfocus = focus;
 
 	//write_log (_T("winuae_inactive(%d)\n"), minimized);
@@ -1240,47 +1264,7 @@ static void winuae_inactive(struct AmigaMonitor *mon, HWND hWnd, int minimized)
 	wait_keyrelease ();
 	setmouseactive(mon->monitor_id, 0);
 	clipboard_active(mon->hAmigaWnd, 0);
-	pri = &priorities[currprefs.win32_inactive_priority];
-	if (!quit_program) {
-		if (minimized) {
-			pri = &priorities[currprefs.win32_iconified_priority];
-			if (currprefs.win32_iconified_pause) {
-				inputdevice_unacquire();
-				setpaused(1);
-				sound_closed = 1;
-			} else if (currprefs.win32_iconified_nosound) {
-				inputdevice_unacquire(true, currprefs.win32_iconified_input);
-				setsoundpaused();
-				sound_closed = -1;
-			} else {
-				inputdevice_unacquire(true, currprefs.win32_iconified_input);
-			}
-		} else if (mouseactive) {
-			inputdevice_unacquire();
-			if (currprefs.win32_active_nocapture_pause) {
-				setpaused (2);
-				sound_closed = 1;
-			} else if (currprefs.win32_active_nocapture_nosound) {
-				setsoundpaused ();
-				sound_closed = -1;
-			}
-		} else {
-			if (currprefs.win32_inactive_pause) {
-				inputdevice_unacquire();
-				setpaused(2);
-				sound_closed = 1;
-			} else if (currprefs.win32_inactive_nosound) {
-				inputdevice_unacquire(true, currprefs.win32_inactive_input);
-				setsoundpaused();
-				sound_closed = -1;
-			} else {
-				inputdevice_unacquire(true, currprefs.win32_inactive_input);
-			}
-		}
-	} else {
-		inputdevice_unacquire();
-	}
-	setpriority (pri);
+	focus_deactivated(minimized != 0, mouseactive != 0);
 #ifdef FILESYS
 	filesys_flush_cache ();
 #endif
@@ -1302,13 +1286,7 @@ void enablecapture(int monid)
 		return;
 	//write_log(_T("enablecapture\n"));
 	setmouseactive(monid, 1);
-	if (sound_closed < 0) {
-		resumesoundpaused();
-		sound_closed = 0;
-	}
-	if (currprefs.win32_inactive_pause || currprefs.win32_active_nocapture_pause) {
-		resumepaused(2);
-	}
+	focus_capture_enabled();
 }
 
 void disablecapture(void)
@@ -1316,13 +1294,7 @@ void disablecapture(void)
 	//write_log(_T("disablecapture\n"));
 	setmouseactive(0, 0);
 	focus = 0;
-	if (currprefs.win32_active_nocapture_pause && sound_closed == 0) {
-		setpaused (2);
-		sound_closed = 1;
-	} else if (currprefs.win32_active_nocapture_nosound && sound_closed == 0) {
-		setsoundpaused ();
-		sound_closed = -1;
-	}
+	focus_capture_disabled();
 }
 
 void gui_gameport_button_change (int port, int button, int onoff)
@@ -1805,12 +1777,19 @@ static void processtouch(struct AmigaMonitor *mon, HWND hwnd, WPARAM wParam, LPA
 }
 #endif
 
-static void resizing(struct AmigaMonitor *mon, WPARAM mode, RECT *r)
+static bool hasresizelimit(struct AmigaMonitor *mon)
+{
+	if (!mon->ratio_sizing || !mon->ratio_width || !mon->ratio_height)
+		return false;
+	return true;
+}
+
+static void doresizing(struct AmigaMonitor *mon, WPARAM mode, RECT *r)
 {
 	int nw = (r->right - r->left) + mon->ratio_adjust_x;
 	int nh = (r->bottom - r->top) + mon->ratio_adjust_y;
 
-	if (!mon->ratio_sizing || !mon->ratio_width || !mon->ratio_height)
+	if (!hasresizelimit(mon))
 		return;
 
 	if (mode == WMSZ_BOTTOM || mode == WMSZ_TOP) {
@@ -1843,7 +1822,218 @@ static void resizing(struct AmigaMonitor *mon, WPARAM mode, RECT *r)
 	}
 }
 
+static int canstretch(struct AmigaMonitor *mon)
+{
+	if (isfullscreen() != 0)
+		return 0;
+	if (!WIN32GFX_IsPicassoScreen(mon)) {
+		if (!currprefs.gfx_windowed_resize)
+			return 0;
+		if (currprefs.gf[GF_NORMAL].gfx_filter_autoscale == AUTOSCALE_RESIZE)
+			return 0;
+		return 1;
+	} else {
+		if (currprefs.host_rtgallowscaling || currprefs.gf[GF_RTG].gfx_filter_autoscale)
+			return 1;
+	}
+	return 0;
+}
+
+static void getsizemove(AmigaMonitor *mon)
+{
+	mon->ratio_width = mon->amigawin_rect.right - mon->amigawinclip_rect.left;
+	mon->ratio_height = mon->amigawin_rect.bottom - mon->amigawinclip_rect.top;
+	mon->ratio_adjust_x = mon->ratio_width - (mon->mainwin_rect.right - mon->mainwin_rect.left);
+	mon->ratio_adjust_y = mon->ratio_height - (mon->mainwin_rect.bottom - mon->mainwin_rect.top);
+	mon->ratio_sizing = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+}
+
+static int setsizemove(AmigaMonitor *mon, HWND hWnd)
+{
+	if (isfullscreen() > 0)
+		return 0;
+	if (mon->in_sizemove > 0)
+		return 0;
+	int iconic = IsIconic(hWnd);
+	if (mon->hAmigaWnd && hWnd == mon->hMainWnd && !iconic) {
+		//write_log (_T("WM_WINDOWPOSCHANGED MAIN\n"));
+		GetWindowRect(mon->hMainWnd, &mon->mainwin_rect);
+		updatewinrect(mon, false);
+		updatemouseclip(mon);
+		if (minimized) {
+			unsetminimized(mon->monitor_id);
+			winuae_active(mon, mon->hAmigaWnd, minimized);
+		}
+		if (isfullscreen() == 0) {
+			static int store_xy;
+			RECT rc2;
+			if (GetWindowRect(mon->hMainWnd, &rc2)) {
+				DWORD left = rc2.left - mon->win_x_diff;
+				DWORD top = rc2.top - mon->win_y_diff;
+				DWORD width = rc2.right - rc2.left;
+				DWORD height = rc2.bottom - rc2.top;
+				if (store_xy++) {
+					if (!mon->monitor_id) {
+						regsetint(NULL, _T("MainPosX"), left);
+						regsetint(NULL, _T("MainPosY"), top);
+					} else {
+						TCHAR buf[100];
+						_stprintf(buf, _T("MainPosX_%d"), mon->monitor_id);
+						regsetint(NULL, buf, left);
+						_stprintf(buf, _T("MainPosY_%d"), mon->monitor_id);
+						regsetint(NULL, buf, top);
+					}
+				}
+				changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.x = left;
+				changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.y = top;
+				if (canstretch(mon)) {
+					int w = mon->mainwin_rect.right - mon->mainwin_rect.left;
+					int h = mon->mainwin_rect.bottom - mon->mainwin_rect.top;
+					if (w != changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.width + mon->window_extra_width ||
+						h != changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.height + mon->window_extra_height) {
+						changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.width = w - mon->window_extra_width;
+						changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.height = h - mon->window_extra_height;
+						set_config_changed();
+					}
+					if (mon->hStatusWnd)
+						SendMessage(mon->hStatusWnd, WM_SIZE, SIZE_RESTORED, MAKELONG(w, h));
+				}
+			}
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int HitTestToSizingEdge(WPARAM wHitTest)
+{
+	switch (wHitTest)
+	{
+		case HTLEFT:        return WMSZ_LEFT;
+		case HTRIGHT:       return WMSZ_RIGHT;
+		case HTTOP:         return WMSZ_TOP;
+		case HTTOPLEFT:     return WMSZ_TOPLEFT;
+		case HTTOPRIGHT:    return WMSZ_TOPRIGHT;
+		case HTBOTTOM:      return WMSZ_BOTTOM;
+		case HTBOTTOMLEFT:  return WMSZ_BOTTOMLEFT;
+		case HTBOTTOMRIGHT: return WMSZ_BOTTOMRIGHT;
+		case HTCAPTION:		return -1;
+	}
+	return 0;
+}
+
+static int inresizing;
+static int nSizingEdge;
+static POINT ptResizePos;
+static RECT rcResizeStartWindowRect;
+static BOOL inresizefirst;
+
+static void StartCustomResize(AmigaMonitor *mon, HWND hWindow, int nEdge, int x, int y)
+{
+	inresizing = TRUE;
+	inresizefirst = TRUE;
+	SetCapture(hWindow);
+	nSizingEdge = nEdge;
+	GetCursorPos(&ptResizePos);
+	GetWindowRect(hWindow, &rcResizeStartWindowRect);
+	getsizemove(mon);
+}
+
+static void CustomResizeMouseMove(AmigaMonitor *mon, HWND hWindow)
+{
+	POINT pt;
+	GetCursorPos(&pt);
+	if (pt.x != ptResizePos.x || pt.y != ptResizePos.y) {
+		RECT r;
+		GetWindowRect(hWindow, &r);
+		int x = r.left;
+		int y = r.top;
+		int w = r.right - r.left;
+		int h = r.bottom - r.top;
+		int dx = pt.x - ptResizePos.x;
+		int dy = pt.y - ptResizePos.y;
+		bool changed = true;
+		switch (nSizingEdge)
+		{
+			case WMSZ_TOP:
+				y = pt.y;
+				h -= dy;
+				break;
+			case WMSZ_BOTTOM:
+				h += dy;
+				break;
+			case WMSZ_LEFT:
+				x = pt.x;
+				w -= dx;
+				break;
+			case WMSZ_RIGHT:
+				w += dx;
+				break;
+			case WMSZ_TOPLEFT:
+				x = pt.x;
+				w -= dx;
+				y = pt.y;
+				h -= dy;
+				break;
+			case WMSZ_TOPRIGHT:
+				w += dx;
+				y = pt.y;
+				h -= dy;
+				break;
+			case WMSZ_BOTTOMLEFT:
+				x = pt.x;
+				w -= dx;
+				h += dy;
+				break;
+			case WMSZ_BOTTOMRIGHT:
+				w += dx;
+				h += dy;
+				break;
+			case -1:
+				if (inresizefirst) {
+					changed = false;
+					inresizefirst = FALSE;
+				} else {
+					x += dx;
+					y += dy;
+				}
+				break;
+			default:
+				changed = false;
+				break;
+		}
+		if (changed) {
+			RECT r2;
+			r2.left = x;
+			r2.top = y;
+			r2.right = x + w;
+			r2.bottom = y + h;
+			doresizing(mon, nSizingEdge, &r2);
+			xSetWindowPos(hWindow, NULL, r2.left, r2.top, r2.right - r2.left, r2.bottom - r2.top, 0);
+		}
+		ptResizePos.x = pt.x;
+		ptResizePos.y = pt.y;
+	}
+}
+
+static void EndCustomResize(HWND hWindow, BOOL bCanceled)
+{
+	inresizing = false;
+	ReleaseCapture();
+	if (bCanceled) {
+		xSetWindowPos(hWindow, NULL, rcResizeStartWindowRect.left, rcResizeStartWindowRect.top,
+			rcResizeStartWindowRect.right - rcResizeStartWindowRect.left, rcResizeStartWindowRect.bottom - rcResizeStartWindowRect.top,
+			SWP_NOZORDER | SWP_NOACTIVATE);
+	}
+}
+
+
 #define MSGDEBUG 1
+
+static int externaldialogguicontrol;
+static void CALLBACK gui_control_cb(HWND h, UINT v, UINT_PTR v3, DWORD v4)
+{
+}
 
 static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
@@ -1866,6 +2056,18 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 	}
 	if (!mon) {
 		mon = &AMonitors[0];
+	}
+
+	if (externaldialogactive && gui_control) {
+		if (!externaldialogguicontrol) {
+			externaldialogguicontrol = 1;
+			SetTimer(hWnd, 8, 20, gui_control_cb);
+		}
+	} else {
+		if (externaldialogguicontrol) {
+			externaldialogguicontrol = 0;
+			KillTimer(hWnd, 8);
+		}
 	}
 
 #if MSGDEBUG > 1
@@ -1935,7 +2137,7 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 		}
 		return 0;
 	case WM_SIZING:
-		resizing(mon, wParam, (RECT*)lParam);
+		doresizing(mon, wParam, (RECT*)lParam);
 		return TRUE;
 	case WM_ACTIVATE:
 		//write_log(_T("WM_ACTIVATE %p %x\n"), hWnd, wParam);
@@ -1953,6 +2155,7 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 			ignorelbutton = true;
 		break;
 	case WM_ACTIVATEAPP:
+		reset_drawing();
 		D3D_restore(0, false);
 		//write_log(_T("WM_ACTIVATEAPP %08x\n"), wParam);
 		if (!wParam && isfullscreen() > 0 && D3D_resize && !gui_active) {
@@ -1971,19 +2174,42 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 		return 0;
 
 	case WM_KEYDOWN:
-		if (dinput_wmkey((uae_u32)lParam))
-			inputdevice_add_inputcode(AKS_ENTERGUI, 1, NULL);
-		return 0;
-
-	case WM_LBUTTONUP:
-		if (!rp_mouseevent(-32768, -32768, 0, 1)) {
-			if (dinput_winmouse() >= 0 && isfocus()) {
-				if (log_winmouse)
-					write_log(_T("WM_LBUTTONUP\n"));
-				setmousebuttonstate(dinput_winmouse(), 0, 0);
+		if (!hGUIWnd) {
+			if (inresizing) {
+				if (wParam == VK_ESCAPE) {
+					EndCustomResize(hWnd, TRUE);
+					return 0;
+				}
+			} else {
+				if (dinput_wmkey((uae_u32)lParam)) {
+					inputdevice_add_inputcode(AKS_ENTERGUI, 1, NULL);
+				}
+			}
+		} else {
+			int scancode = (lParam >> 16) & 0xff;
+			if (((currprefs.host_guikey > 0 && scancode == currprefs.host_guikey) || (currprefs.host_guikey < 0 && scancode == DIK_F12))) {
+				SetForegroundWindow(hGUIWnd);
+			} else if (wParam == VK_ESCAPE) {
+				SendMessage(hGUIWnd, WM_CLOSE, 0, 0);
 			}
 		}
 		return 0;
+
+	case WM_LBUTTONUP:
+		if (inresizing) {
+			EndCustomResize(hWnd, FALSE);
+			return 0;
+		} else {
+			if (!rp_mouseevent(-32768, -32768, 0, 1)) {
+				if (dinput_winmouse() >= 0 && isfocus()) {
+					if (log_winmouse)
+						write_log(_T("WM_LBUTTONUP\n"));
+					setmousebuttonstate(dinput_winmouse(), 0, 0);
+				}
+			}
+			return 0;
+		}
+		break;
 	case WM_LBUTTONDOWN:
 	case WM_LBUTTONDBLCLK:
 		if (!rp_mouseevent(-32768, -32768, 1, 1)) {
@@ -1999,12 +2225,16 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 					SendMessage(mon->hAmigaWnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
 					return 0;
 				}
-				if (!pause_emulation || currprefs.win32_active_nocapture_pause)
+				if (!pause_emulation || currprefs.host_active_nocapture_pause)
 					setmouseactive(mon->monitor_id, (message == WM_LBUTTONDBLCLK || isfullscreen() > 0) ? 2 : 1);
 			} else if (dinput_winmouse() >= 0 && isfocus()) {
 				if (log_winmouse)
 					write_log(_T("WM_LBUTTONDOWN\n"));
-				setmousebuttonstate(dinput_winmouse(), 0, 1);
+				if (message == WM_LBUTTONDBLCLK && hGUIWnd) {
+					SetForegroundWindow(hGUIWnd);
+				} else {
+					setmousebuttonstate(dinput_winmouse(), 0, 1);
+				}
 			}
 		}
 		return 0;
@@ -2180,14 +2410,18 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 		DragAcceptFiles(hWnd, TRUE);
 		normalcursor = LoadCursor(NULL, IDC_ARROW);
 		if (!clipboard_initialized) {
-			clipboard_initialized = true;
-			hwndNextViewer = SetClipboardViewer(hWnd);
-			clipboard_init(hWnd);
+			if (AddClipboardFormatListener(hWnd)) {
+				clipboard_initialized = true;
+				clipboard_init(hWnd);
+			}
 		}
 		return 0;
 
 	case WM_DESTROY:
-		clipboard_initialized = false;
+		if (clipboard_initialized) {
+			RemoveClipboardFormatListener(hWnd);
+			clipboard_initialized = false;
+		}
 		if (device_change_timer)
 			KillTimer(hWnd, 4);
 		device_change_timer = 0;
@@ -2227,6 +2461,9 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 	case WM_KILLFOCUS:
 		//write_log(_T("killfocus\n"));
 		focus = 0;
+		if (inresizing) {
+			EndCustomResize(hWnd, FALSE);
+		}
 		return 0;
 
 	case WM_MOUSELEAVE:
@@ -2236,66 +2473,68 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 
 	case WM_MOUSEMOVE:
 	{
-		int wm = dinput_winmouse();
+		if (!inresizing) {
+			int wm = dinput_winmouse();
 
-		monitor_off = 0;
-		if (!mouseinside) {
-			//write_log(_T("mouseinside\n"));
-			TRACKMOUSEEVENT tme = { 0 };
-			mouseinside = true;
-			tme.cbSize = sizeof tme;
-			tme.dwFlags = TME_LEAVE;
-			tme.hwndTrack = mon->hAmigaWnd;
-			TrackMouseEvent(&tme);
-		}
+			monitor_off = 0;
+			if (!mouseinside) {
+				//write_log(_T("mouseinside\n"));
+				TRACKMOUSEEVENT tme = { 0 };
+				mouseinside = true;
+				tme.cbSize = sizeof tme;
+				tme.dwFlags = TME_LEAVE;
+				tme.hwndTrack = mon->hAmigaWnd;
+				TrackMouseEvent(&tme);
+			}
 
-		mx = (signed short)LOWORD(lParam);
-		my = (signed short)HIWORD(lParam);
+			mx = (signed short)LOWORD(lParam);
+			my = (signed short)HIWORD(lParam);
 
-		if (log_winmouse)
-			write_log (_T("WM_MOUSEMOVE MON=%d NUM=%d ACT=%d FOCUS=%d CLIP=%d FS=%d %dx%d %dx%d\n"),
-				mon->monitor_id, wm, mouseactive, focus, mon_cursorclipped, isfullscreen (), mx, my, mon->mouseposx, mon->mouseposy);
+			if (log_winmouse)
+				write_log (_T("WM_MOUSEMOVE MON=%d NUM=%d ACT=%d FOCUS=%d CLIP=%d FS=%d %dx%d %dx%d\n"),
+					mon->monitor_id, wm, mouseactive, focus, mon_cursorclipped, isfullscreen (), mx, my, mon->mouseposx, mon->mouseposy);
 
-		if (rp_mouseevent(mx, my, -1, -1))
-			return 0;
+			if (rp_mouseevent(mx, my, -1, -1))
+				return 0;
 
-		mx -= mon->mouseposx;
-		my -= mon->mouseposy;
+			mx -= mon->mouseposx;
+			my -= mon->mouseposy;
 
-		if (recapture && isfullscreen() <= 0) {
-			enablecapture(mon->monitor_id);
-			return 0;
-		}
-
-		if (wm < 0 && (istablet || currprefs.input_tablet >= TABLET_MOUSEHACK)) {
-			/* absolute */
-			setmousestate(0, 0, mx, 1);
-			setmousestate(0, 1, my, 1);
-			return 0;
-		}
-		if (wm >= 0) {
-			if (istablet || currprefs.input_tablet >= TABLET_MOUSEHACK) {
-				/* absolute */
-				setmousestate(dinput_winmouse(), 0, mx, 1);
-				setmousestate(dinput_winmouse(), 1, my, 1);
+			if (recapture && isfullscreen() <= 0) {
+				enablecapture(mon->monitor_id);
 				return 0;
 			}
-			if (!focus || !mouseactive)
-				return DefWindowProc(hWnd, message, wParam, lParam);
-			/* relative */
-			int mxx = (mon->amigawinclip_rect.left - mon->amigawin_rect.left) + (mon->amigawinclip_rect.right - mon->amigawinclip_rect.left) / 2;
-			int myy = (mon->amigawinclip_rect.top - mon->amigawin_rect.top) + (mon->amigawinclip_rect.bottom - mon->amigawinclip_rect.top) / 2;
-			mx = mx - mxx;
-			my = my - myy;
-			setmousestate(dinput_winmouse(), 0, mx, 0);
-			setmousestate(dinput_winmouse(), 1, my, 0);
-		} else if (isfocus() < 0 && (istablet || currprefs.input_tablet >= TABLET_MOUSEHACK)) {
-			setmousestate(0, 0, mx, 1);
-			setmousestate(0, 1, my, 1);
+
+			if (wm < 0 && (istablet || currprefs.input_tablet >= TABLET_MOUSEHACK)) {
+				/* absolute */
+				setmousestate(0, 0, mx, 1);
+				setmousestate(0, 1, my, 1);
+				return 0;
+			}
+			if (wm >= 0) {
+				if (istablet || currprefs.input_tablet >= TABLET_MOUSEHACK) {
+					/* absolute */
+					setmousestate(dinput_winmouse(), 0, mx, 1);
+					setmousestate(dinput_winmouse(), 1, my, 1);
+					return 0;
+				}
+				if (!focus || !mouseactive)
+					return DefWindowProc(hWnd, message, wParam, lParam);
+				/* relative */
+				int mxx = (mon->amigawinclip_rect.left - mon->amigawin_rect.left) + (mon->amigawinclip_rect.right - mon->amigawinclip_rect.left) / 2;
+				int myy = (mon->amigawinclip_rect.top - mon->amigawin_rect.top) + (mon->amigawinclip_rect.bottom - mon->amigawinclip_rect.top) / 2;
+				mx = mx - mxx;
+				my = my - myy;
+				setmousestate(dinput_winmouse(), 0, mx, 0);
+				setmousestate(dinput_winmouse(), 1, my, 0);
+			} else if (isfocus() < 0 && (istablet || currprefs.input_tablet >= TABLET_MOUSEHACK)) {
+				setmousestate(0, 0, mx, 1);
+				setmousestate(0, 1, my, 1);
+			}
+			if (mon_cursorclipped || mouseactive)
+				setcursor(mon, LOWORD(lParam), HIWORD(lParam));
+			return 0;
 		}
-		if (mon_cursorclipped || mouseactive)
-			setcursor(mon, LOWORD(lParam), HIWORD(lParam));
-		return 0;
 	}
 	break;
 
@@ -2482,26 +2721,42 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 			case NM_RCLICK:
 			{
 				LPNMMOUSE lpnm = (LPNMMOUSE)lParam;
-				int num = (int)lpnm->dwItemSpec;
-				int df0 = 9;
-				if (num >= df0 && num <= df0 + 3) { // DF0-DF3
-					num -= df0;
-					if (nm->code == NM_RCLICK) {
-						disk_eject(num);
-					} else if (changed_prefs.floppyslots[num].dfxtype >= 0) {
-						DiskSelection(hWnd, IDC_DF0 + num, 0, &changed_prefs, NULL, NULL);
-						disk_insert(num, changed_prefs.floppyslots[num].df);
+				int led = statusbar_led((int)lpnm->dwItemSpec - window_led_joy_start - 1);
+				if (led == LED_DF3 && gui_data.md >= 0 && gui_data.drives[3].drive_disabled)
+					led = LED_MD;
+				switch (statusbar_action_for(led, nm->code == NM_RCLICK)) {
+				case STATUSBAR_DISK:
+					if (changed_prefs.floppyslots[led - LED_DF0].dfxtype >= 0) {
+						int drive = led - LED_DF0;
+						DiskSelection(hWnd, IDC_DF0 + drive, 0, &changed_prefs, NULL, NULL);
+						disk_insert(drive, changed_prefs.floppyslots[drive].df);
 					}
-				} else if (num == 5) {
-					if (nm->code == NM_CLICK) // POWER
-						inputdevice_add_inputcode(AKS_ENTERGUI, 1, NULL);
-					else
-						uae_reset(0, 1);
-				} else if (num == 4) {
+					break;
+				case STATUSBAR_EJECT:
+					disk_eject(led - LED_DF0);
+					break;
+				case STATUSBAR_SETTINGS:
+					inputdevice_add_inputcode(AKS_ENTERGUI, 1, NULL);
+					break;
+				case STATUSBAR_RESET:
+					uae_reset(0, 1);
+					break;
+				case STATUSBAR_RESUME:
 					if (pause_emulation) {
 						resumepaused(9);
 						setmouseactive(mon->monitor_id, 1);
 					}
+					break;
+				case STATUSBAR_CD:
+					gui_display(6);
+					break;
+				case STATUSBAR_EJECT_CD:
+					changed_prefs.cdslots[0].name[0] = 0;
+					changed_prefs.cdslots[0].inuse = false;
+					set_config_changed();
+					break;
+				default:
+					break;
 				}
 				return TRUE;
 			}
@@ -2510,20 +2765,9 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 	}
 	break;
 
-	case WM_CHANGECBCHAIN:
-		if (clipboard_initialized) {
-			if ((HWND)wParam == hwndNextViewer)
-				hwndNextViewer = (HWND)lParam;
-			else if (hwndNextViewer != NULL)
-				SendMessage(hwndNextViewer, message, wParam, lParam);
-			return 0;
-		}
-		break;
-	case WM_DRAWCLIPBOARD:
+	case WM_CLIPBOARDUPDATE:
 		if (clipboard_initialized) {
 			clipboard_changed(hWnd);
-			if (hwndNextViewer)
-				SendMessage(hwndNextViewer, message, wParam, lParam);
 			return 0;
 		}
 		break;
@@ -2596,23 +2840,6 @@ static LRESULT CALLBACK AmigaWindowProc(HWND hWnd, UINT message, WPARAM wParam, 
 	return DefWindowProc (hWnd, message, wParam, lParam);
 }
 
-static int canstretch(struct AmigaMonitor *mon)
-{
-	if (isfullscreen () != 0)
-		return 0;
-	if (!WIN32GFX_IsPicassoScreen(mon)) {
-		if (!currprefs.gfx_windowed_resize)
-			return 0;
-		if (currprefs.gf[GF_NORMAL].gfx_filter_autoscale == AUTOSCALE_RESIZE)
-			return 0;
-		return 1;
-	} else {
-		if (currprefs.win32_rtgallowscaling || currprefs.gf[GF_RTG].gfx_filter_autoscale)
-			return 1;
-	}
-	return 0;
-}
-
 static void plot (LPDRAWITEMSTRUCT lpDIS, int x, int y, int dx, int dy, int idx)
 {
 	COLORREF rgb;
@@ -2663,6 +2890,10 @@ static LRESULT CALLBACK MainWindowProc (HWND hWnd, UINT message, WPARAM wParam, 
 
 	if (all_events_disabled)
 		return 0;
+
+	if (inresizing && message == WM_MOUSEMOVE) {
+		CustomResizeMouseMove(mon, hWnd);
+	}
 
 	switch (message)
 	{
@@ -2734,7 +2965,7 @@ static LRESULT CALLBACK MainWindowProc (HWND hWnd, UINT message, WPARAM wParam, 
 	{
 		if (isfullscreen() == 0) {
 			RECT* const r = (RECT*)lParam;
-			SetWindowPos(hWnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+			xSetWindowPos(hWnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
 			return 0;
 		}
 		break;
@@ -2753,11 +2984,7 @@ static LRESULT CALLBACK MainWindowProc (HWND hWnd, UINT message, WPARAM wParam, 
 
 	case WM_ENTERSIZEMOVE:
 		mon->in_sizemove++;
-		mon->ratio_width = mon->amigawin_rect.right - mon->amigawinclip_rect.left;
-		mon->ratio_height = mon->amigawin_rect.bottom - mon->amigawinclip_rect.top;
-		mon->ratio_adjust_x = mon->ratio_width - (mon->mainwin_rect.right - mon->mainwin_rect.left);
-		mon->ratio_adjust_y = mon->ratio_height - (mon->mainwin_rect.bottom - mon->mainwin_rect.top);
-		mon->ratio_sizing = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+		getsizemove(mon);
 		break;
 
 	case WM_EXITSIZEMOVE:
@@ -2766,58 +2993,7 @@ static LRESULT CALLBACK MainWindowProc (HWND hWnd, UINT message, WPARAM wParam, 
 
 	case WM_WINDOWPOSCHANGED:
 		{
-			if (isfullscreen () > 0)
-				break;
-			if (mon->in_sizemove > 0)
-				break;
-			int iconic = IsIconic (hWnd);
-			if (mon->hAmigaWnd && hWnd == mon->hMainWnd && !iconic) {
-				//write_log (_T("WM_WINDOWPOSCHANGED MAIN\n"));
-				GetWindowRect(mon->hMainWnd, &mon->mainwin_rect);
-				updatewinrect(mon, false);
-				updatemouseclip(mon);
-				if (minimized) {
-					unsetminimized(mon->monitor_id);
-					winuae_active(mon, mon->hAmigaWnd, minimized);
-				}
-				if (isfullscreen() == 0) {
-					static int store_xy;
-					RECT rc2;
-					if (GetWindowRect (mon->hMainWnd, &rc2)) {
-						DWORD left = rc2.left - mon->win_x_diff;
-						DWORD top = rc2.top - mon->win_y_diff;
-						DWORD width = rc2.right - rc2.left;
-						DWORD height = rc2.bottom - rc2.top;
-						if (store_xy++) {
-							if (!mon->monitor_id) {
-								regsetint(NULL, _T("MainPosX"), left);
-								regsetint(NULL, _T("MainPosY"), top);
-							} else {
-								TCHAR buf[100];
-								_stprintf(buf, _T("MainPosX_%d"), mon->monitor_id);
-								regsetint(NULL, buf, left);
-								_stprintf(buf, _T("MainPosY_%d"), mon->monitor_id);
-								regsetint(NULL, buf, top);
-							}
-						}
-						changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.x = left;
-						changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.y = top;
-						if (canstretch(mon)) {
-							int w = mon->mainwin_rect.right - mon->mainwin_rect.left;
-							int h = mon->mainwin_rect.bottom - mon->mainwin_rect.top;
-							if (w != changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.width + mon->window_extra_width ||
-								h != changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.height + mon->window_extra_height) {
-									changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.width = w - mon->window_extra_width;
-									changed_prefs.gfx_monitor[mon->monitor_id].gfx_size_win.height = h - mon->window_extra_height;
-									set_config_changed();
-							}
-						}
-					}
-					if (mon->hStatusWnd)
-						SendMessage(mon->hStatusWnd, WM_SIZE, wParam, lParam);
-					return 0;
-				}
-			}
+			setsizemove(mon, hWnd);
 		}
 		break;
 
@@ -2872,7 +3048,7 @@ static LRESULT CALLBACK MainWindowProc (HWND hWnd, UINT message, WPARAM wParam, 
 				FillRect(lpDIS->hDC, &lpDIS->rcItem, mon->hStatusBkgB);
 				if (txt) {
 					SetBkMode(lpDIS->hDC, TRANSPARENT);
-					oc = SetTextColor(lpDIS->hDC, RGB(0x00, 0x00, 0x00));
+					oc = SetTextColor(lpDIS->hDC, g_darkModeEnabled ? dark_text_color : RGB(0x00, 0x00, 0x00));
 					DrawText(lpDIS->hDC, txt, uaetcslen(txt), &lpDIS->rcItem, flags);
 					SetTextColor(lpDIS->hDC, oc);
 				}
@@ -2945,7 +3121,13 @@ static LRESULT CALLBACK MainWindowProc (HWND hWnd, UINT message, WPARAM wParam, 
 				} else if (tflags & 8) {
 					oc = SetTextColor (lpDIS->hDC, RGB(0x00, 0xcc, 0x00)); // playing
 				} else {
-					oc = SetTextColor (lpDIS->hDC, GetSysColor ((tflags & 2) ? COLOR_BTNTEXT : COLOR_GRAYTEXT));
+					COLORREF c;
+					if (g_darkModeEnabled) {
+						c = (tflags & 2) ? dark_text_color : (dark_text_color & 0xfefefe) >> 1;
+					} else {
+						c = GetSysColor((tflags & 2) ? COLOR_BTNTEXT : COLOR_GRAYTEXT);
+					}
+					oc = SetTextColor (lpDIS->hDC, c);
 				}
 				if (tflags & 32) {
 					;
@@ -2966,7 +3148,35 @@ static LRESULT CALLBACK MainWindowProc (HWND hWnd, UINT message, WPARAM wParam, 
 		}
 		break;
 	}
-	
+
+	case WM_NCLBUTTONDOWN:
+	{
+		switch (wParam)
+		{
+			case HTLEFT:
+			case HTRIGHT:
+			case HTTOP:
+			case HTTOPLEFT:
+			case HTTOPRIGHT:
+			case HTBOTTOM:
+			case HTBOTTOMLEFT:
+			case HTBOTTOMRIGHT:
+			case HTCAPTION:
+				if (canstretch(mon)) {
+					SetForegroundWindow(hWnd);
+					StartCustomResize(mon, hWnd, HitTestToSizingEdge(wParam), GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+					return 0;
+				}
+				break;
+		}
+		break;
+	}
+	case WM_CANCELMODE:
+		if (inresizing) {
+			EndCustomResize(hWnd, FALSE);
+		}
+		break;
+
 	default:
 		break;
 
@@ -3031,22 +3241,30 @@ static LRESULT CALLBACK HiddenWindowProc (HWND hWnd, UINT message, WPARAM wParam
 			disk_eject (3);
 			break;
 		case ID_ST_DF0:
-			DiskSelection (isfullscreen() > 0 ? NULL : hWnd, IDC_DF0, 0, &changed_prefs, NULL, NULL);
-			disk_insert (0, changed_prefs.floppyslots[0].df);
+			DiskSelection(isfullscreen() > 0 ? NULL : hWnd, IDC_DF0, 0, &changed_prefs, NULL, NULL);
+			disk_insert(0, changed_prefs.floppyslots[0].df);
 			break;
 		case ID_ST_DF1:
-			DiskSelection (isfullscreen() > 0 ? NULL : hWnd, IDC_DF1, 0, &changed_prefs, NULL, NULL);
-			disk_insert (1, changed_prefs.floppyslots[0].df);
+			DiskSelection(isfullscreen() > 0 ? NULL : hWnd, IDC_DF1, 0, &changed_prefs, NULL, NULL);
+			disk_insert(1, changed_prefs.floppyslots[1].df);
 			break;
 		case ID_ST_DF2:
-			DiskSelection (isfullscreen() > 0 ? NULL : hWnd, IDC_DF2, 0, &changed_prefs, NULL, NULL);
-			disk_insert (2, changed_prefs.floppyslots[0].df);
+			DiskSelection(isfullscreen() > 0 ? NULL : hWnd, IDC_DF2, 0, &changed_prefs, NULL, NULL);
+			disk_insert(2, changed_prefs.floppyslots[2].df);
 			break;
 		case ID_ST_DF3:
-			DiskSelection (isfullscreen() > 0 ? NULL : hWnd, IDC_DF3, 0, &changed_prefs, NULL, NULL);
-			disk_insert (3, changed_prefs.floppyslots[0].df);
+			DiskSelection(isfullscreen() > 0 ? NULL : hWnd, IDC_DF3, 0, &changed_prefs, NULL, NULL);
+			disk_insert(3, changed_prefs.floppyslots[3].df);
 			break;
-
+		case ID_ST_DISPLAYS_CHIPSET:
+			toggle_rtg(0, 0);
+			break;
+		case ID_ST_MONITORS_PREVIOUSDISPLAY:
+			toggle_rtg(0, MAX_RTG_BOARDS + 1);
+			break;
+		case ID_ST_MONITORS_NEXTDISPLAY:
+			toggle_rtg(0, -1);
+			break;
 		}
 		break;
 	}
@@ -3082,6 +3300,7 @@ int handle_msgpump(bool vblank)
 
 bool handle_events (void)
 {
+	gdb_server_poll();
 	struct AmigaMonitor *mon = &AMonitors[0];
 	static int was_paused = 0;
 	static int cnt1, cnt2;
@@ -3101,7 +3320,7 @@ bool handle_events (void)
 			setpaused (pause_emulation);
 			was_paused = pause_emulation;
 			mon->manual_painting_needed++;
-			gui_fps (0, 0, 0);
+			gui_fps (0, gui_data.lines, gui_data.lace, 0, 0);
 			gui_led (LED_SND, 0, -1);
 			// we got just paused, report it to caller.
 			return 1;
@@ -3173,8 +3392,10 @@ void remove_brkhandler (void)
 
 static void WIN32_UnregisterClasses (void)
 {
-	systray (hHiddenWnd, TRUE);
-	DestroyWindow (hHiddenWnd);
+	if (hHiddenWnd) {
+		systray (hHiddenWnd, TRUE);
+		DestroyWindow (hHiddenWnd);
+	}
 }
 
 static int WIN32_RegisterClasses (void)
@@ -3516,13 +3737,13 @@ void toggle_mousegrab(void)
 static bool createbootlog = true;
 static bool logging_disabled = false;
 
-void logging_open (int bootlog, int append)
+bool logging_open(int bootlog, int append)
 {
 	TCHAR *outpath;
 	TCHAR debugfilename[MAX_DPATH];
 
 	if (logging_disabled && !winuaelog_temporary_enable)
-		return;
+		return true;
 
 	outpath = logpath;
 	debugfilename[0] = 0;
@@ -3539,8 +3760,10 @@ void logging_open (int bootlog, int append)
 	if (debugfilename[0]) {
 		if (!debugfile)
 			debugfile = log_open (debugfilename, append, bootlog, outpath);
+		return debugfile != NULL;
 	}
 #endif
+	return true;
 }
 
 typedef BOOL (WINAPI *LPFN_ISWOW64PROCESS) (HANDLE, PBOOL);
@@ -3564,9 +3787,12 @@ void logging_init (void)
 			start_path_data, LOG_NORMAL);
 		if (debugfile)
 			log_close (debugfile);
-		debugfile = 0;
+		debugfile = NULL;
 	}
-	logging_open (first ? 0 : 1, 0);
+	bool ok = logging_open(first ? 0 : 1, 0);
+	if (first == 1 && !ok) {
+		write_log(_T("Failed to create log file.\n"));
+	}
 	logging_started = 1;
 	first++;
 
@@ -3593,7 +3819,7 @@ void logging_init (void)
 		}
 	}
 
-	write_log (_T("\n%s (%d.%d.%d %s%s[%d])"), VersionStr,
+	write_log (_T("%s (%d.%d.%d %s%s[%d])"), VersionStr,
 		osVersion.dwMajorVersion, osVersion.dwMinorVersion, osVersion.dwBuildNumber, osVersion.szCSDVersion,
 		_tcslen (osVersion.szCSDVersion) > 0 ? _T(" ") : _T(""), os_admin);
 	write_log (_T(" %d-bit %X.%X.%X %d %s %d"),
@@ -3601,7 +3827,7 @@ void logging_init (void)
 		SystemInfo.wProcessorArchitecture, SystemInfo.wProcessorLevel, SystemInfo.wProcessorRevision,
 		SystemInfo.dwNumberOfProcessors, filedate, os_touch);
 	write_log (_T("\n(c) 1995-2001 Bernd Schmidt   - Core UAE concept and implementation.")
-		_T("\n(c) 1998-2023 Toni Wilen      - Win32 port, core code updates.")
+		_T("\n(c) 1998-2026 Toni Wilen      - Win32 port, core code updates.")
 		_T("\n(c) 1996-2001 Brian King      - Win32 port, Picasso96 RTG, and GUI.")
 		_T("\n(c) 1996-1999 Mathias Ortmann - Win32 port and bsdsocket support.")
 		_T("\n(c) 2000-2001 Bernd Meyer     - JIT engine.")
@@ -3631,6 +3857,8 @@ uae_u8 *save_log(int bootlog, size_t *len)
 
 	if (!logging_started)
 		return NULL;
+	if (debugfile)
+		fflush(debugfile);
 	f = _tfopen(bootlog ? LOG_BOOT : LOG_NORMAL, _T("rb"));
 	if (!f)
 		return NULL;
@@ -4134,28 +4362,28 @@ void target_quit (void)
 
 void target_fixup_options (struct uae_prefs *p)
 {
-	if (p->win32_automount_cddrives && !p->scsi)
+	if (p->host_automount_cddrives && !p->scsi)
 		p->scsi = 1;
-	if (p->win32_uaescsimode > UAESCSI_LAST)
-		p->win32_uaescsimode = UAESCSI_SPTI;
+	if (p->host_uaescsimode > UAESCSI_LAST)
+		p->host_uaescsimode = UAESCSI_SPTI;
 	bool paused = false;
 	bool nosound = false;
 	bool nojoy = true;
 	if (!paused) {
-		paused = p->win32_active_nocapture_pause;
-		nosound = p->win32_active_nocapture_nosound;
+		paused = p->host_active_nocapture_pause;
+		nosound = p->host_active_nocapture_nosound;
 	} else {
-		p->win32_active_nocapture_pause = p->win32_active_nocapture_nosound = true;
+		p->host_active_nocapture_pause = p->host_active_nocapture_nosound = true;
 		nosound = true;
 		nojoy = false;
 	}
 	if (!paused) {
-		paused = p->win32_inactive_pause;
-		nosound = p->win32_inactive_nosound;
-		nojoy = (p->win32_inactive_input & 4) == 0;
+		paused = p->host_inactive_pause;
+		nosound = p->host_inactive_nosound;
+		nojoy = (p->host_inactive_input & 4) == 0;
 	} else {
-		p->win32_inactive_pause = p->win32_inactive_nosound = true;
-		p->win32_inactive_input = 0;
+		p->host_inactive_pause = p->host_inactive_nosound = true;
+		p->host_inactive_input = 0;
 		nosound = true;
 		nojoy = true;
 	}
@@ -4163,15 +4391,13 @@ void target_fixup_options (struct uae_prefs *p)
 	if (p->rtgboards[0].rtgmem_type >= GFXBOARD_HARDWARE) {
 		p->rtg_hardwareinterrupt = false;
 		p->rtg_hardwaresprite = false;
-		p->win32_rtgmatchdepth = false;
-		p->color_mode = 5;
 	}
 
 	struct MultiDisplay *md = getdisplay(p, 0);
 	for (int j = 0; j < MAX_AMIGADISPLAYS; j++) {
 		if (p->gfx_monitor[j].gfx_size_fs.special == WH_NATIVE) {
 			int i;
-			for (i = 0; md->DisplayModes[i].depth >= 0; i++) {
+			for (i = 0; md->DisplayModes[i].inuse; i++) {
 				if (md->DisplayModes[i].res.width == md->rect.right - md->rect.left &&
 					md->DisplayModes[i].res.height == md->rect.bottom - md->rect.top) {
 					p->gfx_monitor[j].gfx_size_fs.width = md->DisplayModes[i].res.width;
@@ -4180,29 +4406,15 @@ void target_fixup_options (struct uae_prefs *p)
 					break;
 				}
 			}
-			if (md->DisplayModes[i].depth < 0) {
+			if (!md->DisplayModes[i].inuse) {
 				p->gfx_monitor[j].gfx_size_fs.special = 0;
 				write_log(_T("Native resolution not found.\n"));
 			}
 		}
 	}
-	/* switch from 32 to 16 or vice versa if mode does not exist */
-	if (1 || isfullscreen() > 0) {
-		int depth = p->color_mode == 5 ? 4 : 2;
-		for (int i = 0; md->DisplayModes[i].depth >= 0; i++) {
-			if (md->DisplayModes[i].depth == depth) {
-				depth = 0;
-				break;
-			}
-		}
-		if (depth) {
-			p->color_mode = p->color_mode == 5 ? 2 : 5;
-		}
-	}
-
 	if ((p->gfx_apmode[0].gfx_vsyncmode || p->gfx_apmode[1].gfx_vsyncmode) ) {
-		if (p->produce_sound && sound_devices[p->win32_soundcard]->type == SOUND_DEVICE_DS) {
-			p->win32_soundcard = 0;
+		if (p->produce_sound && sound_devices[p->host_soundcard]->type == SOUND_DEVICE_DS) {
+			p->host_soundcard = 0;
 		}
 	}
 
@@ -4214,46 +4426,48 @@ void target_default_options (struct uae_prefs *p, int type)
 	TCHAR buf[MAX_DPATH];
 	if (type == 2 || type == 0 || type == 3) {
 		p->win32_logfile = 0;
-		p->win32_active_nocapture_pause = 0;
-		p->win32_active_nocapture_nosound = 0;
-		p->win32_iconified_nosound = 1;
-		p->win32_iconified_pause = 1;
-		p->win32_iconified_input = 0;
-		p->win32_inactive_nosound = 0;
-		p->win32_inactive_pause = 0;
-		p->win32_inactive_input = 0;
+		p->host_active_nocapture_pause = 0;
+		p->host_active_nocapture_nosound = 0;
+		p->host_active_input = 1 | 2 | 4;
+		p->host_iconified_nosound = 1;
+		p->host_iconified_pause = 1;
+		p->host_iconified_input = 0;
+		p->host_inactive_nosound = 0;
+		p->host_inactive_pause = 0;
+		p->host_inactive_input = 0;
 		p->win32_ctrl_F11_is_quit = 0;
-		p->win32_soundcard = 0;
-		p->win32_samplersoundcard = -1;
+		p->host_soundcard = 0;
+		p->host_samplersoundcard = -1;
 		p->win32_minimize_inactive = 0;
 		p->win32_capture_always = false;
 		p->win32_start_minimized = false;
 		p->win32_start_uncaptured = false;
-		p->win32_active_capture_priority = 1;
+		p->host_active_capture_priority = 1;
 		//p->win32_active_nocapture_priority = 1;
-		p->win32_inactive_priority = 2;
-		p->win32_iconified_priority = 3;
+		p->host_inactive_priority = 2;
+		p->host_iconified_priority = 3;
 		p->win32_notaskbarbutton = false;
 		p->win32_nonotificationicon = false;
 		p->win32_main_alwaysontop = false;
 		p->win32_gui_alwaysontop = false;
-		p->win32_guikey = -1;
-		p->win32_automount_removable = 0;
-		p->win32_automount_drives = 0;
-		p->win32_automount_removabledrives = 0;
-		p->win32_automount_cddrives = 0;
-		p->win32_automount_netdrives = 0;
+		p->host_guikey = -1;
+		p->host_automount_removable = 0;
+		p->host_automount_drives = 0;
+		p->host_automount_removabledrives = 0;
+		p->host_automount_cddrives = 0;
+		p->host_automount_netdrives = 0;
 		p->win32_kbledmode = 1;
-		p->win32_uaescsimode = UAESCSI_CDEMU;
+		p->host_uaescsimode = UAESCSI_CDEMU;
 		p->win32_borderless = 0;
 		p->win32_blankmonitors = false;
 		p->win32_powersavedisabled = true;
+		p->win32_gui_control = false;
 		p->sana2 = 0;
-		p->win32_rtgmatchdepth = 1;
 		p->gf[GF_RTG].gfx_filter_autoscale = RTG_MODE_SCALE;
-		p->win32_rtgallowscaling = 0;
-		p->win32_rtgscaleaspectratio = -1;
-		p->win32_rtgvblankrate = 0;
+		p->host_rtgallowscaling = 0;
+		p->host_rtgscaleaspectratio = -1;
+		p->host_rtgnonsquarepixels = false;
+		p->host_rtgvblankrate = 0;
 		p->rtg_hardwaresprite = true;
 		p->rtg_overlay = true;
 		p->rtg_vgascreensplit = true;
@@ -4263,8 +4477,6 @@ void target_default_options (struct uae_prefs *p, int type)
 		p->win32_commandpathend[0] = 0;
 		p->win32_statusbar = 1;
 		p->gfx_api = 2;
-		if (p->gfx_api > 1)
-			p->color_mode = 5;
 		if (p->gf[GF_NORMAL].gfx_filter == 0)
 			p->gf[GF_NORMAL].gfx_filter = 1;
 		if (p->gf[GF_RTG].gfx_filter == 0)
@@ -4276,23 +4488,21 @@ void target_default_options (struct uae_prefs *p, int type)
 		p->aviout_yoffset = -1;
 	}
 	if (type == 1 || type == 0 || type == 3) {
-		p->win32_uaescsimode = UAESCSI_CDEMU;
-		p->win32_midioutdev = -2;
-		p->win32_midiindev = 0;
-		p->win32_midirouter = false;
-		p->win32_automount_removable = 0;
-		p->win32_automount_drives = 0;
-		p->win32_automount_removabledrives = 0;
-		p->win32_automount_cddrives = 0;
-		p->win32_automount_netdrives = 0;
+		p->host_uaescsimode = UAESCSI_CDEMU;
+		p->host_midioutdev = -2;
+		p->host_midiindev = 0;
+		p->host_midirouter = false;
+		p->host_automount_removable = 0;
+		p->host_automount_drives = 0;
+		p->host_automount_removabledrives = 0;
+		p->host_automount_cddrives = 0;
+		p->host_automount_netdrives = 0;
 		p->picasso96_modeflags = RGBFF_CLUT | RGBFF_R5G6B5PC | RGBFF_B8G8R8A8;
 		p->win32_filesystem_mangle_reserved_names = true;
 	}
 }
 
-static const TCHAR *scsimode[] = { _T("SCSIEMU"), _T("SPTI"), _T("SPTI+SCSISCAN"), NULL };
 static const TCHAR *statusbarmode[] = { _T("none"), _T("normal"), _T("extended"), NULL };
-static const TCHAR *configmult[] = { _T("1x"), _T("2x"), _T("3x"), _T("4x"), _T("5x"), _T("6x"), _T("7x"), _T("8x"), NULL };
 
 static struct midiportinfo *getmidiport (struct midiportinfo **mi, int devid)
 {
@@ -4309,89 +4519,71 @@ void target_save_options (struct zfile *f, struct uae_prefs *p)
 {
 	struct midiportinfo *midp;
 
-	cfgfile_target_write_bool (f, _T("middle_mouse"), (p->input_mouse_untrap & MOUSEUNTRAP_MIDDLEBUTTON) != 0);
+	hostcfg_save_options(f, p);
+
 	cfgfile_target_dwrite_bool (f, _T("logfile"), p->win32_logfile);
-	cfgfile_target_dwrite_bool (f, _T("map_drives"), p->win32_automount_drives);
-	cfgfile_target_dwrite_bool (f, _T("map_drives_auto"), p->win32_automount_removable);
-	cfgfile_target_dwrite_bool (f, _T("map_cd_drives"), p->win32_automount_cddrives);
-	cfgfile_target_dwrite_bool (f, _T("map_net_drives"), p->win32_automount_netdrives);
-	cfgfile_target_dwrite_bool (f, _T("map_removable_drives"), p->win32_automount_removabledrives);
+	cfgfile_target_dwrite_bool (f, _T("map_drives"), p->host_automount_drives);
+	cfgfile_target_dwrite_bool (f, _T("map_drives_auto"), p->host_automount_removable);
+	cfgfile_target_dwrite_bool (f, _T("map_cd_drives"), p->host_automount_cddrives);
+	cfgfile_target_dwrite_bool (f, _T("map_net_drives"), p->host_automount_netdrives);
+	cfgfile_target_dwrite_bool (f, _T("map_removable_drives"), p->host_automount_removabledrives);
 	serdevtoname (p->sername);
 	cfgfile_target_dwrite_str(f, _T("serial_port"), p->sername[0] ? p->sername : _T("none"));
 	sernametodev (p->sername);
 	cfgfile_target_dwrite_str_escape(f, _T("parallel_port"), p->prtname[0] ? p->prtname : _T("none"));
 
-	cfgfile_target_dwrite (f, _T("active_priority"), _T("%d"), priorities[p->win32_active_capture_priority].value);
-#if 0
-	cfgfile_target_dwrite (f, _T("active_not_captured_priority"), _T("%d"), priorities[p->win32_active_nocapture_priority].value);
-#endif
-	cfgfile_target_dwrite_bool(f, _T("active_not_captured_nosound"), p->win32_active_nocapture_nosound);
-	cfgfile_target_dwrite_bool(f, _T("active_not_captured_pause"), p->win32_active_nocapture_pause);
-	cfgfile_target_dwrite(f, _T("inactive_priority"), _T("%d"), priorities[p->win32_inactive_priority].value);
-	cfgfile_target_dwrite_bool(f, _T("inactive_nosound"), p->win32_inactive_nosound);
-	cfgfile_target_dwrite_bool(f, _T("inactive_pause"), p->win32_inactive_pause);
-	cfgfile_target_dwrite(f, _T("inactive_input"), _T("%d"), p->win32_inactive_input);
-	cfgfile_target_dwrite(f, _T("iconified_priority"), _T("%d"), priorities[p->win32_iconified_priority].value);
-	cfgfile_target_dwrite_bool(f, _T("iconified_nosound"), p->win32_iconified_nosound);
-	cfgfile_target_dwrite_bool(f, _T("iconified_pause"), p->win32_iconified_pause);
-	cfgfile_target_dwrite(f, _T("iconified_input"), _T("%d"), p->win32_iconified_input);
 	cfgfile_target_dwrite_bool(f, _T("inactive_iconify"), p->win32_minimize_inactive);
 	cfgfile_target_dwrite_bool(f, _T("active_capture_automatically"), p->win32_capture_always);
 	cfgfile_target_dwrite_bool(f, _T("start_iconified"), p->win32_start_minimized);
 	cfgfile_target_dwrite_bool(f, _T("start_not_captured"), p->win32_start_uncaptured);
+	cfgfile_target_dwrite_bool(f, _T("gui_control"), p->win32_gui_control);
 
 	cfgfile_target_dwrite_bool (f, _T("ctrl_f11_is_quit"), p->win32_ctrl_F11_is_quit);
 
-	cfgfile_target_dwrite (f, _T("midiout_device"), _T("%d"), p->win32_midioutdev);
-	cfgfile_target_dwrite (f, _T("midiin_device"), _T("%d"), p->win32_midiindev);
+	cfgfile_target_dwrite (f, _T("midiout_device"), _T("%d"), p->host_midioutdev);
+	cfgfile_target_dwrite (f, _T("midiin_device"), _T("%d"), p->host_midiindev);
 
-	midp = getmidiport (midioutportinfo, p->win32_midioutdev);
-	if (p->win32_midioutdev < -1)
+	midp = getmidiport (midioutportinfo, p->host_midioutdev);
+	if (p->host_midioutdev < -1)
 		cfgfile_target_dwrite_str_escape(f, _T("midiout_device_name"), _T("none"));
-	else if (p->win32_midioutdev == -1 || midp == NULL)
+	else if (p->host_midioutdev == -1 || midp == NULL)
 		cfgfile_target_dwrite_str_escape(f, _T("midiout_device_name"), _T("default"));
 	else
 		cfgfile_target_dwrite_str_escape(f, _T("midiout_device_name"), midp->name);
 
-	midp = getmidiport (midiinportinfo, p->win32_midiindev);
-	if (p->win32_midiindev < 0 || midp == NULL)
+	midp = getmidiport (midiinportinfo, p->host_midiindev);
+	if (p->host_midiindev < 0 || midp == NULL)
 		cfgfile_target_dwrite_str_escape(f, _T("midiin_device_name"), _T("none"));
 	else
 		cfgfile_target_dwrite_str_escape(f, _T("midiin_device_name"), midp->name);
-	cfgfile_target_dwrite_bool (f, _T("midirouter"), p->win32_midirouter);
+	cfgfile_target_dwrite_bool (f, _T("midirouter"), p->host_midirouter);
 			
-	cfgfile_target_dwrite_bool (f, _T("rtg_match_depth"), p->win32_rtgmatchdepth);
 	cfgfile_target_dwrite_bool(f, _T("rtg_scale_small"), p->gf[GF_RTG].gfx_filter_autoscale == 1);
 	cfgfile_target_dwrite_bool(f, _T("rtg_scale_center"), p->gf[GF_RTG].gfx_filter_autoscale == 2);
-	cfgfile_target_dwrite_bool (f, _T("rtg_scale_allow"), p->win32_rtgallowscaling);
+	cfgfile_target_dwrite_bool(f, _T("rtg_scale_allow"), p->host_rtgallowscaling);
+	cfgfile_target_dwrite_bool(f, _T("rtg_scale_nonsquarepixels"), p->host_rtgnonsquarepixels);
 	cfgfile_target_dwrite (f, _T("rtg_scale_aspect_ratio"), _T("%d:%d"),
-		p->win32_rtgscaleaspectratio >= 0 ? (p->win32_rtgscaleaspectratio / ASPECTMULT) : -1,
-		p->win32_rtgscaleaspectratio >= 0 ? (p->win32_rtgscaleaspectratio & (ASPECTMULT - 1)) : -1);
-	if (p->win32_rtgvblankrate <= 0)
-		cfgfile_target_dwrite_str (f, _T("rtg_vblank"), p->win32_rtgvblankrate == -1 ? _T("real") : (p->win32_rtgvblankrate == -2 ? _T("disabled") : _T("chipset")));
-	else
-		cfgfile_target_dwrite (f, _T("rtg_vblank"), _T("%d"), p->win32_rtgvblankrate);
+		p->host_rtgscaleaspectratio >= 0 ? (p->host_rtgscaleaspectratio / ASPECTMULT) : -1,
+		p->host_rtgscaleaspectratio >= 0 ? (p->host_rtgscaleaspectratio & (ASPECTMULT - 1)) : -1);
 	cfgfile_target_dwrite_bool (f, _T("borderless"), p->win32_borderless);
 	cfgfile_target_dwrite_bool (f, _T("blank_monitors"), p->win32_blankmonitors);
-	cfgfile_target_dwrite_str (f, _T("uaescsimode"), scsimode[p->win32_uaescsimode]);
 	cfgfile_target_dwrite_str (f, _T("statusbar"), statusbarmode[p->win32_statusbar]);
-	cfgfile_target_write (f, _T("soundcard"), _T("%d"), p->win32_soundcard);
-	if (p->win32_soundcard >= 0 && p->win32_soundcard < MAX_SOUND_DEVICES && sound_devices[p->win32_soundcard])
-		cfgfile_target_write_str (f, _T("soundcardname"), sound_devices[p->win32_soundcard]->cfgname);
-	if (p->win32_samplersoundcard >= 0 && p->win32_samplersoundcard < MAX_SOUND_DEVICES) {
-		cfgfile_target_write (f, _T("samplersoundcard"), _T("%d"), p->win32_samplersoundcard);
-		if (record_devices[p->win32_samplersoundcard])
-			cfgfile_target_write_str (f, _T("samplersoundcardname"), record_devices[p->win32_samplersoundcard]->cfgname);
+	cfgfile_target_write (f, _T("soundcard"), _T("%d"), p->host_soundcard);
+	if (p->host_soundcard >= 0 && p->host_soundcard < MAX_SOUND_DEVICES && sound_devices[p->host_soundcard])
+		cfgfile_target_write_str (f, _T("soundcardname"), sound_devices[p->host_soundcard]->cfgname);
+	if (p->host_samplersoundcard >= 0 && p->host_samplersoundcard < MAX_SOUND_DEVICES) {
+		cfgfile_target_write (f, _T("samplersoundcard"), _T("%d"), p->host_samplersoundcard);
+		if (record_devices[p->host_samplersoundcard])
+			cfgfile_target_write_str (f, _T("samplersoundcardname"), record_devices[p->host_samplersoundcard]->cfgname);
 	}
 
-	cfgfile_target_dwrite (f, _T("cpu_idle"), _T("%d"), p->cpu_idle);
 	cfgfile_target_dwrite_bool (f, _T("notaskbarbutton"), p->win32_notaskbarbutton);
 	cfgfile_target_dwrite_bool (f, _T("nonotificationicon"), p->win32_nonotificationicon);
 	cfgfile_target_dwrite_bool (f, _T("always_on_top"), p->win32_main_alwaysontop);
 	cfgfile_target_dwrite_bool (f, _T("gui_always_on_top"), p->win32_gui_alwaysontop);
 	cfgfile_target_dwrite_bool (f, _T("no_recyclebin"), p->win32_norecyclebin);
-	if (p->win32_guikey >= 0)
-		cfgfile_target_dwrite (f, _T("guikey"), _T("0x%x"), p->win32_guikey);
+	if (p->host_guikey >= 0)
+		cfgfile_target_dwrite (f, _T("guikey"), _T("0x%x"), p->host_guikey);
 	cfgfile_target_dwrite (f, _T("kbledmode"), _T("%d"), p->win32_kbledmode);
 	cfgfile_target_dwrite_bool (f, _T("powersavedisabled"), p->win32_powersavedisabled);
 	cfgfile_target_dwrite_str (f, _T("exec_before"), p->win32_commandpathstart);
@@ -4411,38 +4603,11 @@ void target_save_options (struct zfile *f, struct uae_prefs *p)
 	if (scsiromselected > 0)
 		cfgfile_target_write(f, _T("expansion_gui_page"), expansionroms[scsiromselected].name);
 
-	cfgfile_target_dwrite(f, _T("recording_width"), _T("%d"), p->aviout_width);
-	cfgfile_target_dwrite(f, _T("recording_height"), _T("%d"), p->aviout_height);
-	cfgfile_target_dwrite(f, _T("recording_x"), _T("%d"), p->aviout_xoffset);
-	cfgfile_target_dwrite(f, _T("recording_y"), _T("%d"), p->aviout_yoffset);
-	cfgfile_target_dwrite(f, _T("screenshot_width"), _T("%d"), p->screenshot_width);
-	cfgfile_target_dwrite(f, _T("screenshot_height"), _T("%d"), p->screenshot_height);
-	cfgfile_target_dwrite(f, _T("screenshot_x"), _T("%d"), p->screenshot_xoffset);
-	cfgfile_target_dwrite(f, _T("screenshot_y"), _T("%d"), p->screenshot_yoffset);
-	cfgfile_target_dwrite(f, _T("screenshot_min_width"), _T("%d"), p->screenshot_min_width);
-	cfgfile_target_dwrite(f, _T("screenshot_min_height"), _T("%d"), p->screenshot_min_height);
-	cfgfile_target_dwrite(f, _T("screenshot_max_width"), _T("%d"), p->screenshot_max_width);
-	cfgfile_target_dwrite(f, _T("screenshot_max_height"), _T("%d"), p->screenshot_max_height);
-	cfgfile_target_dwrite(f, _T("screenshot_output_width_limit"), _T("%d"), p->screenshot_output_width);
-	cfgfile_target_dwrite(f, _T("screenshot_output_height_limit"), _T("%d"), p->screenshot_output_height);
-	cfgfile_target_dwrite_str(f, _T("screenshot_mult_width"), configmult[p->screenshot_xmult]);
-	cfgfile_target_dwrite_str(f, _T("screenshot_mult_height"), configmult[p->screenshot_ymult]);
 }
 
 void target_restart (void)
 {
 	gui_restart ();
-}
-
-static int fetchpri (int pri, int defpri)
-{
-	int i = 0;
-	while (priorities[i].name) {
-		if (priorities[i].value == pri)
-			return i;
-		i++;
-	}
-	return defpri;
 }
 
 TCHAR *target_expand_environment (const TCHAR *path, TCHAR *out, int maxlen)
@@ -4474,66 +4639,40 @@ static const TCHAR *obsolete[] = {
 
 static int target_parse_option_hardware(struct uae_prefs *p, const TCHAR *option, const TCHAR *value)
 {
-	TCHAR tmpbuf[CONFIG_BLEN];
-
-	if (cfgfile_string(option, value, _T("rtg_vblank"), tmpbuf, sizeof tmpbuf / sizeof(TCHAR))) {
-		if (!_tcscmp(tmpbuf, _T("real"))) {
-			p->win32_rtgvblankrate = -1;
-			return 1;
-		}
-		if (!_tcscmp(tmpbuf, _T("disabled"))) {
-			p->win32_rtgvblankrate = -2;
-			return 1;
-		}
-		if (!_tcscmp(tmpbuf, _T("chipset"))) {
-			p->win32_rtgvblankrate = 0;
-			return 1;
-		}
-		p->win32_rtgvblankrate = _tstol(tmpbuf);
-		return 1;
-	}
-
+	if (!_tcscmp(option, _T("rtg_vblank")))
+		return hostcfg_parse_option(p, option, value, HOSTCFG_WINDOWS);
 	return 0;
 }
 
 static int target_parse_option_host(struct uae_prefs *p, const TCHAR *option, const TCHAR *value)
 {
 	TCHAR tmpbuf[CONFIG_BLEN];
-	int v;
 	bool tbool;
 
-	if (cfgfile_yesno(option, value, _T("middle_mouse"), &tbool)) {
-		if (tbool)
-			p->input_mouse_untrap |= MOUSEUNTRAP_MIDDLEBUTTON;
-		else
-			p->input_mouse_untrap &= ~MOUSEUNTRAP_MIDDLEBUTTON;
-		return 1;
-	}
+	if (!_tcscmp(option, _T("activepriority")))
+		return hostcfg_parse_option(p, _T("active_priority"), value, HOSTCFG_WINDOWS);
 
-	if (cfgfile_yesno(option, value, _T("map_drives"), &p->win32_automount_drives)
-		|| cfgfile_yesno(option, value, _T("map_drives_auto"), &p->win32_automount_removable)
-		|| cfgfile_yesno(option, value, _T("map_cd_drives"), &p->win32_automount_cddrives)
-		|| cfgfile_yesno(option, value, _T("map_net_drives"), &p->win32_automount_netdrives)
-		|| cfgfile_yesno(option, value, _T("map_removable_drives"), &p->win32_automount_removabledrives)
+	// RTG vblank belongs to hardware-only configurations on Windows.
+	if (_tcscmp(option, _T("rtg_vblank")) &&
+		hostcfg_parse_option(p, option, value, HOSTCFG_WINDOWS))
+		return 1;
+
+	if (cfgfile_yesno(option, value, _T("map_drives"), &p->host_automount_drives)
+		|| cfgfile_yesno(option, value, _T("map_drives_auto"), &p->host_automount_removable)
+		|| cfgfile_yesno(option, value, _T("map_cd_drives"), &p->host_automount_cddrives)
+		|| cfgfile_yesno(option, value, _T("map_net_drives"), &p->host_automount_netdrives)
+		|| cfgfile_yesno(option, value, _T("map_removable_drives"), &p->host_automount_removabledrives)
 		|| cfgfile_yesno(option, value, _T("logfile"), &p->win32_logfile)
 		|| cfgfile_yesno(option, value, _T("networking"), &p->socket_emu)
 		|| cfgfile_yesno(option, value, _T("borderless"), &p->win32_borderless)
 		|| cfgfile_yesno(option, value, _T("blank_monitors"), &p->win32_blankmonitors)
-		|| cfgfile_yesno(option, value, _T("active_not_captured_pause"), &p->win32_active_nocapture_pause)
-		|| cfgfile_yesno(option, value, _T("active_not_captured_nosound"), &p->win32_active_nocapture_nosound)
-		|| cfgfile_yesno(option, value, _T("inactive_pause"), &p->win32_inactive_pause)
-		|| cfgfile_yesno(option, value, _T("inactive_nosound"), &p->win32_inactive_nosound)
-		|| cfgfile_intval(option, value, _T("inactive_input"), &p->win32_inactive_input, 1)
-		|| cfgfile_yesno(option, value, _T("iconified_pause"), &p->win32_iconified_pause)
-		|| cfgfile_yesno(option, value, _T("iconified_nosound"), &p->win32_iconified_nosound)
-		|| cfgfile_intval(option, value, _T("iconified_input"), &p->win32_iconified_input, 1)
 		|| cfgfile_yesno(option, value, _T("ctrl_f11_is_quit"), &p->win32_ctrl_F11_is_quit)
 		|| cfgfile_yesno(option, value, _T("no_recyclebin"), &p->win32_norecyclebin)
-		|| cfgfile_intval(option, value, _T("midi_device"), &p->win32_midioutdev, 1)
-		|| cfgfile_intval(option, value, _T("midiout_device"), &p->win32_midioutdev, 1)
-		|| cfgfile_intval(option, value, _T("midiin_device"), &p->win32_midiindev, 1)
-		|| cfgfile_yesno(option, value, _T("midirouter"), &p->win32_midirouter)
-		|| cfgfile_intval(option, value, _T("samplersoundcard"), &p->win32_samplersoundcard, 1)
+		|| cfgfile_intval(option, value, _T("midi_device"), &p->host_midioutdev, 1)
+		|| cfgfile_intval(option, value, _T("midiout_device"), &p->host_midioutdev, 1)
+		|| cfgfile_intval(option, value, _T("midiin_device"), &p->host_midiindev, 1)
+		|| cfgfile_yesno(option, value, _T("midirouter"), &p->host_midirouter)
+		|| cfgfile_intval(option, value, _T("samplersoundcard"), &p->host_samplersoundcard, 1)
 		|| cfgfile_yesno(option, value, _T("notaskbarbutton"), &p->win32_notaskbarbutton)
 		|| cfgfile_yesno(option, value, _T("nonotificationicon"), &p->win32_nonotificationicon)
 		|| cfgfile_yesno(option, value, _T("always_on_top"), &p->win32_main_alwaysontop)
@@ -4545,7 +4684,7 @@ static int target_parse_option_host(struct uae_prefs *p, const TCHAR *option, co
 		|| cfgfile_string(option, value, _T("parjoyport1"), p->win32_parjoyport1, sizeof p->win32_parjoyport1 / sizeof(TCHAR))
 		|| cfgfile_string(option, value, _T("gui_page"), p->win32_guipage, sizeof p->win32_guipage / sizeof(TCHAR))
 		|| cfgfile_string(option, value, _T("gui_active_page"), p->win32_guiactivepage, sizeof p->win32_guiactivepage / sizeof(TCHAR))
-		|| cfgfile_intval(option, value, _T("guikey"), &p->win32_guikey, 1)
+		|| cfgfile_intval(option, value, _T("guikey"), &p->host_guikey, 1)
 		|| cfgfile_intval(option, value, _T("kbledmode"), &p->win32_kbledmode, 1)
 		|| cfgfile_yesno(option, value, _T("filesystem_mangle_reserved_names"), &p->win32_filesystem_mangle_reserved_names)
 		|| cfgfile_yesno(option, value, _T("right_control_is_right_win"), &p->right_control_is_right_win_key)
@@ -4553,32 +4692,9 @@ static int target_parse_option_host(struct uae_prefs *p, const TCHAR *option, co
 		|| cfgfile_yesno(option, value, _T("warn_exit"), &p->win32_warn_exit)
 		|| cfgfile_intval(option, value, _T("extraframewait"), &extraframewait, 1)
 		|| cfgfile_intval(option, value, _T("extraframewait_us"), &extraframewait2, 1)
-		|| cfgfile_intval(option, value, _T("framelatency"), &forcedframelatency, 1)
-		|| cfgfile_intval(option, value, _T("cpu_idle"), &p->cpu_idle, 1))
+		|| cfgfile_intval(option, value, _T("framelatency"), &forcedframelatency, 1))
 		return 1;
 
-	if (cfgfile_intval(option, value, _T("recording_width"), &p->aviout_width, 1)
-		|| cfgfile_intval(option, value, _T("recording_height"), &p->aviout_height, 1)
-		|| cfgfile_intval(option, value, _T("recording_x"), &p->aviout_xoffset, 1)
-		|| cfgfile_intval(option, value, _T("recording_y"), &p->aviout_yoffset, 1)
-
-		|| cfgfile_intval(option, value, _T("screenshot_width"), &p->screenshot_width, 1)
-		|| cfgfile_intval(option, value, _T("screenshot_height"), &p->screenshot_height, 1)
-		|| cfgfile_intval(option, value, _T("screenshot_x"), &p->screenshot_xoffset, 1)
-		|| cfgfile_intval(option, value, _T("screenshot_y"), &p->screenshot_yoffset, 1)
-		|| cfgfile_intval(option, value, _T("screenshot_min_width"), &p->screenshot_min_width, 1)
-		|| cfgfile_intval(option, value, _T("screenshot_min_height"), &p->screenshot_min_height, 1)
-		|| cfgfile_intval(option, value, _T("screenshot_max_width"), &p->screenshot_max_width, 1)
-		|| cfgfile_intval(option, value, _T("screenshot_max_height"), &p->screenshot_max_height, 1)
-		|| cfgfile_intval(option, value, _T("screenshot_output_width_limit"), &p->screenshot_output_width, 1)
-		|| cfgfile_intval(option, value, _T("screenshot_output_height_limit"), &p->screenshot_output_height, 1))
-		return 1;
-
-	if (cfgfile_strval(option, value, _T("screenshot_mult_width"), &p->screenshot_xmult, configmult, 0))
-		return 1;
-	if (cfgfile_strval(option, value, _T("screenshot_mult_height"), &p->screenshot_ymult, configmult, 0))
-		return 1;
-		
 	if (cfgfile_string(option, value, _T("expansion_gui_page"), tmpbuf, sizeof tmpbuf / sizeof(TCHAR))) {
 		TCHAR *p = _tcschr(tmpbuf, ',');
 		if (p != NULL)
@@ -4592,7 +4708,7 @@ static int target_parse_option_host(struct uae_prefs *p, const TCHAR *option, co
 		return 1;
 	}
 
-	if (cfgfile_yesno(option, value, _T("rtg_match_depth"), &p->win32_rtgmatchdepth))
+	if (cfgfile_yesno(option, value, _T("rtg_match_depth"), &tbool))
 		return 1;
 	if (cfgfile_yesno(option, value, _T("rtg_scale_small"), &tbool)) {
 		p->gf[GF_RTG].gfx_filter_autoscale = tbool ? RTG_MODE_SCALE : 0;
@@ -4603,37 +4719,39 @@ static int target_parse_option_host(struct uae_prefs *p, const TCHAR *option, co
 			p->gf[GF_RTG].gfx_filter_autoscale = RTG_MODE_CENTER;
 		return 1;
 	}
-	if (cfgfile_yesno(option, value, _T("rtg_scale_allow"), &p->win32_rtgallowscaling))
+	if (cfgfile_yesno(option, value, _T("rtg_scale_allow"), &p->host_rtgallowscaling))
+		return 1;
+	if (cfgfile_yesno(option, value, _T("rtg_scale_nonsquarepixels"), &p->host_rtgnonsquarepixels))
 		return 1;
 
-	if (cfgfile_intval(option, value, _T("soundcard"), &p->win32_soundcard, 1)) {
-		if (p->win32_soundcard < 0 || p->win32_soundcard >= MAX_SOUND_DEVICES || sound_devices[p->win32_soundcard] == NULL)
-			p->win32_soundcard = 0;
+	if (cfgfile_intval(option, value, _T("soundcard"), &p->host_soundcard, 1)) {
+		if (p->host_soundcard < 0 || p->host_soundcard >= MAX_SOUND_DEVICES || sound_devices[p->host_soundcard] == NULL)
+			p->host_soundcard = 0;
 		return 1;
 	}
 
 	if (cfgfile_string(option, value, _T("soundcardname"), tmpbuf, sizeof tmpbuf / sizeof(TCHAR))) {
 		int num;
 
-		num = p->win32_soundcard;
-		p->win32_soundcard = -1;
+		num = p->host_soundcard;
+		p->host_soundcard = -1;
 		for (int i = 0; i < MAX_SOUND_DEVICES && sound_devices[i] ; i++) {
 			if (i < num)
 				continue;
 			if (!_tcscmp(sound_devices[i]->cfgname, tmpbuf)) {
-				p->win32_soundcard = i;
+				p->host_soundcard = i;
 				break;
 			}
 		}
-		if (p->win32_soundcard < 0) {
+		if (p->host_soundcard < 0) {
 			for (int i = 0; i < MAX_SOUND_DEVICES && sound_devices[i]; i++) {
 				if (!_tcscmp(sound_devices[i]->cfgname, tmpbuf)) {
-					p->win32_soundcard = i;
+					p->host_soundcard = i;
 					break;
 				}
 			}
 		}
-		if (p->win32_soundcard < 0) {
+		if (p->host_soundcard < 0) {
 			for (int i = 0; i < MAX_SOUND_DEVICES && sound_devices[i]; i++) {
 				if (!sound_devices[i]->prefix)
 					continue;
@@ -4643,33 +4761,33 @@ static int target_parse_option_host(struct uae_prefs *p, const TCHAR *option, co
 					!_tcsncmp(sound_devices[i]->prefix, tmpbuf, prefixlen) &&
 					((tmplen > prefixlen && tmpbuf[prefixlen] == ':')
 					|| tmplen == prefixlen)) {
-					p->win32_soundcard = i;
+					p->host_soundcard = i;
 					break;
 				}
 			}
 
 		}
-		if (p->win32_soundcard < 0)
-			p->win32_soundcard = num;
+		if (p->host_soundcard < 0)
+			p->host_soundcard = num;
 		return 1;
 	}
 	if (cfgfile_string(option, value, _T("samplersoundcardname"), tmpbuf, sizeof tmpbuf / sizeof(TCHAR))) {
 		int num;
 
-		num = p->win32_samplersoundcard;
-		p->win32_samplersoundcard = -1;
+		num = p->host_samplersoundcard;
+		p->host_samplersoundcard = -1;
 		for (int i = 0; i < MAX_SOUND_DEVICES && record_devices[i]; i++) {
 			if (i < num)
 				continue;
 			if (!_tcscmp(record_devices[i]->cfgname, tmpbuf)) {
-				p->win32_samplersoundcard = i;
+				p->host_samplersoundcard = i;
 				break;
 			}
 		}
-		if (p->win32_samplersoundcard < 0) {
+		if (p->host_samplersoundcard < 0) {
 			for (int i = 0; i < MAX_SOUND_DEVICES && record_devices[i]; i++) {
 				if (!_tcscmp(record_devices[i]->cfgname, tmpbuf)) {
-					p->win32_samplersoundcard = i;
+					p->host_samplersoundcard = i;
 					break;
 				}
 			}
@@ -4681,57 +4799,27 @@ static int target_parse_option_host(struct uae_prefs *p, const TCHAR *option, co
 		int v1, v2;
 		TCHAR *s;
 
-		p->win32_rtgscaleaspectratio = -1;
+		p->host_rtgscaleaspectratio = -1;
 		v1 = _tstol(tmpbuf);
 		s = _tcschr(tmpbuf, ':');
 		if (s) {
 			v2 = _tstol(s + 1);
 			if (v1 < 0 || v2 < 0)
-				p->win32_rtgscaleaspectratio = -1;
+				p->host_rtgscaleaspectratio = -1;
 			else if (v1 == 0 || v2 == 0)
-				p->win32_rtgscaleaspectratio = 0;
+				p->host_rtgscaleaspectratio = 0;
 			else
-				p->win32_rtgscaleaspectratio = v1 * ASPECTMULT + v2;
+				p->host_rtgscaleaspectratio = v1 * ASPECTMULT + v2;
 		}
-		return 1;
-	}
-
-	if (cfgfile_strval(option, value, _T("uaescsimode"), &p->win32_uaescsimode, scsimode, 0)) {
-		// force SCSIEMU if pre 2.3 configuration
-		if (p->config_version < ((2 << 16) | (3 << 8)))
-			p->win32_uaescsimode = UAESCSI_CDEMU;
 		return 1;
 	}
 
 	if (cfgfile_strval(option, value, _T("statusbar"), &p->win32_statusbar, statusbarmode, 0))
 		return 1;
 
-	if (cfgfile_intval(option, value, _T("active_priority"), &v, 1) || cfgfile_intval (option, value, _T("activepriority"), &v, 1)) {
-		p->win32_active_capture_priority = fetchpri (v, 1);
-		p->win32_active_nocapture_pause = false;
-		p->win32_active_nocapture_nosound = false;
-		return 1;
-	}
-
-#if 0
-	if (cfgfile_intval (option, value, _T("active_not_captured_priority"), &v, 1)) {
-		p->win32_active_nocapture_priority = fetchpri (v, 1);
-		return 1;
-	}
-#endif
-
 	if (cfgfile_yesno(option, value, _T("active_capture_automatically"), &p->win32_capture_always))
 		return 1;
 
-	if (cfgfile_intval(option, value, _T("inactive_priority"), &v, 1)) {
-		p->win32_inactive_priority = fetchpri (v, 1);
-		return 1;
-	}
-	if (cfgfile_intval(option, value, _T("iconified_priority"), &v, 1)) {
-		p->win32_iconified_priority = fetchpri (v, 2);
-		return 1;
-	}
-	
 	if (cfgfile_yesno(option, value, _T("inactive_iconify"), &p->win32_minimize_inactive))
 		return 1;
 
@@ -4739,6 +4827,9 @@ static int target_parse_option_host(struct uae_prefs *p, const TCHAR *option, co
 		return 1;
 
 	if (cfgfile_yesno(option, value, _T("start_not_captured"), &p->win32_start_uncaptured))
+		return 1;
+
+	if (cfgfile_yesno(option, value, _T("gui_control"), &p->win32_gui_control))
 		return 1;
 
 	if (cfgfile_string_escape(option, value, _T("serial_port"), &p->sername[0], 256)) {
@@ -4750,39 +4841,47 @@ static int target_parse_option_host(struct uae_prefs *p, const TCHAR *option, co
 		return 1;
 	}
 
-	if (cfgfile_string_escape(option, value, _T("parallel_port"), &p->prtname[0], 256)) {
+	if (cfgfile_string_escape(option, value, _T("parallel_port"), &p->prtname[0], sizeof(p->prtname) / sizeof(TCHAR))) {
 		if (!_tcscmp(p->prtname, _T("none")))
 			p->prtname[0] = 0;
 		if (!_tcscmp(p->prtname, _T("default"))) {
 			p->prtname[0] = 0;
-			DWORD size = 256;
+			DWORD size = sizeof(p->prtname) / sizeof(TCHAR);
 			GetDefaultPrinter(p->prtname, &size);
 		}
 		return 1;
 	}
 
-	if (cfgfile_string_escape(option, value, _T("midiout_device_name"), tmpbuf, 256)) {
-		p->win32_midioutdev = -2;
-		if (!_tcsicmp (tmpbuf, _T("default")) || (midioutportinfo[0] && !_tcsicmp (tmpbuf, midioutportinfo[0]->name)))
-			p->win32_midioutdev = -1;
+	if (cfgfile_string_escape(option, value, _T("midiout_device_name"), tmpbuf, sizeof(tmpbuf) / sizeof(TCHAR))) {
+		p->host_midioutdev = -2;
+		if (!_tcsicmp (tmpbuf, _T("default"))) {
+			p->host_midioutdev = -1;
+		}
 		for (int i = 0; i < MAX_MIDI_PORTS && midioutportinfo[i]; i++) {
 			if (!_tcsicmp (midioutportinfo[i]->name, tmpbuf)) {
-				p->win32_midioutdev = midioutportinfo[i]->devid;
+				p->host_midioutdev = midioutportinfo[i]->devid;
 			}
 		}
 		return 1;
 	}
-	if (cfgfile_string_escape(option, value, _T("midiin_device_name"), tmpbuf, 256)) {
-		p->win32_midiindev = -1;
+	if (cfgfile_string_escape(option, value, _T("midiin_device_name"), tmpbuf, sizeof(tmpbuf) / sizeof(TCHAR))) {
+		p->host_midiindev = -1;
 		for (int i = 0; i < MAX_MIDI_PORTS && midiinportinfo[i]; i++) {
 			if (!_tcsicmp (midiinportinfo[i]->name, tmpbuf)) {
-				p->win32_midiindev = midiinportinfo[i]->devid;
+				p->host_midiindev = midiinportinfo[i]->devid;
 			}
 		}
 		return 1;
 	}
 
 	return 0;
+}
+
+int target_parse_compat_option(struct uae_prefs *p, const TCHAR *option, const TCHAR *value, int type)
+{
+	if (!hostcfg_is_compat_option(option))
+		return 0;
+	return target_parse_option(p, option, value, type);
 }
 
 int target_parse_option(struct uae_prefs *p, const TCHAR *option, const TCHAR *value, int type)
@@ -4844,6 +4943,11 @@ void fetch_ripperpath(TCHAR *out, int size)
 }
 void fetch_statefilepath(TCHAR *out, int size)
 {
+	if (path_statefile[0]) {
+		_tcsncpy(out, path_statefile, size);
+		fixtrailing(out);
+		return;
+	}
 	fetch_path(_T("StatefilePath"), out, size);
 }
 void fetch_inputfilepath(TCHAR *out, int size)
@@ -5099,7 +5203,7 @@ static void romlist_add2 (const TCHAR *path, struct romdata *rd)
 }
 
 extern int scan_roms (HWND, int);
-void read_rom_list (void)
+void read_rom_list(bool initial)
 {
 	TCHAR tmp2[1000];
 	int idx, idx2;
@@ -5113,6 +5217,9 @@ void read_rom_list (void)
 	if (fkey == NULL)
 		return;
 	if (!exists || forceroms) {
+		if (initial) {
+			scaleresource_init(NULL, 0);
+		}
 		load_keyring (NULL, NULL);
 		scan_roms (NULL, forceroms ? 0 : 1);
 	}
@@ -5552,7 +5659,8 @@ static void target_load_debugger_config(void)
 {
 	int size;
 
-	disasm_flags = DISASM_FLAG_LC_MNEMO | DISASM_FLAG_LC_REG | DISASM_FLAG_LC_SIZE | DISASM_FLAG_LC_HEX | DISASM_FLAG_CC | DISASM_FLAG_EA | DISASM_FLAG_VAL | DISASM_FLAG_WORDS;
+	disasm_flags = DISASM_FLAG_LC_MNEMO | DISASM_FLAG_LC_REG | DISASM_FLAG_LC_SIZE | DISASM_FLAG_LC_HEX |
+		DISASM_FLAG_CC | DISASM_FLAG_EA | DISASM_FLAG_VAL | DISASM_FLAG_WORDS;
 	disasm_min_words = 5;
 	disasm_max_words = 16;
 	disasm_hexprefix[0] = '$';
@@ -5651,8 +5759,11 @@ static void WIN32_HandleRegistryStuff (void)
 
 	if (regexists (NULL, _T("SoundDriverMask"))) {
 		regqueryint (NULL, _T("SoundDriverMask"), &sounddrivermask);
+		if (!sounddrivermask) {
+			sounddrivermask = SOUNDDRIVER_WASAPI;
+		}
 	} else {
-		sounddrivermask = 2;
+		sounddrivermask = SOUNDDRIVER_WASAPI;
 		regsetint (NULL, _T("SoundDriverMask"), sounddrivermask);
 	}
 
@@ -5700,6 +5811,9 @@ static void WIN32_HandleRegistryStuff (void)
 	if (!regqueryint (NULL, _T("QuickStartMode"), &quickstart))
 		quickstart = 1;
 
+	regqueryint(NULL, _T("KeySwapBackslashF11"), &key_swap_hack);
+	regqueryint(NULL, _T("KeyEndPageUp"), &key_swap_end_pgup);
+
 	tmp[0] = 0;
 	size = sizeof(tmp) / sizeof(TCHAR);
 	if (regquerystr(NULL, _T("FloppyBridge"), tmp, &size)) {
@@ -5731,14 +5845,48 @@ static void WIN32_HandleRegistryStuff (void)
 	regclosetree (read_disk_history (HISTORY_FLOPPY));
 	regclosetree (read_disk_history (HISTORY_CD));
 	associate_init_extensions ();
-	read_rom_list ();
+	read_rom_list(true);
 	load_keyring (NULL, NULL);
 	target_load_debugger_config();
 }
 
-#if WINUAEPUBLICBETA > 0
+void target_setdefaultstatefilename(const TCHAR *name)
+{
+	TCHAR path[MAX_DPATH];
+	fetch_statefilepath(path, sizeof(path) / sizeof(TCHAR));
+	if (!name || !name[0]) {
+		_tcscat(path, _T("default.uss"));
+	} else {
+		const TCHAR *p2 = _tcsrchr(name, '\\');
+		const TCHAR *p3 = _tcsrchr(name, '/');
+		const TCHAR *p1 = NULL;
+		if (p2 >= p3) {
+			p1 = p2;
+		} else if (p3 >= p2) {
+			p1 = p3;
+		}
+		if (p1) {
+			_tcscat(path, p1 + 1);
+		} else {
+			_tcscat(path, name);
+		}
+		const TCHAR *p = _tcsrchr(path, '.');
+		if (p) {
+			path[_tcslen(path) - ((path + _tcslen(path)) - p)] = 0;
+			_tcscat(path, _T(".uss"));
+		}
+	}
+	_tcscpy(savestate_fname, path);
+}
+
+#if WINUAEPUBLICBETA == 1
 static const TCHAR *BETAMESSAGE = {
 	_T("This is unstable beta software. Click cancel if you are not comfortable using software that is incomplete and can have serious programming errors.")
+};
+#endif
+#if WINUAEPUBLICBETA == 2
+static const TCHAR *BETAMESSAGE = {
+	_T("This is unstable alpha software. Click cancel if you are not comfortable using software that is incomplete and can have serious programming errors.")
 };
 #endif
 
@@ -5941,17 +6089,7 @@ static int osdetect (void)
 		}
 	}
 
-	typedef HRESULT(CALLBACK* DWMISCOMPOSITIONENABLED)(BOOL*);
-	HMODULE dwmapihandle;
-	DWMISCOMPOSITIONENABLED pDwmIsCompositionEnabled;
-	dwmapihandle = LoadLibrary(_T("dwmapi.dll"));
-	if (dwmapihandle) {
-		pDwmIsCompositionEnabled = (DWMISCOMPOSITIONENABLED)GetProcAddress(dwmapihandle, "DwmIsCompositionEnabled");
-		if (pDwmIsCompositionEnabled) {
-			pDwmIsCompositionEnabled(&os_dwm_enabled);
-		}
-		FreeLibrary(dwmapihandle);
-	}
+	DwmIsCompositionEnabled(&os_dwm_enabled);
 
 	return 1;
 }
@@ -6051,8 +6189,11 @@ void setpathmode (pathtype pt)
 	if (pt == PATH_TYPE_NEWAF)
 		_tcscpy (pathmode, _T("AmigaForever"));
 	if (pt == PATH_TYPE_AMIGAFOREVERDATA)
-		_tcscpy (pathmode, _T("AMIGAFOREVERDATA"));
-	regsetstr (NULL, _T("PathMode"), pathmode);
+		_tcscpy(pathmode, _T("AMIGAFOREVERDATA"));
+	if (pt == PATH_TYPE_CUSTOM)
+		_tcscpy(pathmode, _T("WinUAE_Custom"));
+	regsetstr(NULL, _T("PathMode"), pathmode);
+	regsetstr(NULL, _T("PathCustom"), start_path_custom);
 }
 
 static void getstartpaths (void)
@@ -6072,6 +6213,8 @@ static void getstartpaths (void)
 		int size = sizeof (prevpath) / sizeof (TCHAR);
 		if (!regquerystr (key, _T("PathMode"), prevpath, &size))
 			prevpath[0] = 0;
+		if (!regquerystr(key, _T("PathCustom"), start_path_custom, &size))
+			start_path_custom[0] = 0;
 		regclosetree (key);
 	}
 	if (!_tcscmp (prevpath, _T("WinUAE")))
@@ -6080,8 +6223,16 @@ static void getstartpaths (void)
 		path_type = PATH_TYPE_NEWWINUAE;
 	if (!_tcscmp (prevpath, _T("AF2005")) || !_tcscmp (prevpath, _T("AmigaForever")))
 		path_type = PATH_TYPE_NEWAF;
-	if (!_tcscmp (prevpath, _T("AMIGAFOREVERDATA")))
+	if (!_tcscmp(prevpath, _T("AMIGAFOREVERDATA")))
 		path_type = PATH_TYPE_AMIGAFOREVERDATA;
+	if (!_tcscmp(prevpath, _T("WinUAE_Custom"))) {
+		path_type = PATH_TYPE_CUSTOM;
+		if (start_path_custom[0]) {
+			_tcscpy(start_path_data, start_path_custom);
+		} else {
+			path_type = PATH_TYPE_NEWWINUAE;
+		}
+	}
 
 	_tcscpy(start_path_exe, executable_path);
 	if((posn = _tcsrchr (start_path_exe, '\\')))
@@ -6254,7 +6405,8 @@ static void getstartpaths (void)
 	setpathmode (path_type);
 }
 
-extern int screenshotmode, postscript_print_debugging, sound_debug, log_uaeserial, clipboard_debug;
+extern int screenshotmode, postscript_print_debugging, sound_debug, log_uaeserial;
+static int clipboard_debug, clipboard_log;
 extern int force_direct_catweasel, sound_mode_skip, maxmem;
 extern int pngprint, log_sercon, midi_inbuflen;
 extern int debug_rtg_blitter;
@@ -6268,9 +6420,12 @@ extern int fakemodewaitms;
 extern float sound_sync_multiplier;
 extern int log_cd32;
 extern int log_ld;
+extern int kb_mcu_log;
 extern int logitech_lcd;
 extern uae_s64 max_avi_size;
 extern int floppy_writemode;
+extern int cia_timer_hack_adjust;
+extern int slow_cpu_access;
 
 extern DWORD_PTR cpu_affinity, cpu_paffinity;
 static DWORD_PTR original_affinity = -1;
@@ -6319,18 +6474,27 @@ static float getvalf (const TCHAR *s)
 static void makeverstr (TCHAR *s)
 {
 	if (_tcslen (WINUAEBETA) > 0) {
-		_stprintf (BetaStr, _T(" (%sBeta %s, %d.%02d.%02d)"), WINUAEPUBLICBETA > 0 ? _T("Public ") : _T(""), WINUAEBETA,
-			GETBDY(WINUAEDATE), GETBDM(WINUAEDATE), GETBDD(WINUAEDATE));
-#ifdef _WIN64
-		_tcscat (BetaStr, _T(" 64-bit"));
+		if (WINUAEPUBLICBETA == 2) {
+			_stprintf (BetaStr, _T(" (DevAlpha %s, %d.%02d.%02d)"), WINUAEBETA,
+				GETBDY(WINUAEDATE), GETBDM(WINUAEDATE), GETBDD(WINUAEDATE));
+		} else {
+			_stprintf (BetaStr, _T(" (%sBeta %s, %d.%02d.%02d)"), WINUAEPUBLICBETA > 0 ? _T("Public ") : _T(""), WINUAEBETA,
+				GETBDY(WINUAEDATE), GETBDM(WINUAEDATE), GETBDD(WINUAEDATE));
+		}
+#if defined _M_ARM64
+		_tcscat(BetaStr, _T(" ARM64"));
+#elif defined _WIN64
+		_tcscat (BetaStr, _T(" x64"));
 #endif
 		_stprintf (s, _T("WinUAE %d.%d.%d%s%s"),
 			UAEMAJOR, UAEMINOR, UAESUBREV, WINUAEREV, BetaStr);
 	} else {
 		_stprintf (s, _T("WinUAE %d.%d.%d%s (%d.%02d.%02d)"),
 			UAEMAJOR, UAEMINOR, UAESUBREV, WINUAEREV, GETBDY(WINUAEDATE), GETBDM(WINUAEDATE), GETBDD(WINUAEDATE));
-#ifdef _WIN64
-		_tcscat (s, _T(" 64-bit"));
+#if defined _M_ARM64
+		_tcscat(s, _T(" ARM64"));
+#elif defined _WIN64
+		_tcscat(s, _T(" x64"));
 #endif
 	}
 	if (_tcslen (WINUAEEXTRA) > 0) {
@@ -6380,25 +6544,21 @@ static TCHAR *getdefaultini (int *tempfile)
 
 static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 {
+	int consumed = parse_core_arg(argx, np, np2);
+	if (consumed) {
+		return consumed;
+	}
 	const TCHAR *arg = argx + 1;
 
 	if (argx[0] != '-' && argx[0] != '/')
 		return 0;
 
-	if (!_tcscmp(arg, _T("convert")) && np && np2) {
-		zfile_convertimage(np, np2);
-		return -1;
-	}
 	if (!_tcscmp(arg, _T("console"))) {
 		console_started = 1;
 		return 1;
 	}
 	if (!_tcscmp(arg, _T("cli"))) {
 		console_emulation = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("log"))) {
-		console_logging = 1;
 		return 1;
 	}
 	if (!_tcscmp(arg, _T("logfile"))) {
@@ -6423,10 +6583,6 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		return 1;
 	}
 #endif
-	if (!_tcscmp(arg, _T("pngprint"))) {
-		pngprint = 1;
-		return 1;
-	}
 	if (!_tcscmp(arg, _T("norawinput"))) {
 		no_rawinput |= 4;
 		return 1;
@@ -6475,80 +6631,6 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		force_directsound = 1;
 		return 1;
 	}
-	if (!_tcscmp(arg, _T("scsilog"))) {
-		log_scsi = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("scsiemulog"))) {
-		extern int log_scsiemu;
-		log_scsiemu = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("ds_partition_hdf"))) {
-		extern int enable_ds_partition_hdf;
-		enable_ds_partition_hdf = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("filesyslog"))) {
-		log_filesys = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("filesyslog2"))) {
-		log_filesys = 2;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("netlog"))) {
-		log_net = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("serlog"))) {
-		log_sercon = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("serlog2"))) {
-		log_sercon = 2;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("serlog3"))) {
-		log_sercon = 3;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("a2065log"))) {
-		log_a2065 = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("a2065log2"))) {
-		log_a2065 = 2;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("a2065log3"))) {
-		log_a2065 = 3;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("a2065_promiscuous"))) {
-		a2065_promiscuous = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("seriallog"))) {
-		log_uaeserial = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("vsynclog")) || !_tcscmp(arg, _T("vsynclog1"))) {
-		log_vsync |= 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("vsynclog2"))) {
-		log_vsync |= 2;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("bsdlog"))) {
-		log_bsd = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("clipboarddebug"))) {
-		clipboard_debug = 1;
-		return 1;
-	}
 	if (!_tcscmp(arg, _T("rplog"))) {
 		log_rp = 3;
 		return 1;
@@ -6585,7 +6667,11 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		return 1;
 	}
 	if (!_tcscmp(arg, _T("forcerdtsc"))) {
-		uae_time_use_rdtsc(true);
+		uae_time_use_mode(1);
+		return 1;
+	}
+	if (!_tcscmp(arg, _T("forcetickcount"))) {
+		uae_time_use_mode(2);
 		return 1;
 	}
 	if (!_tcscmp(arg, _T("ddsoftwarecolorkey"))) {
@@ -6619,10 +6705,6 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		ahi_debug = 3;
 		return 1;
 	}
-	if (!_tcscmp(arg, _T("quittogui"))) {
-		quit_to_gui = 1;
-		return 1;
-	}
 	if (!_tcscmp(arg, _T("ini")) && np) {
 		inipath = my_strdup(np);
 		return 2;
@@ -6641,27 +6723,8 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		createbootlog = false;
 		return 1;
 	}
-	if (!_tcscmp(arg, _T("cd32log"))) {
-		if (log_cd32 < 1)
-			log_cd32 = 1;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("cd32log2"))) {
-		if (log_cd32 < 2)
-			log_cd32 = 2;
-		return 1;
-	}
 	if (!_tcscmp(arg, _T("nolcd"))) {
 		logitech_lcd = 0;
-		return 1;
-	}
-	if (!_tcscmp(arg, _T("romlist"))) {
-		void dumpromlist(void);
-		dumpromlist();
-		return -1;
-	}
-	if (!_tcscmp(arg, _T("rawextadf"))) {
-		floppy_writemode = -1;
 		return 1;
 	}
 	if (!_tcscmp(arg, _T("busywait"))) {
@@ -6688,6 +6751,18 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		rp_modem = 1;
 		return 1;
 	}
+	if (!_tcscmp(arg, _T("key_swap_hack2"))) {
+		key_swap_hack2 = 1;
+		return 1;
+	}
+	if (!_tcscmp(arg, _T("gui_control"))) {
+		gui_control = 1;
+		return 1;
+	}
+	if (!_tcscmp(arg, _T("on_screen_keyboard"))) {
+		on_screen_keyboard = 1;
+		return 1;
+	}
 
 	if (!np)
 		return 0;
@@ -6704,24 +6779,12 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		return 2;
 	}
 
-	if (!_tcscmp(arg, _T("ethlog"))) {
-		log_ethernet = getval(np);
-		return 2;
-	}
 	if (!_tcscmp (arg, _T("vsync_modechangetimeout"))) {
 		vsync_modechangetimeout = getval (np);
 		return 2;
 	}
 	if (!_tcscmp (arg, _T("rtg_blitter"))) {
 		debug_rtg_blitter = getval (np);
-		return 2;
-	}
-	if (!_tcscmp (arg, _T("vsync_min_delay"))) {
-		debug_vsync_min_delay = getval (np);
-		return 2;
-	}
-	if (!_tcscmp (arg, _T("vsync_forced_delay"))) {
-		debug_vsync_forced_delay = getval (np);
 		return 2;
 	}
 	if (!_tcscmp (arg, _T("threadedd3d"))) {
@@ -6732,24 +6795,8 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		tablet_log = getval (np);
 		return 2;
 	}
-	if (!_tcscmp (arg, _T("blitterdebug"))) {
-		log_blitter = getval (np);
-		return 2;
-	}
 	if (!_tcscmp (arg, _T("inputlog"))) {
 		rawinput_log = getval (np);
-		return 2;
-	}
-	if (!_tcscmp (arg, _T("inputdevicelog"))) {
-		inputdevice_logging = getval (np);
-		return 2;
-	}
-	if (!_tcscmp (arg, _T("slirplog"))) {
-		slirp_debug = getval (np);
-		return 2;
-	}
-	if (!_tcscmp (arg, _T("ldlog"))) {
-		log_ld = getval (np);
 		return 2;
 	}
 	if (!_tcscmp (arg, _T("midiinbuffer"))) {
@@ -6804,14 +6851,6 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		minidumpmode = (MINIDUMP_TYPE)getval (np);
 		return 2;
 	}
-	if (!_tcscmp (arg, _T("jitevent"))) {
-		pissoff_value = getval (np) * CYCLE_UNIT;
-		return 2;
-	}
-	if (!_tcscmp (arg, _T("inputrecorddebug"))) {
-		inputrecord_debug = getval (np);
-		return 2;
-	}
 	if (!_tcscmp(arg, _T("extraframewait"))) {
 		extraframewait = getval(np);
 		return 2;
@@ -6857,6 +6896,33 @@ static int parseargs(const TCHAR *argx, const TCHAR *np, const TCHAR *np2)
 		}
 		return 2;
 	}
+	if (!_tcscmp(arg, _T("theme"))) {
+		if (!_tcsicmp(np, _T("dark"))) {
+			darkModeForced = 1;
+		} else if (!_tcsicmp(np, _T("light"))) {
+			darkModeForced = -1;
+		} else if (!_tcsicmp(np, _T("default"))) {
+			darkModeDetect = -1;
+		}
+		return 2;
+	}
+	if (!_tcscmp(arg, _T("key_swap_hack"))) {
+		key_swap_hack = getval(np);
+		return 2;
+	}
+	if (!_tcscmp(arg, _T("osk"))) {
+		on_screen_keyboard = getval(np);
+		return 2;
+	}
+	if (!_tcscmp(arg, _T("cia_timer_hack"))) {
+		cia_timer_hack_adjust = getval(np);
+		return 2;
+	}
+	if (!_tcscmp(arg, _T("slow_cpu_access"))) {
+		slow_cpu_access = getval(np);
+		return 2;
+	}
+
 
 #endif
 	return 0;
@@ -6940,6 +7006,7 @@ static int process_arg (TCHAR *cmdline, TCHAR **xargv, TCHAR ***xargv3)
 				_stprintf (tmp, _T("-cdimage=%s"), f);
 				break;
 			case ZFILE_DISKIMAGE:
+			case ZFILE_EXECUTABLE:
 				if (fd < 4)
 					_stprintf (tmp, _T("-cfgparam=floppy%d=%s"), fd++, f);
 				break;
@@ -7082,6 +7149,7 @@ static int PASCAL WinMain2 (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR
 	HANDLE hMutex;
 	TCHAR **argv = NULL, **argv2 = NULL, **argv3;
 	int argc, i;
+	int versiononly = 0;
 
 	if (!osdetect ())
 		return 0;
@@ -7103,101 +7171,106 @@ static int PASCAL WinMain2 (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR
 	argv2 = WIN32_InitRegistry (argv);
 
 	if (regqueryint (NULL, _T("log_disabled"), &i)) {
-		if (i)
+		if (i) {
 			logging_disabled = true;
+		}
 	}
 
 	getstartpaths ();
 	makeverstr (VersionStr);
 
 	logging_init ();
-	if (_tcslen (lpCmdLine) > 0)
+
+	if (_tcslen (lpCmdLine) > 0) {
 		write_log (_T("'%s'\n"), lpCmdLine);
+	}
 	if (argv3 && argv3[0]) {
 		write_log (_T("params:\n"));
-		for (i = 0; argv3[i]; i++)
+		for (i = 0; argv3[i]; i++) {
 			write_log (_T("%d: '%s'\n"), i + 1, argv3[i]);
+			if (!_tcsicmp(argv3[i], _T("-version"))) {
+				versiononly = 1;
+			}
+			if (!_tcsicmp(argv3[i], _T("-bootlogonly"))) {
+				versiononly = -1;
+			}
+		}
 	}
 	if (argv2) {
 		write_log (_T("extra params:\n"));
-		for (i = 0; argv2[i]; i++)
+		for (i = 0; argv2[i]; i++) {
 			write_log (_T("%d: '%s'\n"), i + 1, argv2[i]);
+		}
 	}
-	if (preinit_shm () && WIN32_RegisterClasses () && WIN32_InitLibraries ()) {
-		DWORD i;
+
+	if (versiononly <= 0) {
+		if (preinit_shm () && WIN32_RegisterClasses () && WIN32_InitLibraries ()) {
+			DWORD i;
 
 #ifdef RETROPLATFORM
-		if (rp_param != NULL) {
-			if (FAILED (rp_init ()))
-				goto end;
-		}
+			if (rp_param != NULL) {
+				if (FAILED (rp_init ()))
+					goto end;
+			}
 #endif
-		WIN32_HandleRegistryStuff ();
-		write_log (_T("Enumerating display devices.. \n"));
-		enumeratedisplays ();
-		write_log (_T("Sorting devices and modes..\n"));
-		sortdisplays ();
-		enumerate_sound_devices ();
-		for (i = 0; i < MAX_SOUND_DEVICES && sound_devices[i]; i++) {
-			int type = sound_devices[i]->type;
-			write_log (_T("%d:%s: %s\n"), i, type == SOUND_DEVICE_XAUDIO2 ? _T("XA") : (type == SOUND_DEVICE_DS ? _T("DS") : (type == SOUND_DEVICE_AL ? _T("AL") : (type == SOUND_DEVICE_WASAPI ? _T("WA") : (type == SOUND_DEVICE_WASAPI_EXCLUSIVE ? _T("WX") : _T("PA"))))), sound_devices[i]->name);
-		}
-		write_log (_T("Enumerating recording devices:\n"));
-		for (i = 0; i < MAX_SOUND_DEVICES && record_devices[i]; i++) {
-			int type = record_devices[i]->type;
-			write_log (_T("%d:%s: %s\n"), i,  type == SOUND_DEVICE_XAUDIO2 ? _T("XA") : (type == SOUND_DEVICE_DS ? _T("DS") : (type == SOUND_DEVICE_AL ? _T("AL") : (type == SOUND_DEVICE_WASAPI ? _T("WA") : (type == SOUND_DEVICE_WASAPI_EXCLUSIVE ? _T("WX") : _T("PA"))))), record_devices[i]->name);
-		}
-		write_log (_T("done\n"));
-#if 0
-		DEVMODE devmode;
-		memset (&devmode, 0, sizeof (devmode));
-		devmode.dmSize = sizeof (DEVMODE);
-		if (EnumDisplaySettings (NULL, ENUM_CURRENT_SETTINGS, &devmode)) {
-			default_freq = devmode.dmDisplayFrequency;
-			if (default_freq >= 70)
-				default_freq = 70;
-			else
-				default_freq = 60;
-		}
-#endif
-		WIN32_InitLang ();
-		unicode_init ();
-		can_D3D11(false);
-		if (betamessage ()) {
-			keyboard_settrans ();
+			WIN32_HandleRegistryStuff ();
+			write_log (_T("Enumerating display devices.. \n"));
+			enumeratedisplays ();
+			write_log (_T("Sorting devices and modes..\n"));
+			sortdisplays ();
+			enumerate_sound_devices ();
+			for (i = 0; i < MAX_SOUND_DEVICES && sound_devices[i]; i++) {
+				int type = sound_devices[i]->type;
+				write_log (_T("%d:%s: %s\n"), i, type == SOUND_DEVICE_XAUDIO2 ? _T("XA") : (type == SOUND_DEVICE_DS ? _T("DS") : (type == SOUND_DEVICE_AL ? _T("AL") : (type == SOUND_DEVICE_WASAPI ? _T("WA") : (type == SOUND_DEVICE_WASAPI_EXCLUSIVE ? _T("WX") : _T("PA"))))), sound_devices[i]->name);
+			}
+			write_log (_T("Enumerating recording devices:\n"));
+			for (i = 0; i < MAX_SOUND_DEVICES && record_devices[i]; i++) {
+				int type = record_devices[i]->type;
+				write_log (_T("%d:%s: %s\n"), i,  type == SOUND_DEVICE_XAUDIO2 ? _T("XA") : (type == SOUND_DEVICE_DS ? _T("DS") : (type == SOUND_DEVICE_AL ? _T("AL") : (type == SOUND_DEVICE_WASAPI ? _T("WA") : (type == SOUND_DEVICE_WASAPI_EXCLUSIVE ? _T("WX") : _T("PA"))))), record_devices[i]->name);
+			}
+			write_log (_T("done\n"));
+			WIN32_InitLang ();
+			unicode_init ();
+			can_D3D11(false);
+			if (betamessage ()) {
+				keyboard_settrans ();
 #ifdef CATWEASEL
-			catweasel_init ();
+				catweasel_init ();
 #endif
 #ifdef PARALLEL_PORT
-			paraport_mask = paraport_init ();
+				paraport_mask = paraport_init ();
 #endif
-			globalipc = createIPC (_T("WinUAE"), 0);
-			shmem_serial_create();
-			enumserialports ();
-			enummidiports ();
-			real_main (argc, argv);
+				globalipc = createIPC (_T("WinUAE"), 0);
+				shmem_serial_create();
+				enumserialports ();
+				enummidiports ();
+				if (!versiononly) {
+					real_main (argc, argv);
+				}
+			}
 		}
-	}
-end:
-	closeIPC (globalipc);
-	shmem_serial_delete();
-	write_disk_history ();
-	target_save_debugger_config();
-	timeend ();
+	end:
+		closeIPC (globalipc);
+		shmem_serial_delete();
+		write_disk_history ();
+		target_save_debugger_config();
+		timeend ();
 #ifdef AVIOUTPUT
-	AVIOutput_Release ();
+		AVIOutput_Release ();
 #endif
 #ifdef AHI
-	ahi_close_sound ();
+		ahi_close_sound ();
 #endif
 #ifdef PARALLEL_PORT
-	paraport_free ();
-	closeprinter ();
+		paraport_free ();
+		closeprinter ();
 #endif
-	create_afnewdir (1);
+		create_afnewdir (1);
 #ifdef RETROPLATFORM
-	rp_free ();
+		rp_free ();
 #endif
+	}
+
 	CloseHandle (hMutex);
 	WIN32_CleanupLibraries ();
 	WIN32_UnregisterClasses ();
@@ -7358,8 +7431,10 @@ static void create_dump (struct _EXCEPTION_POINTERS *pExceptionPointers)
 		if (WINUAEPUBLICBETA > 0)
 			_stprintf (beta, _T("b%s"), WINUAEBETA);
 		_stprintf (dumpfilename, _T("winuae%s_%d.%d.%d_%s_%d.%02d.%02d_%02d.%02d.%02d.dmp"),
-#ifdef _WIN64
+#if defined __amd64__
 			_T("_x64"),
+#elif defined _M_ARM64
+			_T("_ARM64"),
 #else
 			_T(""),
 #endif
@@ -7391,7 +7466,7 @@ static void create_dump (struct _EXCEPTION_POINTERS *pExceptionPointers)
 					CloseHandle (f);
 					ClipCursor(NULL);
 					ReleaseCapture();
-					ShowCursor(TRUE);
+					set_showcursor(TRUE);
 					if (debugfile)
 						log_close(debugfile);
 					if (isfullscreen() <= 0) {
@@ -7563,7 +7638,7 @@ void registertouch(HWND hwnd)
 #if TOUCH_SUPPORT
 	REGISTERTOUCHWINDOW pRegisterTouchWindow;
 
-	if (!os_touch)
+	if (!os_touch || rp_isactive())
 		return;
 	pRegisterTouchWindow = (REGISTERTOUCHWINDOW)GetProcAddress(userdll, "RegisterTouchWindow");
 	pGetTouchInputInfo = (GETTOUCHINPUTINFO)GetProcAddress(userdll, "GetTouchInputInfo");
@@ -7578,7 +7653,7 @@ void registertouch(HWND hwnd)
 
 void systray (HWND hwnd, int remove)
 {
-	static const GUID iconguid = { 0x6974bfc1, 0x898b, 0x4157, { 0xa4, 0x30, 0x43, 0x6b, 0xa0, 0xdd, 0x5d, 0xf2 } };
+	static const GUID iconguid = { 0xb9628768, 0xad27, 0x40fa, { 0xbd, 0xb, 0x35, 0x21, 0xdf, 0x6b, 0x8f, 0x4f } };
 	NOTIFYICONDATA nid;
 	BOOL v;
 	static bool noguid;
@@ -7734,14 +7809,22 @@ HMODULE WIN32_LoadLibrary_2 (const TCHAR *name, int expand)
 		case 1:
 			p = _tcschr (newname, '.');
 			if (p) {
+#ifdef _M_ARM64
+				_tcscpy(p, _T("_arm64"));
+#else
 				_tcscpy(p, _T("_x64"));
+#endif
 				_tcscat(p, _tcschr(name, '.'));
 			}
 			break;
 		case 2:
 			p = _tcschr (newname, '.');
 			if (p) {
+#ifdef _M_ARM64
+				_tcscpy(p, _T("arm64"));
+#else
 				_tcscpy(p, _T("x64"));
+#endif
 				_tcscat(p, _tcschr(name, '.'));
 			}
 			break;
@@ -7797,6 +7880,20 @@ end:
 HMODULE WIN32_LoadLibrary (const TCHAR *name)
 {
 	return WIN32_LoadLibrary_2 (name, TRUE);
+}
+
+bool target_dlopen_plugin(const TCHAR *name, TCHAR *path,
+	size_t path_size, UAE_DLHANDLE *handle)
+{
+	*handle = NULL;
+	if (_tcslen(name) + _tcslen(LT_MODULE_EXT) >= path_size)
+		return true;
+	_tcscpy(path, name);
+	_tcscat(path, LT_MODULE_EXT);
+	*handle = WIN32_LoadLibrary(path);
+	// This target owns the search, including failed loads. Do not retry
+	// through the generic loader with a different name or search path.
+	return true;
 }
 
 int isdllversion (const TCHAR *name, int version, int revision, int subver, int subrev)
@@ -7975,6 +8072,38 @@ bool is_mainthread(void)
 	return GetCurrentThreadId() == mainthreadid;
 }
 
+void InitializeDarkMode(void)
+{
+	static int initialized = -10;
+	static int dmdetect = -10;
+
+	int v = -1;
+	regqueryint(NULL, _T("GUIDarkMode"), &v);
+	if (rp_isactive()) {
+		darkModeDetect = 1;
+	}
+	if (darkModeDetect) {
+		int dms = GetAppDarkModeState();
+		if (dms != dmdetect) {
+			dmdetect = dms;
+			initialized = -10;
+		}
+		v = -1;
+	}
+	if (darkModeForced) {
+		v = 1;
+	}
+	if (initialized != v) {
+		InitDarkMode(v);
+		write_log("dark mode supported: %d enabled: %d\n", g_darkModeSupported, g_darkModeEnabled);
+		initialized = v;
+	}
+	if (initialized && g_darkModeEnabled && !v) {
+		InitDarkMode(0);
+		initialized = 0;
+	}
+}
+
 typedef BOOL (CALLBACK* CHANGEWINDOWMESSAGEFILTER)(UINT, DWORD);
 typedef DPI_AWARENESS_CONTEXT (CALLBACK* GETTHREADDPIAWARENESSCONTEXT)(void);
 typedef DPI_AWARENESS (CALLBACK* GETAWARENESSFROMDPIAWARENESSCONTEXT)(DPI_AWARENESS_CONTEXT);
@@ -8022,6 +8151,8 @@ int PASCAL wWinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdL
 	GetModuleFileName(NULL, executable_path, sizeof executable_path / sizeof(TCHAR));
 
 	SetErrorMode (SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+	BOOL b = FALSE;
+	SetUserObjectInformation(GetCurrentProcess(), UOI_TIMERPROC_EXCEPTION_SUPPRESSION, &b, sizeof(b));
 	currprefs.win32_filesystem_mangle_reserved_names = true;
 	SetDllDirectory (_T(""));
 	/* Make sure we do an InitCommonControls() to get some advanced controls */

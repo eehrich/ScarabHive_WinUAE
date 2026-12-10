@@ -31,9 +31,7 @@
 #include "fsdb.h"
 
 
-#ifndef _WIN32
-#include <dlfcn.h>
-#endif
+#include "uae/dlopen.h"
 
 static float syncdivisor;
 
@@ -72,6 +70,16 @@ static int g_max_handle = -1;
 #ifndef OS_NAME
 #define OS_NAME _T("windows")
 #endif
+#else
+#ifdef __MACH__
+#ifndef OS_NAME
+#define OS_NAME _T("macos")
+#endif
+#else
+#ifndef OS_NAME
+#define OS_NAME _T("linux")
+#endif
+#endif
 #endif
 
 #if defined(__x86_64__) || defined(_M_AMD64) || defined(_M_X64)
@@ -80,6 +88,10 @@ static int g_max_handle = -1;
     #define ARCH_NAME _T("x86")
 #elif defined(__ppc__)
     #define ARCH_NAME _T("ppc")
+#elif defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+	#define ARCH_NAME _T("arm64")
+#elif defined(__arm__)
+	#define ARCH_NAME _T("arm")
 #else
     #define ARCH_NAME _T("unknown")
 #endif
@@ -184,20 +196,12 @@ static void *dl_symbol(void *dl, const char *name)
     if (dl == NULL) {
         return NULL;
     }
-#ifdef _WIN32
-    return (void *) GetProcAddress ((HINSTANCE) dl, name);
-#else
-    return dlsym (dl, name);
-#endif
+    return uae_dlsym((UAE_DLHANDLE)dl, name);
 }
 
 static void dl_close(void *dl)
 {
-#ifdef _WIN32
-    FreeLibrary ((HMODULE) dl);
-#else
-    dlclose (dl);
-#endif
+    uae_dlclose((UAE_DLHANDLE)dl);
 }
 
 static void set_library_globals(void *dl)
@@ -234,11 +238,7 @@ static uae_u32 open_library (const char *name, uae_u32 min_version)
     }
 
     write_log (_T("uni: found library at %s - opening\n"), path);
-#ifdef _WIN32
-    void *dl = LoadLibrary (path);
-#else
-    void *dl = dlopen (path, RTLD_NOW);
-#endif
+    void *dl = uae_dlopen(path);
     free(path);
     if (dl == NULL) {
         write_log (_T("uni: error opening library errno %d\n"), errno);

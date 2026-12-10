@@ -2,9 +2,16 @@
 #include "uae/likely.h"
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifndef _MSC_VER
+#include <sys/types.h>
+#endif
+#include "sysconfig.h"
 
+#ifdef DEBUGGER
 extern void activate_debugger(void);
+#endif
 
 //#define DEBUG_VGA_REG
 //#define DEBUG_VGA
@@ -18,7 +25,9 @@ extern void write_log (const char *, ...);
 #define tostring(s)	#s
 #endif
 
+#ifdef _MSC_VER
 typedef int ssize_t;
+#endif
 
 #ifdef _MSC_VER
 #include <windows.h>
@@ -402,4 +411,3 @@ extern uint64_t lsi_mmio_read(void *opaque, hwaddr addr, unsigned size);
 
 typedef void *qemu_irq;
 typedef void* SysBusDevice;
-

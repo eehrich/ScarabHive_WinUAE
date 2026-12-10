@@ -1,7 +1,6 @@
 #include "sysconfig.h"
 #include "sysdeps.h"
 #include "options.h"
-#include "memory.h"
 
 #include "fsdb.h"
 #include "zfile.h"
@@ -32,6 +31,20 @@ void my_setfilehidden (const TCHAR *path, bool hidden)
 	if (attro == attr)
 		return;
 	SetFileAttributes (path, attr);
+}
+
+bool my_getcurrentdir(TCHAR *path, int size)
+{
+	if (!path || size <= 0) {
+		return false;
+	}
+	path[0] = 0;
+	DWORD len = GetCurrentDirectory(size, path);
+	if (len > 0 && len < (DWORD)size) {
+		return true;
+	}
+	path[0] = 0;
+	return false;
 }
 
 int my_setcurrentdir (const TCHAR *curdir, TCHAR *oldcur)
@@ -253,7 +266,7 @@ void my_close (struct my_openfile_s *mos)
 	xfree (mos);
 }
 
-uae_s64 int my_lseek (struct my_openfile_s *mos, uae_s64 int offset, int whence)
+uae_s64 my_lseek(struct my_openfile_s *mos, uae_s64 offset, int whence)
 {
 	LARGE_INTEGER li, old;
 
@@ -270,7 +283,7 @@ uae_s64 int my_lseek (struct my_openfile_s *mos, uae_s64 int offset, int whence)
 		return -1;
 	return old.QuadPart;
 }
-uae_s64 int my_fsize (struct my_openfile_s *mos)
+uae_s64 my_fsize(struct my_openfile_s *mos)
 {
 	LARGE_INTEGER li;
 	if (!GetFileSizeEx (mos->h, &li))
@@ -330,6 +343,18 @@ DWORD GetFileAttributesSafe (const TCHAR *name)
 	attr = GetFileAttributes (namep);
 	SetErrorMode (last);
 	return attr;
+}
+
+bool my_existsfiledir(const TCHAR *name)
+{
+	DWORD attr = GetFileAttributesSafe(name);
+	if (attr != INVALID_FILE_ATTRIBUTES)
+		return true;
+	DWORD err = GetLastError();
+	if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+		return false;
+	}
+	return true;
 }
 
 int my_existsfile (const TCHAR *name)
@@ -1054,4 +1079,3 @@ const TCHAR *my_getfilepart(const TCHAR *filename)
 		return p + 1;
 	return filename;
 }
-

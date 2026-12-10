@@ -5,6 +5,9 @@
 
 #define MAX_PCI_BOARDS 6
 #define MAX_PCI_BARS 7
+// pci_board bars[] slots after the BARs: legacy I/O and legacy VGA memory
+#define PCI_LEGACY_IO MAX_PCI_BARS
+#define PCI_LEGACY_VGA (MAX_PCI_BARS + 1)
 
 typedef uae_u32(REGPARAM3 *pci_get_func)(struct pci_board_state*,uaecptr) REGPARAM;
 typedef void (REGPARAM3 *pci_put_func)(struct pci_board_state*,uaecptr,uae_u32) REGPARAM;
@@ -14,8 +17,8 @@ typedef void(*pci_dev_reset)(struct pci_board_state*);
 typedef void(*pci_dev_hsync)(struct pci_board_state*);
 typedef void(*pci_dev_chkcfg)(struct pci_board_state*, uae_u8*);
 typedef void(*pci_dev_free)(struct pci_board_state*);
-typedef uae_u8(*pci_get_config_func)(uaecptr);
-typedef void(*pci_put_config_func)(uaecptr, uae_u8);
+typedef uae_u8(*pci_get_config_func)(struct pci_board_state*, uaecptr);
+typedef void(*pci_put_config_func)(struct pci_board_state*, uaecptr, uae_u8);
 typedef void(*pci_change_config_func)(struct pci_board_state*);
 
 typedef struct
@@ -24,7 +27,7 @@ typedef struct
 	pci_put_func lput, wput, bput;
 } pci_addrbank;
 
-typedef int(*pci_slot_index)(uaecptr);
+typedef int(*pci_slot_index)(uaecptr, bool, uae_u32*);
 
 struct pci_config
 {
@@ -52,7 +55,7 @@ struct pci_board
 	pci_dev_reset reset;
 	pci_dev_hsync hsync;
 	pci_dev_chkcfg chkcfg;
-	pci_addrbank bars[MAX_PCI_BARS + 1];
+	pci_addrbank bars[MAX_PCI_BARS + 2];
 	bool dont_mask_io;
 	pci_get_config_func pci_get_config;
 	pci_put_config_func pci_put_config;
@@ -87,7 +90,7 @@ struct pci_bridge
 	int type;
 	int endian_swap_config;
 	uae_u32 io_offset;
-	uae_u32 memory_start_offset;
+	uae_u32 memory_start_offset[2];
 	int endian_swap_io;
 	uae_u32 memory_window_offset;
 	int endian_swap_memory;
@@ -95,6 +98,7 @@ struct pci_bridge
 	bool amigapicdma;
 	uae_u8 intena;
 	uae_u8 irq;
+	uae_u8 reset;
 	uae_u16 intreq_mask;
 	pci_slot_index get_index;
 	struct pci_board_state boards[MAX_PCI_BOARDS];
@@ -117,9 +121,12 @@ struct pci_bridge
 	uae_u8 acmemory[128];
 	uae_u8 acmemory_2[128];
 	struct romconfig *rc;
-	uae_u16 window;
+	uae_u16 window[2];
 	int log_slot_cnt;
 	int phys_slot_cnt;
+	bool multiwindow;
+	int windowindex;
+	bool master_abort_buserror;
 };
 
 extern void pci_irq_callback(struct pci_board_state *pcibs, bool irq);

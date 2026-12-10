@@ -27,11 +27,11 @@
 
 #include "threaddep/thread.h"
 #include "options.h"
+#include "hardfile_defaults.h"
 #include "traps.h"
 #include "uae.h"
 #include "memory.h"
 #include "custom.h"
-#include "events.h"
 #include "newcpu.h"
 #include "filesys.h"
 #include "autoconf.h"
@@ -44,11 +44,7 @@
 #include "zarchive.h"
 #include "gui.h"
 #include "gayle.h"
-#include "idecontrollers.h"
 #include "savestate.h"
-#include "a2091.h"
-#include "ncr_scsi.h"
-#include "cdtv.h"
 #include "sana2.h"
 #include "bsdsocket.h"
 #include "uaeresource.h"
@@ -58,11 +54,12 @@
 #include "blkdev.h"
 #include "isofs_api.h"
 #include "scsi.h"
+#ifdef WITH_UAENATIVE
 #include "uaenative.h"
+#endif
 #include "tabletlibrary.h"
 #include "cia.h"
 #include "picasso96.h"
-#include "cpuboard.h"
 #include "rommgr.h"
 #include "debug.h"
 #include "debugmem.h"
@@ -130,7 +127,7 @@ static volatile int shellexecute2_queued;
 static uae_u32 filesys_shellexecute2_process(int mode, TrapContext *ctx);
 static void filesys_shellexecute2_run_queue(void);
 static void shellexecute2_free(struct ShellExecute2 *se2);
-
+static bool exter_added;
 static int bootrom_header;
 
 static uae_u32 dlg (uae_u32 a)
@@ -363,6 +360,10 @@ static struct uaedev_mount_info mountinfo;
 
 /* OS4 64-bit filesize packets */
 #define ACTION_FILESYSTEM_ATTR         3005
+#define ACTION_EXAMINEDATA             3030
+#define ACTION_EXAMINEDATA_FH          3031
+#define ACTION_EXAMINEDATA_OBJ         3032
+#define ACTION_EXAMINEDATA_DIR         3040
 #define ACTION_CHANGE_FILE_POSITION64  8001
 #define ACTION_GET_FILE_POSITION64     8002
 #define ACTION_CHANGE_FILE_SIZE64      8003
@@ -628,6 +629,12 @@ int get_filesys_unitconfig (struct uae_prefs *p, int index, struct mountedinfo *
 	memset (mi, 0, sizeof (struct mountedinfo));
 	memset (&uitmp, 0, sizeof uitmp);
 	_tcscpy(mi->rootdir, uci->ci.rootdir);
+	if (uci->ci.type == UAEDEV_NET) {
+		mi->size = -1;
+		mi->ismounted = true;
+		mi->ismedia = true;
+		return FILESYS_NET;
+	}
 	if (!ui) {
 		ui = &uitmp;
 		if (uci->ci.type == UAEDEV_DIR) {
@@ -671,6 +678,7 @@ int get_filesys_unitconfig (struct uae_prefs *p, int index, struct mountedinfo *
 			struct device_info di;
 			ui->hf.ci.readonly = true;
 			ui->hf.ci.blocksize = uci->ci.blocksize;
+			ui->hf.ci.device_emu_unit = uci->ci.device_emu_unit;
 			mi->size = -1;
 			mi->ismounted = true;
 			if (blkdev_get_info (p, ui->hf.ci.device_emu_unit, &di)) {
@@ -887,12 +895,7 @@ static int set_filesys_volume (const TCHAR *rootdir, int *flags, bool *readonly,
 void uci_set_defaults (struct uaedev_config_info *uci, bool rdb)
 {
 	memset (uci, 0, sizeof (struct uaedev_config_info));
-	if (!rdb) {
-		uci->sectors = 32;
-		uci->reserved = 2;
-		uci->surfaces = 1;
-	}
-	uci->blocksize = 512;
+	hardfile_geometry_defaults(uci, rdb);
 	uci->maxtransfer = 0x7fffffff;
 	uci->mask = 0xffffffff;
 	uci->bufmemtype = 1;
@@ -1166,6 +1169,25 @@ static int add_filesys_unit (struct uaedev_config_info *ci, bool custom)
 	return nr;
 }
 
+// Host drive discovery must not depend on the private mount table layout.
+int filesys_add_external_unit(struct uaedev_config_info *ci)
+{
+	return add_filesys_unit(ci, true);
+}
+
+bool filesys_volume_name_exists(const struct uaedev_mount_info *mtinf,
+	const TCHAR *name)
+{
+	if (!mtinf)
+		mtinf = &mountinfo;
+	for (int i = 0; i < MAX_FILESYSTEM_UNITS; i++) {
+		const UnitInfo *ui = &mtinf->ui[i];
+		if (ui->open && ui->volname && _tcsicmp(ui->volname, name) == 0)
+			return true;
+	}
+	return false;
+}
+
 int kill_filesys_unitconfig (struct uae_prefs *p, int nr)
 {
 	struct uaedev_config_data *uci;
@@ -1223,6 +1245,9 @@ static void allocuci (struct uae_prefs *p, int nr, int idx)
 
 static const TCHAR *getunittype(struct uaedev_config_info *uci)
 {
+	if (uci->type == UAEDEV_NET) {
+		return _T("NET");
+	}
 	return uci->type == UAEDEV_CD ? _T("CD") : (uci->type == UAEDEV_TAPE ? _T("TAPE") : _T("HD"));
 }
 
@@ -1279,8 +1304,8 @@ static bool add_ide_unit(int type, int unit, struct uaedev_config_info *uci)
 					cpuboard_hd = 1;
 					if (ert->add) {
 						struct romconfig *rc = get_device_romconfig(&currprefs, ert->romtype, uci->controller_type_unit);
-						write_log(_T("Adding IDE %s '%s' unit %d ('%s')\n"), getunittype(uci),
-							ert->name, unit, uci->rootdir);
+						write_log(_T("Adding IDE %s '%s' unit %d, controller %d ('%s')\n"), getunittype(uci),
+							ert->name, unit, uci->controller_type_unit, uci->rootdir);
 						ert->add(unit, uci, rc);
 						if ((ert->romtype & ROMTYPE_MASK) == ROMTYPE_MB_IDE) {
 							gayle_ide_in_use = true;
@@ -1343,7 +1368,7 @@ static void initialize_mountinfo (void)
 	nr = nr_units ();
 	cd_unit_offset = nr;
 	cd_unit_number = 0;
-	if (currprefs.scsi && currprefs.win32_automount_cddrives) {
+	if (currprefs.scsi && currprefs.host_automount_cddrives) {
 		uae_u32 mask = scsi_get_cd_drive_mask ();
 		for (int i = 0; i < 32; i++) {
 			if (mask & (1 << i)) {
@@ -1931,38 +1956,30 @@ int filesys_eject(int nr)
 }
 
 static uae_u32 heartbeat;
-static int heartbeat_count, heartbeat_count_cont;
-static int heartbeat_task;
+static int heartbeat_count_cont;
+static bool clock_sync_pending;
 
 bool filesys_heartbeat(void)
 {
 	return heartbeat_count_cont > 0;
 }
 
-// This uses filesystem process to reduce resource usage
 void setsystime (void)
 {
-	write_log("SETSYSTIME\n");
-	if (!currprefs.tod_hack || !rtarea_bank.baseaddr)
+	if (!currprefs.tod_hack || !rtarea_bank.baseaddr) {
 		return;
-	write_log("SETSYSTIME2\n");
-	heartbeat = get_long_host(rtarea_bank.baseaddr + RTAREA_HEARTBEAT);
-	heartbeat_task = 1;
-	heartbeat_count = 10;
-}
-
-static void setsystime_vblank (void)
-{
-	Unit *u;
-	TrapContext *ctx = NULL;
-
-	for (u = units; u; u = u->next) {
-		if (is_virtual(u->unit) && filesys_isvolume(u)) {
-			put_byte(u->volume + 173 - 32, get_byte(u->volume + 173 - 32) | 1);
-			uae_Signal(get_long(u->volume + 176 - 32), 1 << 13);
-			break;
-		}
 	}
+	if (!exter_added) {
+		return;
+	}
+	/*
+	 * Clock sync is handled by the UAE external interrupt server. Wait for
+	 * the heartbeat to advance before raising its level-2 PORTS interrupt:
+	 * WHDLoad and similar software can temporarily replace the OS interrupt
+	 * handlers and cannot safely service UAE's external interrupt then.
+	 */
+	heartbeat = get_long_host(rtarea_bank.baseaddr + RTAREA_HEARTBEAT);
+	clock_sync_pending = true;
 }
 
 static uae_u32 REGPARAM2 debugger_helper(TrapContext *ctx)
@@ -2247,7 +2264,7 @@ int filesys_media_change (const TCHAR *rootdir, int inserted, struct uaedev_conf
 	if (nr >= 0)
 		ui = &mountinfo.ui[nr];
 	/* only configured drives have automount support if automount is disabled */
-	if (!currprefs.win32_automount_removable && (!ui || !ui->configureddrive) && (inserted == 0 || inserted == 1))
+	if (!currprefs.host_automount_removable && (!ui || !ui->configureddrive) && (inserted == 0 || inserted == 1))
 		return 0;
 	if (nr < 0 && !inserted)
 		return 0;
@@ -2615,6 +2632,29 @@ static void move_aino_children (Unit *unit, a_inode *from, a_inode *to)
 	update_child_names (unit, to->child, to);
 }
 
+/* Dispose of the cached a_inodes below a directory, except those that are
+   still in use, and those above them.  Returns true if none is left.  */
+static bool dispose_children (Unit *unit, a_inode *dir)
+{
+	a_inode **aip = &dir->child;
+	bool all = true;
+
+	if (dir->exnext_count > 0)
+		return dir->child == 0;
+	while (*aip) {
+		a_inode *aino = *aip;
+		aino_test (aino);
+		if (aino->shlock > 0 || aino->elock || !dispose_children (unit, aino)) {
+			all = false;
+			aip = &aino->sibling;
+			continue;
+		}
+		de_recycle_aino (unit, aino);
+		dispose_aino (unit, aip, aino);
+	}
+	return all;
+}
+
 static void delete_aino (Unit *unit, a_inode *aino)
 {
 	a_inode **aip;
@@ -2625,6 +2665,19 @@ static void delete_aino (Unit *unit, a_inode *aino)
 	aino->dirty = 1;
 	aino->deleted = 1;
 	de_recycle_aino (unit, aino);
+
+	/* A directory that disappeared on the host can still have cached
+	   children, which point back to it as their parent.  Dispose of them
+	   with it, or, if any of them is still in use, keep it.  */
+	if (aino->child && !dispose_children (unit, aino)) {
+		write_log (_T("FILESYS: keeping deleted directory '%s', its contents are in use\n"), aino->nname);
+		return;
+	}
+
+	if (!aino->parent) {
+		write_log(_T("FILESYS: attempting to delete inode '%s' without parent?\n"), aino->nname);
+		return;
+	}
 
 	/* If any ExKeys are currently pointing at us, advance them.  */
 	if (aino->parent->exnext_count > 0) {
@@ -3606,6 +3659,20 @@ static Key *new_key (Unit *unit)
 	return k;
 }
 
+static bool filedir_exists_host_directory(Unit *unit, a_inode *aino)
+{
+	bool ok;
+	// check directory filesystem because it can be modified host side.
+	if (unit->volflags & MYVOLUMEINFO_ARCHIVE) {
+		ok = true;
+	} else if (unit->volflags & MYVOLUMEINFO_CDFS) {
+		ok = true;
+	} else {
+		ok = my_existsfiledir(aino->nname);
+	}
+	return ok;
+}
+
 #if TRACING_ENABLED
 static void dumplock(TrapContext *ctx, Unit *unit, uaecptr lock)
 {
@@ -3899,12 +3966,19 @@ static void action_lock(TrapContext *ctx, Unit *unit, dpacket *packet)
 	if (err == 0 && (a->elock || (mode != SHARED_LOCK && a->shlock > 0))) {
 		err = ERROR_OBJECT_IN_USE;
 	}
+	if (err == 0) {
+		if (!filedir_exists_host_directory(unit, a)) {
+			delete_aino(unit, a);
+			err = ERROR_OBJECT_NOT_AROUND;
+		}
+	}
 	/* Lock() doesn't do access checks. */
 	if (err != 0) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, err);
 		return;
 	}
+
 	if (mode == SHARED_LOCK)
 		a->shlock++;
 	else
@@ -4902,6 +4976,7 @@ static uae_u32 REGPARAM2 fsmisc_helper(TrapContext *ctx)
 	case 3:
 		uae_u32 t = getlocaltime ();
 		uae_u32 secs = (uae_u32)t - (8 * 365 + 2) * 24 * 60 * 60;
+		write_log("getlocaltime %u %u\n", t, secs);
 		return secs;
 	}
 	return 0;
@@ -5802,9 +5877,6 @@ static void	action_change_mode(TrapContext *ctx, Unit *unit, dpacket *packet)
 	int type = GET_PCK_ARG1 (packet);
 	/* either a file-handle or lock */
 	uaecptr object = GET_PCK_ARG2 (packet) << 2;
-	/* will be EXCLUSIVE_LOCK/SHARED_LOCK if CHANGE_LOCK,
-	* or MODE_OLDFILE/MODE_NEWFILE/MODE_READWRITE if CHANGE_FH *
-	* Above is wrong, it is always *_LOCK. TW. */
 	int mode = GET_PCK_ARG3 (packet);
 	unsigned long uniq;
 	a_inode *a = NULL, *olda = NULL;
@@ -5833,16 +5905,22 @@ static void	action_change_mode(TrapContext *ctx, Unit *unit, dpacket *packet)
 	if (! a) {
 		err = ERROR_INVALID_LOCK;
 	} else {
+		// EXCLUSIVE_LOCK == -1
 		if (mode == -1) {
-			if (a->shlock > 1) {
-				err = ERROR_OBJECT_IN_USE;
-			} else {
-				a->shlock = 0;
-				a->elock = 1;
+			if (!a->elock) {
+				if (a->shlock > 1) {
+					err = ERROR_OBJECT_IN_USE;
+				} else {
+					a->shlock = 0;
+					a->elock = 1;
+				}
 			}
-		} else { /* Must be SHARED_LOCK == -2 */
-			a->elock = 0;
-			a->shlock++;
+		} else {
+			// SHARED_LOCK == -2 (any other than -1)
+			if (a->elock) {
+				a->elock = 0;
+				a->shlock = 1;
+			}
 		}
 	}
 
@@ -6290,6 +6368,17 @@ static void	action_rename_object(TrapContext *ctx, Unit *unit, dpacket *packet)
 	a2->db_offset = a1->db_offset;
 	a2->dirty = 0;
 	a2->vfso = a1->vfso;
+	/* Files still open under the old name (for reading: renaming a file
+	 * open for writing fails above) keep valid host handles when the
+	 * host rename succeeds, as it does on Unix. Their keys must follow
+	 * the object, since a1 is freed below. */
+	for (k1 = unit->keys; k1; k1 = knext) {
+		knext = k1->next;
+		if (k1->aino == a1) {
+			k1->aino = a2;
+			wehavekeys++;
+		}
+	}
 	move_exkeys (unit, a1, a2);
 	move_aino_children (unit, a1, a2);
 	delete_aino (unit, a1);
@@ -6980,6 +7069,12 @@ static uae_u32 REGPARAM2 exter_int_helper(TrapContext *ctx)
 					return 7;
 				}
 
+				case 7: /* clocksync */
+				{
+					trap_set_areg(ctx, 0, read_comm_pipe_u32_blocking(&native2amiga_pending));
+					return 8;
+				}
+
 				default:
 				write_log(_T("exter_int_helper: unknown native action %X\n"), cmd);
 				break;
@@ -7096,6 +7191,13 @@ static int handle_packet(TrapContext *ctx, Unit *unit, dpacket *pck, uae_u32 msg
 	case ACTION_GET_FILE_POSITION64: action_get_file_position64 (ctx, unit, pck); break;
 	case ACTION_CHANGE_FILE_SIZE64: action_change_file_size64 (ctx, unit, pck); break;
 	case ACTION_GET_FILE_SIZE64: action_get_file_size64 (ctx, unit, pck); break;
+	case ACTION_EXAMINEDATA:
+	case ACTION_EXAMINEDATA_FH:
+	case ACTION_EXAMINEDATA_OBJ:
+	case ACTION_EXAMINEDATA_DIR:
+		PUT_PCK_RES1(pck, DOS_FALSE);
+		PUT_PCK_RES2(pck, ERROR_ACTION_NOT_KNOWN);
+		break;
 
 		/* MOS packet types */
 	case ACTION_SEEK64: action_seek64(ctx, unit, pck); break;
@@ -7385,6 +7487,8 @@ static void filesys_reset2 (void)
 
 void filesys_reset (void)
 {
+	exter_added = false;
+	clock_sync_pending = false;
 	if (isrestore ())
 		return;
 	load_injected_icons();
@@ -8256,6 +8360,7 @@ static void dump_partinfo (struct hardfiledata *hfd, uae_u8 *pp)
 	uae_u32 block, flags;
 	uae_u8 buf[512];
 	TCHAR dt[32];
+	uae_u32 error = 0;
 
 	flags = rl (pp + 20);
 	pp[37 + pp[36]] = 0;
@@ -8284,7 +8389,7 @@ static void dump_partinfo (struct hardfiledata *hfd, uae_u8 *pp)
 		write_log (_T("Empty drive\n"));
 	} else {
 		block = lowcyl * surfaces * spt;
-		if (hdf_read (hfd, buf, (uae_u64)blocksize * block, sizeof buf)) {
+		if (hdf_read (hfd, buf, (uae_u64)blocksize * block, sizeof buf, &error)) {
 			write_log (_T("First block %d dostype: %08X (%s)\n"), block, rl (buf), dostypes (dt, rl (buf)));
 		} else {
 			write_log (_T("First block %d read failed!\n"), block);
@@ -8317,6 +8422,7 @@ static void dumprdbblock(const uae_u8 *buf, int block)
 static void dump_rdb (UnitInfo *uip, struct hardfiledata *hfd, uae_u8 *bufrdb, uae_u8 *buf, int readblocksize)
 {
 	TCHAR dt[32];
+	uae_u32 error = 0;
 
 	write_log (_T("RDB: HostID: %08x Flags: %08x\n"),
 		rl (bufrdb + 3 * 4), rl (bufrdb + 5 * 4));
@@ -8337,7 +8443,7 @@ static void dump_rdb (UnitInfo *uip, struct hardfiledata *hfd, uae_u8 *bufrdb, u
 			break;
 		}
 		memset (buf, 0, readblocksize);
-		hdf_read (hfd, buf, partblock * hfd->ci.blocksize, readblocksize);
+		hdf_read (hfd, buf, partblock * hfd->ci.blocksize, readblocksize, &error);
 		if (!rdb_checksum ("PART", buf, partblock)) {
 			write_log (_T("RDB: checksum error PART block %d\n"), partblock);
 			dumprdbblock(buf, partblock);
@@ -8360,7 +8466,7 @@ static void dump_rdb (UnitInfo *uip, struct hardfiledata *hfd, uae_u8 *bufrdb, u
 			break;
 		}
 		memset (buf, 0, readblocksize);
-		hdf_read (hfd, buf, fileblock * hfd->ci.blocksize, readblocksize);
+		hdf_read (hfd, buf, fileblock * hfd->ci.blocksize, readblocksize, &error);
 		if (!rdb_checksum ("FSHD", buf, fileblock)) {
 			write_log (_T("RDB: checksum error FSHD block %d\n"), fileblock);
 			dumprdbblock(buf, fileblock);
@@ -8410,6 +8516,7 @@ static int pt_babe(TrapContext *ctx, uae_u8 *bufrdb, UnitInfo *uip, int unit_no,
 	struct hardfiledata *hfd = &uip->hf;
 	struct uaedev_config_info *ci = &uip[unit_no].hf.ci;
 	uae_u32 bad;
+	uae_u32 error = 0;
 	
 	uae_u32 bs = (bufrdb[0x20] << 24) | (bufrdb[0x21] << 16) | (bufrdb[0x22] << 8) | (bufrdb[0x23] << 0);
 	int bscnt;
@@ -8422,11 +8529,16 @@ static int pt_babe(TrapContext *ctx, uae_u8 *bufrdb, UnitInfo *uip, int unit_no,
 
 	bad = rl(bufrdb + 4);
 	if (bad) {
-		if (bad * hfd->ci.blocksize > FILESYS_MAX_BLOCKSIZE)
-			return 0;
-		hdf_read_rdb(hfd, bufrdb2, bad * hfd->ci.blocksize, hfd->ci.blocksize);
-		if (bufrdb2[0] != 0xBA || bufrdb2[1] != 0xD1)
-			return 0;
+		if (bufrdb[0] == 0xba && bufrdb[1] == 0xbe) {
+			if (bad * hfd->ci.blocksize > FILESYS_MAX_BLOCKSIZE)
+				return 0;
+			hdf_read_rdb(hfd, bufrdb2, bad * hfd->ci.blocksize, hfd->ci.blocksize, &error);
+			if (bufrdb2[0] != 0xBA || bufrdb2[1] != 0xD1)
+				return 0;
+		} else {
+			// Only A2090 supports bad blocks. Fireball does not.
+			bad = 0;
+		}
 	}
 
 	if (partnum > 0)
@@ -8501,6 +8613,7 @@ static int pt_rdsk (TrapContext *ctx, uae_u8 *bufrdb, int rdblock, UnitInfo *uip
 	TCHAR *s;
 	bool showdebug = partnum == 0;
 	int cnt;
+	uae_u32 error = 0;
 
 	blocksize = rl (bufrdb + 16);
 	readblocksize = blocksize > hfd->ci.blocksize ? blocksize : hfd->ci.blocksize;
@@ -8556,7 +8669,7 @@ static int pt_rdsk (TrapContext *ctx, uae_u8 *bufrdb, int rdblock, UnitInfo *uip
 			goto error;
 		}
 		memset (buf, 0, readblocksize);
-		hdf_read (hfd, buf, partblock * hfd->ci.blocksize, readblocksize);
+		hdf_read (hfd, buf, partblock * hfd->ci.blocksize, readblocksize, &error);
 		if (!rdb_checksum ("PART", buf, partblock)) {
 			err = -2;
 			write_log(_T("RDB: checksum error in PART block %d\n"), partblock);
@@ -8634,7 +8747,7 @@ static int pt_rdsk (TrapContext *ctx, uae_u8 *bufrdb, int rdblock, UnitInfo *uip
 			goto error;
 		}
 		memset (buf, 0, readblocksize);
-		hdf_read (hfd, buf, fileblock * hfd->ci.blocksize, readblocksize);
+		hdf_read (hfd, buf, fileblock * hfd->ci.blocksize, readblocksize, &error);
 		if (!rdb_checksum ("FSHD", buf, fileblock)) {
 			write_log (_T("RDB: checksum error in FSHD block %d\n"), fileblock);
 			dumprdbblock(buf, fileblock);
@@ -8669,7 +8782,7 @@ static int pt_rdsk (TrapContext *ctx, uae_u8 *bufrdb, int rdblock, UnitInfo *uip
 		if (!legalrdbblock (uip, lsegblock))
 			goto error;
 		memset (buf, 0, readblocksize);
-		hdf_read (hfd, buf, lsegblock * hfd->ci.blocksize, readblocksize);
+		hdf_read (hfd, buf, lsegblock * hfd->ci.blocksize, readblocksize, &error);
 		if (!rdb_checksum("LSEG", buf, lsegblock)) {
 			write_log(_T("RDB: checksum error in LSEG block %d\n"), lsegblock);
 			dumprdbblock(buf, lsegblock);
@@ -8703,6 +8816,7 @@ static int rdb_mount (TrapContext *ctx, UnitInfo *uip, int unit_no, int partnum,
 	struct hardfiledata *hfd = &uip->hf;
 	int lastblock = 63, rdblock;
 	uae_u8 bufrdb[FILESYS_MAX_BLOCKSIZE];
+	uae_u32 error = 0;
 
 	write_log (_T("%s:\n"), uip->rootdir);
 	if (hfd->drive_empty) {
@@ -8727,9 +8841,11 @@ static int rdb_mount (TrapContext *ctx, UnitInfo *uip, int unit_no, int partnum,
 	}
 
 	for (rdblock = 0; rdblock < lastblock; rdblock++) {
-		hdf_read_rdb (hfd, bufrdb, rdblock * hfd->ci.blocksize, hfd->ci.blocksize);
-		if (rdblock == 0 && bufrdb[0] == 0xBA && bufrdb[1] == 0xBE) {
-				// A2090 "BABE" partition table?
+		hdf_read_rdb (hfd, bufrdb, rdblock * hfd->ci.blocksize, hfd->ci.blocksize, &error);
+		if (!error && rdblock == 0 && (
+			(bufrdb[0] == 0xBA && bufrdb[1] == 0xBE && bufrdb[2] == 0x00 && bufrdb[3] == 0x00) || // A2090
+			(bufrdb[0] == 0x44 && bufrdb[1] == 0x4f && bufrdb[2] == 0x53 && bufrdb[3] == 0x00 && bufrdb[4] == 0xBA && bufrdb[5] == 0xBE))) { // MAST
+				// A2090 or Mast FireBall "BABE" partition table?
 				int v = pt_babe(ctx, bufrdb, uip, unit_no, partnum, parmpacket);
 				if (v)
 					return v;
@@ -8739,13 +8855,14 @@ static int rdb_mount (TrapContext *ctx, UnitInfo *uip, int unit_no, int partnum,
 			return pt_rdsk(ctx, bufrdb, rdblock, uip, unit_no, partnum, parmpacket);
 		}
 		if (!memcmp ("RDSK", bufrdb, 4)) {
+			uae_u32 error = 0;
 			bufrdb[0xdc] = 0;
 			bufrdb[0xdd] = 0;
 			bufrdb[0xde] = 0;
 			bufrdb[0xdf] = 0;
 			if (rdb_checksum ("RDSK", bufrdb, rdblock)) {
 				write_log (_T("Windows 95/98/ME trashed RDB detected, fixing..\n"));
-				hdf_write (hfd, bufrdb, rdblock * hfd->ci.blocksize, hfd->ci.blocksize);
+				hdf_write (hfd, bufrdb, rdblock * hfd->ci.blocksize, hfd->ci.blocksize, &error);
 				return pt_rdsk(ctx, bufrdb, rdblock, uip, unit_no, partnum, parmpacket);
 			}
 		}
@@ -8811,6 +8928,7 @@ static int dofakefilesys (TrapContext *ctx, UnitInfo *uip, uaecptr parmpacket, s
 	int ver = -1, rev = -1;
 	uae_u32 dostype;
 	bool autofs = false;
+	uae_u32 error = 0;
 
 	// we already have custom filesystem loaded for earlier hardfile?
 	if (!ci->forceload) {
@@ -8827,7 +8945,7 @@ static int dofakefilesys (TrapContext *ctx, UnitInfo *uip, uaecptr parmpacket, s
 
 	if (!ci->dostype) {
 		memset (buf, 0, 4);
-		hdf_read (&uip->hf, buf, 0, 512);
+		hdf_read (&uip->hf, buf, 0, 512, &error);
 		dostype = (buf[0] << 24) | (buf[1] << 16) |(buf[2] << 8) | buf[3];
 	} else {
 		dostype = ci->dostype;
@@ -8954,6 +9072,7 @@ static uae_u32 REGPARAM2 filesys_dev_storeinfo (TrapContext *ctx)
 	int unit_no = no & 65535;
 	int sub_no = no >> 16;
 	int type;
+	uae_u32 error = 0;
 
 	if (unit_no >= MAX_FILESYSTEM_UNITS)
 		return -2;
@@ -9083,7 +9202,7 @@ static uae_u32 REGPARAM2 filesys_dev_storeinfo (TrapContext *ctx)
 			memset(buf, 0, sizeof buf);
 			if (ci->dostype) { // forced dostype?
 				trap_put_long(ctx, parmpacket + 80, ci->dostype); /* dostype */
-			} else if (hdf_read (&uip[unit_no].hf, buf, 0, sizeof buf)) {
+			} else if (hdf_read (&uip[unit_no].hf, buf, 0, sizeof buf, &error)) {
 				uae_u32 dt = rl (buf);
 				if (dt != 0x00000000 && dt != 0xffffffff)
 					trap_put_long(ctx, parmpacket + 80, dt);
@@ -9115,6 +9234,7 @@ static uae_u32 REGPARAM2 mousehack_done (TrapContext *ctx)
 		uaecptr diminfo = trap_get_areg(ctx, 2);
 		uaecptr dispinfo = trap_get_areg(ctx, 3);
 		uaecptr vp = trap_get_areg(ctx, 4);
+		exter_added = true;
 		return input_mousehack_status(ctx, mode, diminfo, dispinfo, vp, trap_get_dreg(ctx, 2));
 	} else if (mode == 10) {
 		amiga_clipboard_die(ctx);
@@ -9164,6 +9284,7 @@ static uae_u32 REGPARAM2 mousehack_done (TrapContext *ctx)
 		uaecptr ret = consolehook_beginio(ctx, trap_get_areg(ctx, 1));
 		trap_put_long(ctx, trap_get_areg(ctx, 7) + 4 * 4, ret);
 	} else if (mode == 200) {
+#ifdef DEBUGGER
 		uae_u32 v;
 		// a0 = data, d0 = length, a1 = task, d3 = stack size (in), stack ptr (out)
 		// a2 = debugdata, d2 = debuglength
@@ -9178,19 +9299,27 @@ static uae_u32 REGPARAM2 mousehack_done (TrapContext *ctx)
 			trap_get_areg(ctx, 1), &stack);
 		trap_set_dreg(ctx, 2, stack);
 		return v;
+#endif
 	} else if (mode == 201) {
+#ifdef DEBUGGER
 		debugmem_break(8);
+#endif
 		return 1;
 	} else if (mode == 202) {
 		// a0 = seglist, a1 = name, d2 = lock
+#ifdef DEBUGGER
 		debugmem_addsegs(ctx, trap_get_areg(ctx, 0), trap_get_areg(ctx, 1), trap_get_dreg(ctx, 2), true);
+#endif
 		return 1;
 	} else if (mode == 203) {
 		// a0 = seglist
+#ifdef DEBUGGER
 		debugmem_remsegs(trap_get_areg(ctx, 0));
+#endif
 		return 1;
 	} else if (mode == 204 || mode == 206) {
 		// d0 = size, a1 = flags
+#ifdef DEBUGGER
 		uae_u32 v = debugmem_allocmem(mode == 206, trap_get_dreg(ctx, 0), trap_get_areg(ctx, 1), trap_get_areg(ctx, 0));
 		if (v) {
 			trap_set_areg(ctx, 0, v);
@@ -9200,8 +9329,11 @@ static uae_u32 REGPARAM2 mousehack_done (TrapContext *ctx)
 			trap_set_dreg(ctx, 1, trap_get_areg(ctx, 1));
 			return trap_get_dreg(ctx, 0);
 		}
+#endif
 	} else if (mode == 205 || mode == 207) {
+#ifdef DEBUGGER
 		return debugmem_freemem(mode == 207, trap_get_areg(ctx, 1), trap_get_dreg(ctx, 0), trap_get_areg(ctx, 0));
+#endif
 	} else if (mode == 208) {
 		// segtrack: bit 0
 		// fsdebug: bit 1
@@ -9212,18 +9344,25 @@ static uae_u32 REGPARAM2 mousehack_done (TrapContext *ctx)
 		return 0;
 	} else if (mode == 210) {
 		// debug trapcode
+#ifdef DEBUGGER
 		debugmem_trap(trap_get_areg(ctx, 0));
+#endif
 	} else if (mode == 212) {
 		// a0 = seglist, a1 = name, d2 = lock
+#ifdef DEBUGGER
 		debugmem_addsegs(ctx, trap_get_areg(ctx, 0), trap_get_areg(ctx, 1), trap_get_dreg(ctx, 2), false);
+#endif
 		return 1;
 	} else if (mode == 213) {
 		// a0 = seglist
+#ifdef DEBUGGER
 		debugmem_remsegs(trap_get_areg(ctx, 0));
+#endif
 		return 1;
 	} else if (mode == 299) {
+#ifdef DEBUGGER
 		return debugmem_exit();
-
+#endif
 	} else {
 		write_log (_T("Unknown mousehack hook %d\n"), mode);
 	}
@@ -9306,14 +9445,17 @@ void filesys_vsync (void)
 	}
 
 	if (heartbeat == get_long_host(rtarea_bank.baseaddr + RTAREA_HEARTBEAT)) {
-		if (heartbeat_count > 0)
-			heartbeat_count--;
 		if (heartbeat_count_cont > 0)
 			heartbeat_count_cont--;
 		return;
 	}
 	heartbeat = get_long_host(rtarea_bank.baseaddr + RTAREA_HEARTBEAT);
 	heartbeat_count_cont = 10;
+	if (clock_sync_pending) {
+		clock_sync_pending = false;
+		if (currprefs.tod_hack)
+			uae_ClockSync();
+	}
 	cia_heartbeat ();
 
 	for (u = units; u; u = u->next) {
@@ -9345,14 +9487,6 @@ void filesys_vsync (void)
 				hardfile_media_change (hfd, &hfd->delayedci, true, true);
 			}
 		}
-	}
-
-	if (heartbeat_count <= 0)
-		return;
-
-	if (heartbeat_task & 1) {
-		setsystime_vblank ();
-		heartbeat_task &= ~1;
 	}
 }
 
@@ -9415,7 +9549,7 @@ void filesys_install (void)
 	org (rtarea_base + RTAREA_HEARTBEAT);
 	dl (0);
 	heartbeat = 0;
-	heartbeat_task = 0;
+	clock_sync_pending = false;
 
 	org (rtarea_base + 0xFF18);
 	calltrap (deftrap2 (filesys_dev_bootfilesys, 0, _T("filesys_dev_bootfilesys")));
@@ -9520,9 +9654,6 @@ void filesys_install_code (void)
 
 }
 
-#ifdef _WIN32
-#include "od-win32/win32_filesys.cpp"
-#endif
 
 static uae_u8 *restore_filesys_hardfile (UnitInfo *ui, uae_u8 *src)
 {
@@ -10564,9 +10695,9 @@ int filesys_shellexecute2(TCHAR *file, TCHAR *currentdir, TCHAR *parms, uae_u32 
 	for (int i = 0; i < SHELLEXEC_MAX; i++) {
 		struct ShellExecute2 *se2 = &shellexecute2[i];
 		if (!se2->state) {
-			se2->file = file ? ua(file) : "";
-			se2->currentdir = currentdir ? ua(currentdir) : "";
-			se2->parms = parms ? ua(parms) : "";
+			se2->file = file ? ua(file) : strdup("");
+			se2->currentdir = currentdir ? ua(currentdir) : strdup("");
+			se2->parms = parms ? ua(parms) : strdup("");
 			se2->id = id;
 			se2->stack = stack;
 			se2->priority = priority;

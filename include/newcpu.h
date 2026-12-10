@@ -13,7 +13,10 @@
 #include "readcpu.h"
 #include "machdep/m68k.h"
 #include "events.h"
+
+#ifdef WITH_SOFTFLOAT
 #include <softfloat/softfloat.h>
+#endif
 
 #ifndef SET_CFLG
 
@@ -70,7 +73,9 @@ struct cputbl {
 	uae_s8 length;
 	uae_s8 disp020[2];
 	uae_s8 branch;
+#ifdef JIT
 	uae_u16 specific;
+#endif
 };
 
 #ifdef JIT
@@ -96,7 +101,9 @@ extern cpuop_func *loop_mode_table[];
 
 extern uae_u32 REGPARAM3 op_illg(uae_u32) REGPARAM;
 extern void REGPARAM3 op_illg_noret(uae_u32) REGPARAM;
+void REGPARAM3 op_illg_1_noret(uae_u32 opcode) REGPARAM;
 extern void REGPARAM3 op_unimpl(uae_u32) REGPARAM;
+void REGPARAM3 op_unimpl_1_noret(uae_u32 opcode) REGPARAM;
 
 typedef uae_u8 flagtype;
 
@@ -163,7 +170,9 @@ typedef struct {
 
 typedef struct
 {
+#ifdef WITH_SOFTFLOAT
 	floatx80 fpx;
+#endif
 #ifdef MSVC_LONG_DOUBLE
 	union {
 		fptype fp;
@@ -173,6 +182,13 @@ typedef struct
 	fptype fp;
 #endif
 } fpdata;
+
+#ifdef CPU_AARCH64
+#ifdef JIT
+#include "jit/comptbl.h"
+#include "jit/compemu.h"
+#endif
+#endif
 
 struct regstruct
 {
@@ -187,8 +203,13 @@ struct regstruct
 	uae_u32 trace_pc;
 
 	uae_u16 irc, ir, ird;
-	volatile uae_atomic spcflags;
-	uae_u32 last_prefetch;
+	// A cache line of its own: with the threaded CPU the main thread reads
+	// and sets it all the time, and sharing a line with fields the CPU writes
+	// per instruction (opcode, instruction_pc) cost the threaded
+	// interpreter ~8 % host time; which fields shared it depended on where
+	// the linker happened to place regs.
+	alignas(64) volatile uae_atomic spcflags;
+	alignas(64) uae_u32 last_prefetch;
 	uae_u32 chipset_latch_rw;
 	uae_u32 chipset_latch_read;
 	uae_u32 chipset_latch_write;
@@ -207,6 +228,7 @@ struct regstruct
 	int exception;
 	int intmask;
 	int ipl[2], ipl_pin, ipl_pin_p;
+	int lastipl;
 	evt_t ipl_pin_change_evt, ipl_pin_change_evt_p;
 	evt_t ipl_evt, ipl_evt_pre;
 	int ipl_evt_pre_mode;
@@ -267,6 +289,20 @@ struct regstruct
 	int ce020_tail;
 	evt_t ce020_tail_cycles;
 	int memory_waitstate_cycles;
+
+#ifdef CPU_AARCH64
+#ifdef JIT
+	/* store scratch regs also in this struct to avoid load of mem pointer */
+	uae_u32 scratchregs[VREGS - S1];
+	fpu_register scratchfregs[VFREGS - 8];
+	uae_u32 jit_exception;
+
+	/* pointer to real arrays/structs for easier access in JIT */
+	uae_u32* raw_cputbl_count;
+	uintptr mem_banks;
+	uintptr cache_tags;
+#endif
+#endif
 };
 
 extern struct regstruct regs;
@@ -277,6 +313,7 @@ struct cputracememory
 	uae_u32 addr;
 	uae_u32 data;
 	int mode;
+	uae_u32 flags;
 };
 
 struct cputracestruct
@@ -319,6 +356,26 @@ extern int m68k_pc_indirect;
 extern bool m68k_interrupt_delay;
 
 extern void safe_interrupt_set(int, int, bool);
+
+#define SPCFLAG_CPUINRESET	0x000002
+#define SPCFLAG_CPU_SLOW	0x000004
+#define SPCFLAG_INT			0x000008
+#define SPCFLAG_BRK			0x000010
+#define SPCFLAG_UAEINT		0x000020
+#define SPCFLAG_TRACE		0x000040
+#define SPCFLAG_DOTRACE		0x000080
+#define SPCFLAG_DOINT		0x000100 /* arg, JIT fails without this.. */
+#define SPCFLAG_BLTNASTY	0x000200
+#define SPCFLAG_EXEC		0x000400
+#define SPCFLAG_ACTION_REPLAY 0x000800
+#define SPCFLAG_TRAP		0x001000 /* enforcer-hack */
+#define SPCFLAG_MODE_CHANGE	0x002000
+#ifdef JIT
+#define SPCFLAG_END_COMPILE	0x004000
+#endif
+#define SPCFLAG_CHECK		0x008000
+#define SPCFLAG_MMURESTART	0x010000
+#define SPCFLAG_CALLBACK	0x020000
 
 STATIC_INLINE void set_special_exter(uae_u32 x)
 {
@@ -664,7 +721,7 @@ extern uae_u32 REGPARAM3 x_get_disp_ea_040(uae_u32 base, int idx) REGPARAM;
 extern uae_u32 REGPARAM3 x_get_bitfield (uae_u32 src, uae_u32 bdata[2], uae_s32 offset, int width) REGPARAM;
 extern void REGPARAM3 x_put_bitfield (uae_u32 dst, uae_u32 bdata[2], uae_u32 val, uae_s32 offset, int width) REGPARAM;
 
-extern void m68k_setstopped(void);
+extern void m68k_setstopped(int stoptype);
 extern void m68k_resumestopped(void);
 extern void m68k_cancel_idle(void);
 extern void do_cycles_stop(int);
@@ -708,10 +765,10 @@ extern int m68k_movec2 (int, uae_u32 *);
 extern int m68k_divl (uae_u32, uae_u32, uae_u16, uaecptr);
 extern int m68k_mull (uae_u32, uae_u32, uae_u16);
 extern void init_m68k (void);
+extern void m68k_run(void);
 extern void m68k_go (int);
 extern void m68k_dumpstate(uaecptr *, uaecptr);
 extern void m68k_dumpcache(bool);
-extern bool m68k_readcache(uaecptr memaddr, bool dc, uae_u32* valp);
 extern int getMulu68kCycles(uae_u16 src);
 extern int getMuls68kCycles(uae_u16 src);
 extern int getDivu68kCycles (uae_u32 dividend, uae_u16 divisor);
@@ -725,7 +782,7 @@ extern void protect_roms (bool);
 extern void unprotect_maprom (void);
 extern bool is_hardreset(void);
 extern bool is_keyboardreset(void);
-extern void Exception_build_stack_frame_common(uae_u32 oldpc, uae_u32 currpc, uae_u32 ssw, int nr);
+extern void Exception_build_stack_frame_common(uae_u32 oldpc, uae_u32 currpc, uae_u32 ssw, int nr, int vector_nr);
 extern void Exception_build_stack_frame(uae_u32 oldpc, uae_u32 currpc, uae_u32 ssw, int nr, int format);
 extern void Exception_build_68000_address_error_stack_frame(uae_u16 mode, uae_u16 opcode, uaecptr fault_addr, uaecptr pc);
 extern uae_u32 exception_pc(int nr);
@@ -752,9 +809,6 @@ extern void fpuop_bcc(uae_u32, uaecptr, uae_u32);
 extern void fpuop_save(uae_u32);
 extern void fpuop_restore(uae_u32);
 extern uae_u32 fpp_get_fpsr (void);
-extern void fpu_reset (void);
-extern void fpux_save (int*);
-extern void fpux_restore (int*);
 extern bool fpu_get_constant(fpdata *fp, int cr);
 extern int fpp_cond(int condition);
 
@@ -876,7 +930,7 @@ extern void stop_cpu_profiler();
 #define CPU_HALT_ACCELERATOR_CPU_FALLBACK 4
 #define CPU_HALT_ALL_CPUS_STOPPED 5
 #define CPU_HALT_FAKE_DMA 6
-#define CPU_HALT_AUTOCONFIG_CONFLICT 7
+//#define CPU_HALT_AUTOCONFIG_CONFLICT 7
 #define CPU_HALT_PCI_CONFLICT 8
 #define CPU_HALT_CPU_STUCK 9
 #define CPU_HALT_SSP_IN_NON_EXISTING_ADDRESS 10
@@ -886,5 +940,20 @@ extern void stop_cpu_profiler();
 
 uae_u32 process_cpu_indirect_memory_read(uae_u32 addr, int size);
 void process_cpu_indirect_memory_write(uae_u32 addr, uae_u32 data, int size);
+
+const struct cputbl *uaegetjitcputbl(void);
+const struct cputbl *getjitcputbl(int cpulvl, int direct);
+
+
+#if defined(DEBUGGER) && defined(GDBSERVER)
+// Read-only fault metadata, captured before exception-frame construction.
+struct cpu_debug_fault {
+	bool memory = false;
+	uae_u32 address = 0, status = 0;
+	int access = 0; // 1 read, 2 write, 3 read-modify-write, 0 unknown
+	int size = 0, function_code = -1;
+};
+extern cpu_debug_fault cpu_get_debug_fault(int vector);
+#endif
 
 #endif /* UAE_NEWCPU_H */

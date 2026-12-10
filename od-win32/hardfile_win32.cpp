@@ -8,9 +8,9 @@
 
 #include "resource.h"
 
-#include "threaddep/thread.h"
 #include "options.h"
 #include "filesys.h"
+#include "hardfile_cache.h"
 #include "blkdev.h"
 #include "registry.h"
 #include "win32gui.h"
@@ -19,6 +19,11 @@
 #include "memory.h"
 #include "autoconf.h"
 #include "rommgr.h"
+#include "fsdb.h"
+
+#ifdef RETROPLATFORM
+#include "rp.h"
+#endif
 
 #define hfd_log write_log
 #define hfd_log2
@@ -29,18 +34,18 @@
 #include <ntddstor.h>
 #include <winioctl.h>
 #include <initguid.h>   // Guid definition
-#include <devguid.h>    // Device guids
 #include <setupapi.h>   // for SetupDiXxx functions.
 #include <cfgmgr32.h>   // for SetupDiXxx functions.
 #include <Ntddscsi.h>
 #endif
-#include <stddef.h>
 
 static int usefloppydrives = 0;
 static int num_drives;
 static bool drives_enumerated;
 
 #define MAX_LOCKED_VOLUMES 8
+
+const static GUID PARTITION_GPT_AMIGA = { 0xbcee823f, 0xc987, 0x9740, { 0x81,0x65,0x89,0xd6,0x54,0x05,0x57,0xc0 } };
 
 struct hardfilehandle
 {
@@ -83,7 +88,7 @@ struct uae_driveinfo {
 #define HDF_HANDLE_ZFILE 3
 #define HDF_HANDLE_UNKNOWN 4
 
-#define CACHE_SIZE 16384
+#define CACHE_SIZE HDF_HOST_CACHE_SIZE
 #define CACHE_FLUSH_TIME 5
 
 /* safety check: only accept drives that:
@@ -94,6 +99,24 @@ struct uae_driveinfo {
 int harddrive_dangerous; // = 0x1234dead; // test only!
 int do_rdbdump;
 static struct uae_driveinfo uae_drives[MAX_FILESYSTEM_UNITS];
+
+static bool guidfromstring(const WCHAR *guid, GUID *out)
+{
+	typedef BOOL(WINAPI *LPFN_GUIDFromString)(LPCTSTR, LPGUID);
+	LPFN_GUIDFromString pGUIDFromString = NULL;
+	bool ret = false;
+
+	HINSTANCE hInst = LoadLibrary(TEXT("shell32.dll"));
+	if (hInst)
+	{
+		pGUIDFromString = (LPFN_GUIDFromString)GetProcAddress(hInst, MAKEINTRESOURCEA(704));
+		if (pGUIDFromString)
+			ret = pGUIDFromString(guid, out);
+		FreeLibrary(hInst);
+	}
+	return ret;
+}
+
 
 #if 0
 static void fixdrive (struct hardfiledata *hfd)
@@ -109,6 +132,23 @@ static void fixdrive (struct hardfiledata *hfd)
 
 }
 #endif
+
+static BOOL HD_ReadFile(HANDLE h, LPVOID buffer, DWORD len, DWORD *outlen, uae_u64 offset)
+{
+	BOOL v = ReadFile(h, buffer, len, outlen, NULL);
+	if (!v) {
+		write_log("HD_READ(%p,%llx,%x) ERR %d\n", h, offset, len, GetLastError());
+	}
+	return v;
+}
+static BOOL HD_WriteFile(HANDLE h, LPVOID buffer, DWORD len, DWORD *outlen, uae_u64 offset)
+{
+	BOOL v = WriteFile(h, buffer, len, outlen, NULL);
+	if (!v) {
+		write_log("HD_WRITE(%p,%llx,%x) ERR %d\n", h, offset, len, GetLastError());
+	}
+	return v;
+}
 
 static int isnomediaerr (DWORD err)
 {
@@ -152,7 +192,7 @@ static void rdbdump (HANDLE h, uae_u64 offset, uae_u8 *buf, int blocksize)
 		fppos.QuadPart = offset;
 		if (SetFilePointer (h, fppos.LowPart, &fppos.HighPart, FILE_BEGIN) == INVALID_SET_FILE_POINTER && GetLastError() != NO_ERROR)
 			break;
-		ReadFile (h, buf, blocksize, &outlen, NULL);
+		HD_ReadFile(h, buf, blocksize, &outlen, offset);
 		fwrite (buf, 1, blocksize, f);
 		offset += blocksize;
 	}
@@ -171,44 +211,42 @@ static int getsignfromhandle (HANDLE h, DWORD *sign, DWORD *pstyle)
 
 	ok = 0; 
 	outsize = sizeof (DRIVE_LAYOUT_INFORMATION_EX) + sizeof (PARTITION_INFORMATION_EX) * 32;
-	dli = (DRIVE_LAYOUT_INFORMATION_EX*)xmalloc (uae_u8, outsize);
+	dli = (DRIVE_LAYOUT_INFORMATION_EX*)xmalloc(uae_u8, outsize);
 	if (DeviceIoControl (h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0, dli, outsize, &written, NULL)) {
-		*sign = dli->Mbr.Signature;
+		if (dli->PartitionStyle == PARTITION_STYLE_MBR) {
+			*sign = dli->Mbr.Signature;
+		}
 		*pstyle = dli->PartitionStyle;
 		ok = 1;
 	} else {
 		hfd_log(_T("IOCTL_DISK_GET_DRIVE_LAYOUT_EX() returned %08x\n"), GetLastError());
-	}
-	if (!ok) {
-		if (DeviceIoControl (h, IOCTL_DISK_GET_DRIVE_LAYOUT, NULL, 0, dli, outsize, &written, NULL)) {
-			DRIVE_LAYOUT_INFORMATION *dli2 = (DRIVE_LAYOUT_INFORMATION*)dli;
-			*sign = dli2->Signature;
-			*pstyle = PARTITION_STYLE_MBR;
-			ok = 1;
-		} else {
-			hfd_log(_T("IOCTL_DISK_GET_DRIVE_LAYOUT() returned %08x\n"), GetLastError());
-		}
 	}
 	hfd_log2(_T("getsignfromhandle(signature=%08X,pstyle=%d)\n"), *sign, *pstyle);
 	xfree (dli);
 	return ok;
 }
 
-static int ismounted (const TCHAR *name, HANDLE hd)
+static int ismounted(const TCHAR *name, HANDLE hd, int *typep)
 {
 	HANDLE h;
 	TCHAR volname[MAX_DPATH];
-	int mounted;
+	int mounted, ret;
 	DWORD sign, pstyle;
 
 	hfd_log2(_T("\n"));
 	hfd_log2(_T("Name='%s'\n"), name);
-	if (!getsignfromhandle (hd, &sign, &pstyle))
+	*typep = -1;
+	ret = getsignfromhandle(hd, &sign, &pstyle);
+	if (!ret) {
 		return 0;
-	if (pstyle == PARTITION_STYLE_GPT)
-		return 1;
-	if (pstyle == PARTITION_STYLE_RAW)
+	}
+	*typep = pstyle;
+	if (pstyle == PARTITION_STYLE_GPT) {
+		return 2;
+	}
+	if (pstyle == PARTITION_STYLE_RAW) {
 		return 0;
+	}
 	mounted = 0;
 	h = FindFirstVolume (volname, sizeof volname / sizeof (TCHAR));
 	while (h != INVALID_HANDLE_VALUE && !mounted) {
@@ -224,7 +262,7 @@ static int ismounted (const TCHAR *name, HANDLE hd)
 			if (DeviceIoControl (d, FSCTL_IS_VOLUME_MOUNTED, NULL, 0, NULL, 0, &written, NULL)) {
 				VOLUME_DISK_EXTENTS *vde;
 				NTFS_VOLUME_DATA_BUFFER ntfs;
-				hfd_log(_T("FSCTL_IS_VOLUME_MOUNTED returned is mounted\n"));
+				hfd_log(_T("FSCTL_IS_VOLUME_MOUNTED(%s) returned is mounted\n"), volname);
 				if (DeviceIoControl (d, FSCTL_GET_NTFS_VOLUME_DATA, NULL, 0, &ntfs, sizeof ntfs, &written, NULL)) {
 					isntfs = 1;
 				}
@@ -240,11 +278,12 @@ static int ismounted (const TCHAR *name, HANDLE hd)
 						_stprintf (pdrv, _T("\\\\.\\PhysicalDrive%d"), vde->Extents[i].DiskNumber);
 						ph = CreateFile (pdrv, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
 							NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-						hfd_log(_T("PhysicalDrive%d: Extent %d Start=%I64X Len=%I64X\n"), i,
-							vde->Extents[i].DiskNumber, vde->Extents[i].StartingOffset.QuadPart, vde->Extents[i].ExtentLength.QuadPart);
+						hfd_log(_T("PhysicalDrive%d: Extent %d Start=%I64X Len=%I64X\n"),
+							vde->Extents[i].DiskNumber, i, vde->Extents[i].StartingOffset.QuadPart, vde->Extents[i].ExtentLength.QuadPart);
 						if (ph != INVALID_HANDLE_VALUE) {
 							DWORD sign2;
 							if (getsignfromhandle (ph, &sign2, &pstyle)) {
+								*typep = pstyle;
 								if (sign == sign2 && pstyle == PARTITION_STYLE_MBR)
 									mounted = isntfs ? -1 : 1;
 							}
@@ -308,13 +347,16 @@ static bool ischs(uae_u8 *identity)
 
 #define CA "Commodore\0Amiga\0"
 static bool do_scsi_read10_chs(HANDLE handle, uae_u32 lba, int c, int h, int s, uae_u8 *data, int cnt, int *flags, bool log);
-static int safetycheck (HANDLE h, const TCHAR *name, uae_u64 offset, uae_u8 *buf, int blocksize, uae_u8 *identity, bool canchs)
+static int safetycheck (HANDLE h, const TCHAR *name, uae_u64 offset, uae_u8 *buf, int blocksize, uae_u8 *identity, bool canchs, bool *accepted)
 {
 	uae_u64 origoffset = offset;
 	int i, j, blocks = 63, empty = 1;
 	DWORD outlen;
 	int specialaccessmode = 0;
 
+	if (accepted) {
+		*accepted = false;
+	}
 	for (j = 0; j < blocks; j++) {
 		memset(buf, 0xaa, blocksize);
 
@@ -334,7 +376,7 @@ static int safetycheck (HANDLE h, const TCHAR *name, uae_u64 offset, uae_u8 *buf
 				write_log(_T("hd ignored, SetFilePointer failed, error %d\n"), GetLastError());
 				return 1;
 			}
-			ReadFile(h, buf, blocksize, &outlen, NULL);
+			HD_ReadFile(h, buf, blocksize, &outlen, offset);
 			if (outlen != blocksize) {
 				write_log(_T("hd ignored (out=%d bs=%d), read error %d!\n"), outlen, blocksize, GetLastError());
 				return 2;
@@ -348,12 +390,18 @@ static int safetycheck (HANDLE h, const TCHAR *name, uae_u64 offset, uae_u8 *buf
 			if (do_rdbdump)
 				rdbdump(h, offset, buf, blocksize);
 			write_log(_T("hd accepted (adide rdb detected at block %d)\n"), j);
+			if (accepted) {
+				*accepted = true;
+			}
 			return -3;
 		}
 		if (!memcmp(buf, "RDSK", 4) || !memcmp(buf, "DRKS", 4)) {
 			if (do_rdbdump)
 				rdbdump(h, offset, buf, blocksize);
 			write_log(_T("hd accepted (rdb detected at block %d)\n"), j);
+			if (accepted) {
+				*accepted = true;
+			}
 			return -1;
 		}
 
@@ -398,7 +446,8 @@ static int safetycheck (HANDLE h, const TCHAR *name, uae_u64 offset, uae_u8 *buf
 				return -7;
 			}
 		}
-		mounted = ismounted (name, h);
+		int ptype;
+		mounted = ismounted (name, h, &ptype);
 		if (!mounted) {
 			if (do_rdbdump > 1)
 				rdbdump (h, origoffset, NULL, blocksize);
@@ -406,14 +455,21 @@ static int safetycheck (HANDLE h, const TCHAR *name, uae_u64 offset, uae_u8 *buf
 			return -8;
 		}
 		if (mounted < 0) {
-			write_log (_T("hd ignored, NTFS partitions\n"));
+			write_log (_T("NTFS partitions\n"));
 			return 0;
 		}
-		return -6;
-		//if (harddrive_dangerous == 0x1234dead)
-		//	return -6;
-		//write_log (_T("hd ignored, not empty and no RDB detected or Windows mounted\n"));
-		//return 0;
+		if (mounted > 1) {
+			return 3;
+		}
+		if (ptype == PARTITION_STYLE_GPT) {
+			write_log(_T("PARTITION_STYLE_GPT\n"));
+			return -11;
+		}
+		if (ptype == PARTITION_STYLE_MBR) {
+			write_log(_T("PARTITION_STYLE_MBR\n"));
+			return -6;
+		}
+		return -10;
 	}
 	if (do_rdbdump > 1)
 		rdbdump (h, origoffset, NULL, blocksize);
@@ -428,7 +484,7 @@ static void trim (TCHAR *s)
 		s[_tcslen(s) - 1] = 0;
 }
 
-int isharddrive (const TCHAR *name)
+static int isharddrive (const TCHAR *name)
 {
 	int i;
 	for (i = 0; i < hdf_getnumharddrives (); i++) {
@@ -438,22 +494,25 @@ int isharddrive (const TCHAR *name)
 	return -1;
 }
 
-static const TCHAR *hdz[] = { _T("hdz"), _T("zip"), _T("rar"), _T("7z"), NULL };
-
-static int progressdialogreturn;
-static int progressdialogactive;
 
 static INT_PTR CALLBACK ProgressDialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
+
 	switch(msg)
 	{
 	case WM_DESTROY:
-		PostQuitMessage (0);
-		progressdialogactive = 0;
+		if (cdstate.active) {
+			CustomDialogClose(hDlg, 0);
+		}
+		PostQuitMessage(0);
 		return TRUE;
 	case WM_CLOSE:
-		if (progressdialogreturn < 0)
-			progressdialogreturn = 0;
+		CustomDialogClose(hDlg, 0);
 		return TRUE;
 	case WM_INITDIALOG:
 		return TRUE;
@@ -461,7 +520,7 @@ static INT_PTR CALLBACK ProgressDialogProc (HWND hDlg, UINT msg, WPARAM wParam, 
 		switch (LOWORD(wParam))
 		{
 		case IDCANCEL:
-			progressdialogreturn = 0;
+			CustomDialogClose(hDlg, 0);
 			return TRUE;
 		}
 		break;
@@ -699,7 +758,7 @@ static TCHAR *bintotextline(TCHAR *out, uae_u8 *data, int size)
 	return out + _tcslen(out);
 }
 
-static int chsdialogactive, chs_secs, chs_cyls, chs_heads;
+static int chs_secs, chs_cyls, chs_heads;
 static TCHAR *parse_identity(uae_u8 *data, struct ini_data *ini, TCHAR *s)
 {
 	uae_u16 v;
@@ -899,20 +958,19 @@ static bool hd_get_meta_hack_realtek(HWND hDlg, HANDLE h, uae_u8 *data, uae_u8 *
 		infotxt = _T("Realtek hack, remove and insert the card.");
 	}
 
-	progressdialogreturn = -1;
-	progressdialogactive = 1;
-	HWND hwnd = CustomCreateDialog(IDD_PROGRESSBAR, hDlg, ProgressDialogProc);
-	if (hwnd == NULL)
+	SAVECDS;
+	HWND hwnd = CustomCreateDialog(IDD_PROGRESSBAR, hDlg, ProgressDialogProc, &cdstate);
+	if (hwnd == NULL) {
+		RESTORECDS;
 		return false;
+	}
 	HWND hwndprogress = GetDlgItem (hwnd, IDC_PROGRESSBAR);
 	ShowWindow(hwndprogress, SW_HIDE);
 	HWND hwndprogresstxt = GetDlgItem (hwnd, IDC_PROGRESSBAR_TEXT);
 	ShowWindow(hwnd, SW_SHOW);
 
 	int tcnt = 0;
-	for (;;) {
-		if (progressdialogreturn >= 0)
-			break;
+	while(cdstate.active) {
 		MSG msg;
 		SendMessage (hwndprogresstxt, WM_SETTEXT, 0, (LPARAM)infotxt);
 		while (PeekMessage (&msg, hwnd, 0, 0, PM_REMOVE)) {
@@ -939,7 +997,7 @@ static bool hd_get_meta_hack_realtek(HWND hDlg, HANDLE h, uae_u8 *data, uae_u8 *
 		}
 	}
 
-	if (progressdialogactive) {
+	if (cdstate.active) {
 		DestroyWindow (hwnd);
 		MSG msg;
 		while (PeekMessage (&msg, 0, 0, 0, PM_REMOVE)) {
@@ -947,6 +1005,7 @@ static bool hd_get_meta_hack_realtek(HWND hDlg, HANDLE h, uae_u8 *data, uae_u8 *
 			DispatchMessage (&msg);
 		}
 	}
+	RESTORECDS;
 
 	memset(data, 0, 512);
 	memcpy(cmd, realtek_read, sizeof(realtek_read));
@@ -1355,14 +1414,19 @@ static bool hd_get_meta_satl(HWND hDlg, HANDLE h, uae_u8 *data, TCHAR *text, str
 
 static INT_PTR CALLBACK CHSDialogProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
+
 	switch (msg)
 	{
 	case WM_DESTROY:
 		PostQuitMessage(0);
 		return TRUE;
 	case WM_CLOSE:
-		chsdialogactive = 0;
-		DestroyWindow(hDlg);
+		CustomDialogClose(hDlg, 0);
 		return TRUE;
 	case WM_INITDIALOG:
 		SetDlgItemInt(hDlg, IDC_CHS_SECTORS, chs_secs, FALSE);
@@ -1382,12 +1446,10 @@ static INT_PTR CALLBACK CHSDialogProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 			chs_heads = GetDlgItemInt(hDlg, IDC_CHS_HEADS, NULL, FALSE);
 			break;
 		case IDOK:
-			chsdialogactive = -1;
-			DestroyWindow(hDlg);
+			CustomDialogClose(hDlg, 1);
 			return TRUE;
 		case IDCANCEL:
-			chsdialogactive = 0;
-			DestroyWindow(hDlg);
+			CustomDialogClose(hDlg, 0);
 			return TRUE;
 		}
 		break;
@@ -1404,6 +1466,8 @@ static int gethdfchs(HWND hDlg, struct uae_driveinfo *udi, HANDLE h, int *cylsp,
 	DWORD err = 0;
 	HFONT font;
 	HWND hwnd;
+
+	SAVECDS;
 
 	memset(data, 0, 512);
 	memset(cmd, 0, sizeof(cmd));
@@ -1430,16 +1494,15 @@ static int gethdfchs(HWND hDlg, struct uae_driveinfo *udi, HANDLE h, int *cylsp,
 		parse_identity(udi->identity, NULL, NULL);
 	}
 
-	chsdialogactive = 1;
-	hwnd = CustomCreateDialog(IDD_CHSQUERY, hDlg, CHSDialogProc);
+	hwnd = CustomCreateDialog(IDD_CHSQUERY, hDlg, CHSDialogProc, &cdstate);
 	if (hwnd == NULL) {
 		err = -15;
 		goto end;
 	}
-	font = CreateFont(getscaledfontsize(-1), 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, _T("Lucida Console"));
+	font = CreateFont(getscaledfontsize(-1, hDlg), 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, _T("Lucida Console"));
 	if (font)
 		SendMessage(GetDlgItem(hwnd, IDD_CHSQUERY), WM_SETFONT, WPARAM(font), FALSE);
-	while (chsdialogactive == 1) {
+	while (cdstate.active) {
 		MSG msg;
 		int ret;
 		WaitMessage();
@@ -1452,8 +1515,10 @@ static int gethdfchs(HWND hDlg, struct uae_driveinfo *udi, HANDLE h, int *cylsp,
 			}
 		}
 	}
-	DeleteObject(font);
-	if (chsdialogactive == 0) {
+	if (font) {
+		DeleteObject(font);
+	}
+	if (cdstate.status == 0) {
 		err = -100;
 		goto end;
 	}
@@ -1469,6 +1534,7 @@ static int gethdfchs(HWND hDlg, struct uae_driveinfo *udi, HANDLE h, int *cylsp,
 		goto end;
 	}
 end:
+	RESTORECDS;
 	VirtualFree(data, 0, MEM_RELEASE);
 	if (cylsp)
 		*cylsp = cyls;
@@ -1480,19 +1546,23 @@ end:
 }
 
 
-static int stringboxdialogactive;
 static TCHAR geometry_file[MAX_DPATH];
 static struct ini_data *hdini;
 static INT_PTR CALLBACK StringBoxDialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
+
 	switch(msg)
 	{
 	case WM_DESTROY:
 		PostQuitMessage (0);
 		return TRUE;
 	case WM_CLOSE:
-		stringboxdialogactive = 0;
-		DestroyWindow (hDlg);
+		CustomDialogClose(hDlg, 0);
 		return TRUE;
 	case WM_INITDIALOG:
 		ShowWindow(GetDlgItem (hDlg, IDC_SAVEBOOTBLOCK), SW_SHOW);
@@ -1511,12 +1581,11 @@ static INT_PTR CALLBACK StringBoxDialogProc (HWND hDlg, UINT msg, WPARAM wParam,
 			break;
 		}
 		case IDOK:
-			stringboxdialogactive = -1;
+			CustomDialogClose(hDlg, 1);
 			DestroyWindow (hDlg);
 			return TRUE;
 		case IDCANCEL:
-			stringboxdialogactive = 0;
-			DestroyWindow (hDlg);
+			CustomDialogClose(hDlg, 0);
 			return TRUE;
 		}
 		break;
@@ -1661,16 +1730,17 @@ doout:
 		_stprintf(geometry_file + _tcslen(geometry_file), _T(" %llX"), udi->size);
 	if (geometry_file[0])
 		_tcscat(geometry_file, _T(".geo"));
+	makesafefilename(geometry_file, true);
 
-	stringboxdialogactive = 1;
+	SAVECDS;
 	hdini = ini;
-	hwnd = CustomCreateDialog (IDD_DISKINFO, hDlg, StringBoxDialogProc);
+	hwnd = CustomCreateDialog(IDD_DISKINFO, hDlg, StringBoxDialogProc, &cdstate);
 	if (hwnd != NULL) {
-		HFONT font = CreateFont (getscaledfontsize(-1), 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, _T("Lucida Console"));
+		HFONT font = CreateFont (getscaledfontsize(-1, hDlg), 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, _T("Lucida Console"));
 		if (font)
 			SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETFONT, WPARAM(font), FALSE);
 		SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETTEXT, 0, (LPARAM)text);
-		while (stringboxdialogactive == 1) {
+		while (cdstate.active) {
 			MSG msg;
 			int ret;
 			WaitMessage ();
@@ -1682,11 +1752,12 @@ doout:
 					DispatchMessage (&msg);
 				}
 			}
-			if (stringboxdialogactive == -1)
-				break;
 		}
-		DeleteObject (font);
+		if (font) {
+			DeleteObject (font);
+		}
 	}
+	RESTORECDS;
 
 end:
 	if (ini)
@@ -1703,27 +1774,33 @@ end:
 	xfree(text);
 }
 
-static bool getdeviceinfo (HANDLE hDevice, struct uae_driveinfo *udi)
+#define GUIDSTRINGLEN (8 + 1 + 4 + 1 + 4 + 1 + 4 + 1 + 12)
+
+
+static bool getdeviceinfo(HANDLE hDevice, struct uae_driveinfo *udi)
 {
 	DISK_GEOMETRY dg;
 	GET_LENGTH_INFORMATION gli;
 	DWORD returnedLength;
 	bool geom_ok = true, gli_ok;
 	UCHAR outBuf[20000];
-	DRIVE_LAYOUT_INFORMATION *dli;
+	DRIVE_LAYOUT_INFORMATION_EX *dli;
 	STORAGE_PROPERTY_QUERY query;
 	DWORD status;
 	TCHAR devname[MAX_DPATH];
 	int amipart = -1;
+	TCHAR amigaguids[1 + GUIDSTRINGLEN + 1 + 1];
+	GUID amigaguid = { 0 };
 
 	udi->bytespersector = 512;
 
 	_tcscpy (devname, udi->device_name + 1);
 
-	if (devname[0] == ':' && devname[1] == 'P' && devname[2] == '#' &&
-		(devname[4] == '_' || devname[5] == '_')) {
-		TCHAR c1 = devname[3];
-		TCHAR c2 = devname[4];
+	TCHAR *n = udi->device_name;
+	if (n[0] == ':' && n[1] == 'P' && n[2] == '#' &&
+		(n[4] == '_' || n[5] == '_')) {
+		TCHAR c1 = n[3];
+		TCHAR c2 = n[4];
 		if (c1 >= '0' && c1 <= '9') {
 			amipart = c1 - '0';
 			if (c2 != '_') {
@@ -1738,6 +1815,12 @@ static bool getdeviceinfo (HANDLE hDevice, struct uae_driveinfo *udi)
 				_tcscpy (devname, udi->device_name + 5);
 			}
 		}
+	}
+	if (n[0] == ':' && n[1] == 'G' && n[2] == 'P' && n[3] == '#' && n[4] == '{' && _tcslen(n) >= 4 + 1 + GUIDSTRINGLEN + 1 && n[5 + 1 + GUIDSTRINGLEN] == '}' && n[5 + 1 + GUIDSTRINGLEN + 1] == '_') {
+		memcpy(amigaguids, n + 4, (1 + GUIDSTRINGLEN + 1) * sizeof(TCHAR));
+		amigaguids[(1 + GUIDSTRINGLEN + 1) - 1] = 0;
+		guidfromstring(amigaguids, &amigaguid);
+		_tcscpy(devname, n + 4 + 1 + GUIDSTRINGLEN + 1 + 1);
 	}
 
 	//queryidentifydevice(hDevice);
@@ -1817,30 +1900,34 @@ static bool getdeviceinfo (HANDLE hDevice, struct uae_driveinfo *udi)
 		return false;
 	udi->size = gli.Length.QuadPart;
 
-	// check for amithlon partitions, if any found = quick mount not possible
-	status = DeviceIoControl(hDevice, IOCTL_DISK_GET_DRIVE_LAYOUT, NULL, 0,
+	// check for amithlon partitions, if none found = quick mount not possible
+	status = DeviceIoControl(hDevice, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
 		&outBuf, sizeof (outBuf), &returnedLength, NULL);
 	if (!status)
 		return true;
-	dli = (DRIVE_LAYOUT_INFORMATION*)outBuf;
+	dli = (DRIVE_LAYOUT_INFORMATION_EX*)outBuf;
 	if (!dli->PartitionCount)
 		return true;
-	bool partfound = false;
-	for (int i = 0; i < dli->PartitionCount; i++) {
-		PARTITION_INFORMATION *pi = &dli->PartitionEntry[i];
-		if (pi->PartitionType == PARTITION_ENTRY_UNUSED)
-			continue;
-		if (pi->RecognizedPartition == 0)
-			continue;
-		if (pi->PartitionType != 0x76 && pi->PartitionType != 0x30)
-			continue;
-		if (i == amipart) {
-			udi->offset = pi->StartingOffset.QuadPart;
-			udi->size = pi->PartitionLength.QuadPart;
+	if (dli->PartitionStyle == PARTITION_STYLE_MBR) {
+		for (int i = 0; i < dli->PartitionCount; i++) {
+			PARTITION_INFORMATION_EX *pi = &dli->PartitionEntry[i];
+			if (pi->PartitionNumber == amipart) {
+				udi->offset = pi->StartingOffset.QuadPart;
+				udi->size = pi->PartitionLength.QuadPart;
+				return false;
+			}
+		}
+	} else if (dli->PartitionStyle == PARTITION_STYLE_GPT) {
+		for (int i = 0; i < dli->PartitionCount; i++) {
+			PARTITION_INFORMATION_EX *pi = &dli->PartitionEntry[i];
+			if (!memcmp(&pi->Gpt.PartitionType, &PARTITION_GPT_AMIGA, sizeof(GUID)) &&
+				!memcmp(&pi->Gpt.PartitionId, &amigaguid, sizeof(GUID))) {
+				udi->offset = pi->StartingOffset.QuadPart;
+				udi->size = pi->PartitionLength.QuadPart;
+				return false;
+			}
 		}
 	}
-	if (amipart >= 0)
-		return false;
 	return true;
 }
 
@@ -1853,13 +1940,14 @@ static void lock_drive(struct hardfiledata *hfd, const TCHAR *name, HANDLE drvha
 
 	if (!hfd->ci.lock)
 		return;
+	if (hfd->flags & HFD_FLAGS_REALDRIVEPARTITION)
+		return;
 
 	// single partition FAT drives seem to lock this way, without need for administrator privileges
 	if (DeviceIoControl(drvhandle, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &written, NULL)) {
 		if (DeviceIoControl(drvhandle, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &written, NULL)) {
 			write_log(_T("'%s' locked and dismounted successfully.\n"), name);
 			hfd->handle->dismounted = true;
-			return;
 		}
 	}
 
@@ -1901,7 +1989,7 @@ static void lock_drive(struct hardfiledata *hfd, const TCHAR *name, HANDLE drvha
 								for (int j = 0; j < MAX_LOCKED_VOLUMES; j++) {
 									if (hfd->handle->locked_volumes[j] == INVALID_HANDLE_VALUE) {
 										write_log(_T("%d: Partition found: PhysicalDrive%d: Extent %d Start=%I64X Len=%I64X\n"), i,
-											j, vde->Extents[i].DiskNumber, vde->Extents[i].StartingOffset.QuadPart, vde->Extents[i].ExtentLength.QuadPart);
+											vde->Extents[i].DiskNumber, j, vde->Extents[i].StartingOffset.QuadPart, vde->Extents[i].ExtentLength.QuadPart);
 										hfd->handle->locked_volumes[j] = d;
 										d = INVALID_HANDLE_VALUE;
 										break;
@@ -1972,15 +2060,20 @@ int hdf_open_target (struct hardfiledata *hfd, const TCHAR *pname)
 	hfd->handle->h = INVALID_HANDLE_VALUE;
 	hfd_log (_T("hfd attempting to open: '%s'\n"), name);
 	if (name[0] == ':') {
+		DWORD rw = GENERIC_READ;
+		DWORD srw = FILE_SHARE_READ;
 		int drvnum = -1;
 		TCHAR *p = _tcschr (name + 1, ':');
 		if (p) {
+			// open partitions in shared read/write mode
+			if (name[0] ==':' && name[1] == 'P') {
+				rw |= GENERIC_WRITE;
+				srw |= FILE_SHARE_WRITE;
+			}
 			*p++ = 0;
 			// do not scan for drives if open succeeds and it is a harddrive
 			// to prevent spinup of sleeping drives
-			h = CreateFile (p,
-				GENERIC_READ,
-				FILE_SHARE_READ,
+			h = CreateFile (p, rw, srw,
 				NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, NULL);
 			DWORD err = GetLastError ();
 			if (h == INVALID_HANDLE_VALUE && err == ERROR_FILE_NOT_FOUND) {
@@ -1996,8 +2089,11 @@ int hdf_open_target (struct hardfiledata *hfd, const TCHAR *pname)
 			_tcscat (udi->device_full_path, p);
 			_tcscpy (udi->device_name, name);
 			_tcscpy (udi->device_path, p);
-			if (!getdeviceinfo (h, udi))
+			if (!getdeviceinfo(h, udi)) {
 				udi = NULL;
+			} else {
+				write_log("- Partition start: %I64d, size: %I64d \n", udi->offset, udi->size);
+			}
 			CloseHandle (h);
 			h = INVALID_HANDLE_VALUE;
 		}
@@ -2024,18 +2120,18 @@ int hdf_open_target (struct hardfiledata *hfd, const TCHAR *pname)
 
 			flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS;
 			h = CreateFile (udi->device_path,
-				GENERIC_READ | (hfd->ci.readonly && !chs ? 0 : GENERIC_WRITE),
-				FILE_SHARE_READ | (hfd->ci.readonly && !chs ? 0 : FILE_SHARE_WRITE),
-				NULL, OPEN_EXISTING, flags, NULL);
+					rw | (hfd->ci.readonly && !chs ? 0 : GENERIC_WRITE),
+					srw | (hfd->ci.readonly && !chs ? 0 : FILE_SHARE_WRITE),
+					NULL, OPEN_EXISTING, flags, NULL);
 			hfd->handle->h = h;
 			if (h == INVALID_HANDLE_VALUE && !hfd->ci.readonly) {
 				DWORD err = GetLastError();
 				write_log(_T("Real HD open (RW) error: %d\n"), err);
 				if (err == ERROR_WRITE_PROTECT || err == ERROR_SHARING_VIOLATION) {
 					h = CreateFile (udi->device_path,
-						GENERIC_READ,
-						FILE_SHARE_READ,
-						NULL, OPEN_EXISTING, flags, NULL);
+							GENERIC_READ,
+							FILE_SHARE_READ,
+							NULL, OPEN_EXISTING, flags, NULL);
 					if (h != INVALID_HANDLE_VALUE) {
 						hfd->ci.readonly = true;
 						write_log(_T("Real HD open succeeded in read-only mode\n"));
@@ -2062,9 +2158,10 @@ int hdf_open_target (struct hardfiledata *hfd, const TCHAR *pname)
 			if (udi->partitiondrive)
 				hfd->flags |= HFD_FLAGS_REALDRIVEPARTITION;
 			if (hfd->offset == 0 && !hfd->drive_empty) {
-				int sf = safetycheck (hfd->handle->h, udi->device_path, 0, hfd->cache, hfd->ci.blocksize, hfd->identity, udi->chsdetected);
-				if (sf > 0)
+				int sf = safetycheck (hfd->handle->h, udi->device_path, 0, hfd->cache, hfd->ci.blocksize, hfd->identity, udi->chsdetected, NULL);
+				if (sf > 0) {
 					goto end;
+				}
 				if (sf == 0 && !hfd->ci.readonly && harddrive_dangerous != 0x1234dead) {
 					write_log (_T("'%s' forced read-only, safetycheck enabled\n"), udi->device_path);
 					hfd->dangerous = 1;
@@ -2123,15 +2220,7 @@ emptyreal:
 			hfd->emptyname = my_strdup (name);
 		}
 	} else {
-		int zmode = 0;
-		TCHAR *ext = _tcsrchr (name, '.');
-		if (ext != NULL) {
-			ext++;
-			for (i = 0; hdz[i]; i++) {
-				if (!_tcsicmp (ext, hdz[i]))
-					zmode = 1;
-			}
-		}
+		bool zmode = hdf_compressed_name(name);
 		h = CreateFile (name, GENERIC_READ | (hfd->ci.readonly ? 0 : GENERIC_WRITE), hfd->ci.readonly ? FILE_SHARE_READ : 0, NULL,
 			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, NULL);
 		if (h == INVALID_HANDLE_VALUE && !hfd->ci.readonly) {
@@ -2195,8 +2284,8 @@ emptyreal:
 		}
 	}
 	if (hfd->handle_valid || hfd->drive_empty) {
-		hfd_log (_T("HDF '%s' %p opened, size=%dK mode=%d empty=%d\n"),
-			name, hfd, (int)(hfd->physsize / 1024), hfd->handle_valid, hfd->drive_empty);
+		hfd_log (_T("HDF '%s' %p opened, size=%dK (0x%llx) mode=%d empty=%d\n"),
+			name, hfd, (int)(hfd->physsize / 1024), hfd->physsize, hfd->handle_valid, hfd->drive_empty);
 		return 1;
 	}
 end:
@@ -2273,7 +2362,7 @@ int hdf_dup_target (struct hardfiledata *dhfd, const struct hardfiledata *shfd)
 	return 1;
 }
 
-static int hdf_seek (struct hardfiledata *hfd, uae_u64 offset)
+static int hdf_seek (struct hardfiledata *hfd, uae_u64 offset, bool write)
 {
 	DWORD ret;
 
@@ -2282,32 +2371,40 @@ static int hdf_seek (struct hardfiledata *hfd, uae_u64 offset)
 		abort();
 	}
 	if (hfd->physsize) {
-		if (offset >= hfd->physsize - hfd->virtual_size) {
-			if (hfd->virtual_rdb)
-				return -1;
-			gui_message (_T("hd: tried to seek out of bounds! (%I64X >= %I64X - %I64X)\n"), offset, hfd->physsize, hfd->virtual_size);
-			abort ();
+		if (offset >= hfd->physsize) {
+			if (write) {
+				gui_message (_T("hd: tried to seek out of bounds! (%I64X >= %I64X - %I64X)\n"), offset, hfd->physsize, hfd->virtual_size);
+				abort ();
+			}
+			write_log(_T("hd: tried to seek out of bounds! (%I64X >= %I64X - %I64X)\n"), offset, hfd->physsize, hfd->virtual_size);
+			return -1;
 		}
 		offset += hfd->offset;
 		if (offset & (hfd->ci.blocksize - 1)) {
-			gui_message (_T("hd: poscheck failed, offset=%I64X not aligned to blocksize=%d! (%I64X & %04X = %04X)\n"),
+			if (write) {
+				gui_message (_T("hd: poscheck failed, offset=%I64X not aligned to blocksize=%d! (%I64X & %04X = %04X)\n"),
+					offset, hfd->ci.blocksize, offset, hfd->ci.blocksize, offset & (hfd->ci.blocksize - 1));
+				abort ();
+			}
+			write_log(_T("hd: poscheck failed, offset=%I64X not aligned to blocksize=%d! (%I64X & %04X = %04X)\n"),
 				offset, hfd->ci.blocksize, offset, hfd->ci.blocksize, offset & (hfd->ci.blocksize - 1));
-			abort ();
+			return -1;
 		}
 	}
 	if (hfd->handle_valid == HDF_HANDLE_WIN32_NORMAL) {
 		LARGE_INTEGER fppos;
 		fppos.QuadPart = offset;
 		ret = SetFilePointer(hfd->handle->h, fppos.LowPart, &fppos.HighPart, FILE_BEGIN);
-		if (ret == INVALID_SET_FILE_POINTER && GetLastError() != NO_ERROR)
+		if (ret == INVALID_SET_FILE_POINTER && GetLastError() != NO_ERROR) {
 			return -1;
+		}
 	} else if (hfd->handle_valid == HDF_HANDLE_ZFILE) {
 		zfile_fseek (hfd->handle->zf, (long)offset, SEEK_SET);
 	}
 	return 0;
 }
 
-static void poscheck (struct hardfiledata *hfd, int len)
+static void poscheck(struct hardfiledata *hfd, int len)
 {
 	DWORD err;
 	uae_s64 pos = -1;
@@ -2315,197 +2412,72 @@ static void poscheck (struct hardfiledata *hfd, int len)
 	if (hfd->handle_valid == HDF_HANDLE_WIN32_NORMAL) {
 		LARGE_INTEGER fppos;
 		fppos.QuadPart = 0;
-		fppos.LowPart = SetFilePointer (hfd->handle->h, 0, &fppos.HighPart, FILE_CURRENT);
+		fppos.LowPart = SetFilePointer(hfd->handle->h, 0, &fppos.HighPart, FILE_CURRENT);
 		if (fppos.LowPart == INVALID_SET_FILE_POINTER) {
-			err = GetLastError ();
+			err = GetLastError();
 			if (err != NO_ERROR) {
-				gui_message (_T("hd: poscheck failed. seek failure, error %d"), err);
-				abort ();
+				gui_message(_T("hd: poscheck failed. seek failure, error %d"), err);
+				abort();
 			}
 		}
 		pos = fppos.QuadPart;
 	} else if (hfd->handle_valid == HDF_HANDLE_ZFILE) {
-		pos = zfile_ftell (hfd->handle->zf);
+		pos = zfile_ftell(hfd->handle->zf);
 	} else if (hfd->handle_valid == HDF_HANDLE_WIN32_CHS) {
 		pos = 0;
 	}
 	if (len < 0) {
-		gui_message (_T("hd: poscheck failed, negative length! (%d)"), len);
-		abort ();
+		gui_message(_T("hd: poscheck failed, negative length! (%d)"), len);
+		abort();
 	}
 	if (pos < hfd->offset) {
-		gui_message (_T("hd: poscheck failed, offset out of bounds! (%I64d < %I64d)"), pos, hfd->offset);
-		abort ();
+		gui_message(_T("hd: poscheck failed, offset out of bounds! (%I64d < %I64d)"), pos, hfd->offset);
+		abort();
 	}
-	if (pos >= hfd->offset + hfd->physsize - hfd->virtual_size || pos >= hfd->offset + hfd->physsize + len - hfd->virtual_size) {
-		gui_message (_T("hd: poscheck failed, offset out of bounds! (%I64d >= %I64d, LEN=%d)"), pos, hfd->offset + hfd->physsize, len);
-		abort ();
+	if (pos >= hfd->offset + hfd->physsize) {
+		gui_message(_T("hd: poscheck failed, offset out of bounds! (%I64d >= %I64d, LEN=%d)"), pos, hfd->offset + hfd->physsize, len);
+		abort();
 	}
 	if (pos & (hfd->ci.blocksize - 1)) {
-		gui_message (_T("hd: poscheck failed, offset not aligned to blocksize! (%I64X & %04X = %04X\n"), pos, hfd->ci.blocksize, pos & hfd->ci.blocksize);
-		abort ();
+		gui_message(_T("hd: poscheck failed, offset not aligned to blocksize! (%I64X & %04X = %04X\n"), pos, hfd->ci.blocksize, pos & hfd->ci.blocksize);
+		abort();
 	}
 }
 
-static int isincache (struct hardfiledata *hfd, uae_u64 offset, int len)
+static int hdf_read_host(struct hardfiledata *hfd, void *buffer,
+	uae_u64 offset, int len, uae_u32 *error)
 {
-	if (!hfd->cache_valid)
-		return -1;
-	if (offset >= hfd->cache_offset && offset + len <= hfd->cache_offset + CACHE_SIZE)
-		return (int)(offset - hfd->cache_offset);
-	return -1;
-}
-
-#if 0
-void hfd_flush_cache (struct hardfiledata *hfd, int now)
-{
-	DWORD outlen = 0;
-	if (!hfd->cache_needs_flush || !hfd->cache_valid)
-		return;
-	if (now || time (NULL) > hfd->cache_needs_flush + CACHE_FLUSH_TIME) {
-		hdf_log ("flushed %d %d %d\n", now, time(NULL), hfd->cache_needs_flush);
-		hdf_seek (hfd, hfd->cache_offset);
-		poscheck (hfd, CACHE_SIZE);
-		WriteFile (hfd->handle, hfd->cache, CACHE_SIZE, &outlen, NULL);
-		hfd->cache_needs_flush = 0;
-	}
-}
-#endif
-
-#if 0
-
-static int hdf_rw (struct hardfiledata *hfd, void *bufferp, uae_u64 offset, int len, int dowrite)
-{
-	DWORD outlen = 0, outlen2;
-	uae_u8 *buffer = bufferp;
-	int soff, size, mask, bs;
-
-	bs = hfd->ci.blocksize;
-	mask = hfd->ci.blocksize - 1;
-	hfd->cache_valid = 0;
-	if (hfd->handle_valid == HDF_HANDLE_ZFILE) {
-		if (dowrite)
-			outlen = zfile_fwrite (buffer, len, 1, hfd->handle);
-		else
-			outlen = zfile_fread (buffer, len, 1, hfd->handle);
-	} else {
-		soff = offset & mask;
-		if (soff > 0) { /* offset not aligned to blocksize */
-			size = bs - soff;
-			if (size > len)
-				size = len;
-			hdf_seek (hfd, offset & ~mask);
-			poscheck (hfd, len);
-			if (dowrite)
-				WriteFile (hfd->handle, hfd->cache, bs, &outlen2, NULL);
-			else
-				ReadFile (hfd->handle, hfd->cache, bs, &outlen2, NULL);
-			if (outlen2 != hfd->ci.blocksize)
-				goto end;
-			outlen += size;
-			memcpy (buffer, hfd->cache + soff,  size);
-			buffer += size;
-			offset += size;
-			len -= size;
-		}
-		while (len >= bs) { /* aligned access */
-			hdf_seek (hfd, offset);
-			poscheck (hfd, len);
-			size = len & ~mask;
-			if (size > CACHE_SIZE)
-				size = CACHE_SIZE;
-			if (dowrite) {
-				WriteFile (hfd->handle, hfd->cache, size, &outlen2, NULL);
-			} else {
-				int coff = isincache(hfd, offset, size);
-				if (coff >= 0) {
-					memcpy (buffer, hfd->cache + coff, size);
-					outlen2 = size;
-				} else {
-					ReadFile (hfd->handle, hfd->cache, size, &outlen2, NULL);
-					if (outlen2 == size)
-						memcpy (buffer, hfd->cache, size);
-				}
-			}
-			if (outlen2 != size)
-				goto end;
-			outlen += outlen2;
-			buffer += size;
-			offset += size;
-			len -= size;
-		}
-		if (len > 0) { /* len > 0 && len < bs */
-			hdf_seek (hfd, offset);
-			poscheck (hfd, len);
-			if (dowrite)
-				WriteFile (hfd->handle, hfd->cache, bs, &outlen2, NULL);
-			else
-				ReadFile (hfd->handle, hfd->cache, bs, &outlen2, NULL);
-			if (outlen2 != bs)
-				goto end;
-			outlen += len;
-			memcpy (buffer, hfd->cache, len);
-		}
-	}
-end:
-	return outlen;
-}
-
-int hdf_read (struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len)
-{
-	return hdf_rw (hfd, buffer, offset, len, 0);
-}
-int hdf_write (struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len)
-{
-	return hdf_rw (hfd, buffer, offset, len, 1);
-}
-
-#else
-
-static int hdf_read_2 (struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len)
-{
-	DWORD outlen = 0;
-	int coffset;
-
-	if (offset == 0)
-		hfd->cache_valid = 0;
-	coffset = isincache (hfd, offset, len);
-	if (coffset >= 0) {
-		memcpy (buffer, hfd->cache + coffset, len);
-		return len;
-	}
-	hfd->cache_offset = offset;
-	if (offset + CACHE_SIZE > hfd->offset + (hfd->physsize - hfd->virtual_size))
-		hfd->cache_offset = hfd->offset + (hfd->physsize - hfd->virtual_size) - CACHE_SIZE;
-	if (hdf_seek(hfd, hfd->cache_offset))
+	DWORD got = 0;
+	if (hdf_seek(hfd, offset, false)) {
+		*error = 45;
 		return 0;
-	poscheck (hfd, CACHE_SIZE);
+	}
+	poscheck(hfd, len);
 	if (hfd->handle_valid == HDF_HANDLE_WIN32_NORMAL) {
-		ReadFile(hfd->handle->h, hfd->cache, CACHE_SIZE, &outlen, NULL);
+		HD_ReadFile(hfd->handle->h, buffer, len, &got, offset);
 	} else if (hfd->handle_valid == HDF_HANDLE_ZFILE) {
-		outlen = (DWORD)zfile_fread(hfd->cache, 1, CACHE_SIZE, hfd->handle->zf);
+		got = (DWORD)zfile_fread(buffer, 1, len, hfd->handle->zf);
 	}
-	hfd->cache_valid = 0;
-	if (outlen != CACHE_SIZE)
-		return 0;
-	hfd->cache_valid = 1;
-	coffset = isincache (hfd, offset, len);
-	if (coffset >= 0) {
-		memcpy (buffer, hfd->cache + coffset, len);
-		return len;
+	if (got != len) {
+		*error = 45;
 	}
-	write_log (_T("hdf_read: cache bug! offset=%I64d len=%d\n"), offset, len);
-	hfd->cache_valid = 0;
-	return 0;
+	return got;
 }
 
-int hdf_read_target (struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len)
+int hdf_read_target(struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len, uae_u32 *error)
 {
-	int got = 0;
-	uae_u8 *p = (uae_u8*)buffer;
+	uae_u32 error2 = 0;
 
-	if (hfd->drive_empty)
+	if (error) {
+		*error = 0;
+	} else {
+		error = &error2;
+	}
+
+	if (hfd->drive_empty) {
+		*error = 29;
 		return 0;
+	}
 
 	if (hfd->handle_valid == HDF_HANDLE_WIN32_CHS) {
 		int len2 = len;
@@ -2518,50 +2490,38 @@ int hdf_read_target (struct hardfiledata *hfd, void *buffer, uae_u64 offset, int
 		return len2;
 	}
 
-	while (len > 0) {
-		int maxlen;
-		DWORD ret;
-		if (hfd->physsize < CACHE_SIZE) {
-			hfd->cache_valid = 0;
-			if (hdf_seek(hfd, offset))
-				return got;
-			if (hfd->physsize)
-				poscheck (hfd, len);
-			if (hfd->handle_valid == HDF_HANDLE_WIN32_NORMAL) {
-				ReadFile (hfd->handle->h, hfd->cache, len, &ret, NULL);
-				memcpy (buffer, hfd->cache, ret);
-			} else if (hfd->handle_valid == HDF_HANDLE_ZFILE) {
-				ret = (DWORD)zfile_fread (buffer, 1, len, hfd->handle->zf);
-			}
-			maxlen = len;
-		} else {
-			maxlen = len > CACHE_SIZE ? CACHE_SIZE : len;
-			ret = hdf_read_2 (hfd, p, offset, maxlen);
-		}
-		got += ret;
-		if (ret != maxlen)
-			return got;
-		offset += maxlen;
-		p += maxlen;
-		len -= maxlen;
-	}
-	return got;
+	return hdf_read_cached(hfd, buffer, offset, len, error, hdf_read_host);
 }
 
-static int hdf_write_2 (struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len)
+static int hdf_write_2(struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len, uae_u32 *error)
 {
 	DWORD outlen = 0;
 
-	if (hfd->ci.readonly)
+	if (hfd->dangerous) {
+		*error = 28;
+#ifdef RETROPLATFORM
+		rp_drive_access_error(3);
+#endif
 		return 0;
-	if (hfd->dangerous)
+	}
+	if (hfd->ci.readonly) {
+		*error = 28;
+#ifdef RETROPLATFORM
+		rp_drive_access_error(4);
+#endif
 		return 0;
+	}
 	if (len == 0)
 		return 0;
 
 	hfd->cache_valid = 0;
-	if (hdf_seek(hfd, offset))
+	if (hdf_seek(hfd, offset, true)) {
+		*error = 45;
+#ifdef RETROPLATFORM
+		rp_drive_access_error(2);
+#endif
 		return 0;
+	}
 	poscheck (hfd, len);
 	memcpy (hfd->cache, buffer, len);
 	if (hfd->handle_valid == HDF_HANDLE_WIN32_NORMAL) {
@@ -2569,15 +2529,27 @@ static int hdf_write_2 (struct hardfiledata *hfd, void *buffer, uae_u64 offset, 
 		if (offset == 0) {
 			if (!hfd->handle->firstwrite && (hfd->flags & HFD_FLAGS_REALDRIVE) && !(hfd->flags & HFD_FLAGS_REALDRIVEPARTITION)) {
 				hfd->handle->firstwrite = true;
-				if (ismounted (hfd->ci.devname, hfd->handle->h)) {
+				int ptype;
+				if (ismounted (hfd->ci.devname, hfd->handle->h, &ptype)) {
 					gui_message (_T("\"%s\"\n\nBlock zero write attempt but drive has one or more mounted PC partitions or WinUAE does not have Administrator privileges. Erase the drive or unmount all PC partitions first."), name);
 					hfd->ci.readonly = true;
+					*error = 45;
+#ifdef RETROPLATFORM
+					rp_drive_access_error(0);
+#endif
 					return 0;
 				}
 			}
 		}
-		WriteFile (hfd->handle->h, hfd->cache, len, &outlen, NULL);
+		HD_WriteFile(hfd->handle->h, hfd->cache, len, &outlen, offset);
+		if (outlen != len) {
+			*error = 45;
+#ifdef RETROPLATFORM
+			rp_drive_access_error(5);
+#endif
+		}
 		if (offset == 0) {
+			DWORD err = GetLastError();
 			DWORD outlen2;
 			uae_u8 *tmp;
 			int tmplen = 512;
@@ -2585,10 +2557,15 @@ static int hdf_write_2 (struct hardfiledata *hfd, void *buffer, uae_u64 offset, 
 			if (tmp) {
 				int cmplen = tmplen > len ? len : tmplen;
 				memset (tmp, 0xa1, tmplen);
-				hdf_seek (hfd, offset);
-				ReadFile (hfd->handle->h, tmp, tmplen, &outlen2, NULL);
-				if (memcmp (hfd->cache, tmp, cmplen) != 0 || outlen != len)
-					gui_message (_T("\"%s\"\n\nblock zero write failed! Make sure WinUAE has Windows Administrator privileges."), name);
+				hdf_seek (hfd, offset, true);
+				HD_ReadFile(hfd->handle->h, tmp, tmplen, &outlen2, offset);
+				if (memcmp (hfd->cache, tmp, cmplen) != 0 || outlen != len) {
+					gui_message (_T("\"%s\"\n\nblock zero write failed! Make sure WinUAE has Windows Administrator privileges. Error=%d"), name, err);
+					*error = 45;
+#ifdef RETROPLATFORM
+					rp_drive_access_error(1);
+#endif
+				}
 				VirtualFree (tmp, 0, MEM_RELEASE);
 			}
 		}
@@ -2598,19 +2575,31 @@ static int hdf_write_2 (struct hardfiledata *hfd, void *buffer, uae_u64 offset, 
 	return outlen;
 }
 
-int hdf_write_target (struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len)
+int hdf_write_target(struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len, uae_u32 *error)
 {
 	int got = 0;
 	uae_u8 *p = (uae_u8*)buffer;
+	uae_u32 error2 = 0;
+
+	if (error) {
+		*error = 0;
+	} else {
+		error = &error2;
+	}
 
 	if (hfd->handle_valid == HDF_HANDLE_WIN32_CHS)
 		return 0;
 	if (hfd->drive_empty || hfd->physsize == 0)
 		return 0;
 
+	if (!hdf_check_bounds(hfd, offset, len)) {
+		*error = 45;
+		return 0;
+	}
+
 	while (len > 0) {
 		int maxlen = len > CACHE_SIZE ? CACHE_SIZE : len;
-		int ret = hdf_write_2 (hfd, p, offset, maxlen);
+		int ret = hdf_write_2(hfd, p, offset, maxlen, error);
 		if (ret < 0)
 			return ret;
 		got += ret;
@@ -2641,14 +2630,13 @@ int hdf_resize_target (struct hardfiledata *hfd, uae_u64 newsize)
 	}
 	if (SetEndOfFile (hfd->handle->h)) {
 		hfd->physsize = newsize;
+		hfd->cache_valid = 0;
 		return 1;
 	}
 	err = GetLastError ();
 	write_log (_T("hdf_resize_target: SetEndOfFile() %d\n"), err);
 	return 0;
 }
-
-#endif
 
 #ifdef WINDDK
 
@@ -2873,7 +2861,7 @@ static BOOL GetDevicePropertyFromName(const TCHAR *DevicePath, DWORD Index, DWOR
 	int i, nosp, geom_ok;
 	int ret = -1;
 	STORAGE_PROPERTY_QUERY query;
-	DRIVE_LAYOUT_INFORMATION		*dli;
+	DRIVE_LAYOUT_INFORMATION_EX *dli;
 	struct uae_driveinfo *udi;
 	TCHAR orgname[1024];
 	HANDLE hDevice = INVALID_HANDLE_VALUE;
@@ -2883,7 +2871,7 @@ static BOOL GetDevicePropertyFromName(const TCHAR *DevicePath, DWORD Index, DWOR
 	int gli_ok;
 	BOOL                                status;
 	ULONG                               length = 0, returned = 0, returnedLength;
-	BOOL showonly = FALSE;
+	BOOL readonly = FALSE;
 	struct uae_driveinfo tmpudi = { 0 };
 	struct uae_driveinfo* udi2;
 	udi = &tmpudi;
@@ -2941,7 +2929,7 @@ static BOOL GetDevicePropertyFromName(const TCHAR *DevicePath, DWORD Index, DWOR
 			ret = 1;
 			goto end;
 		}
-		showonly = TRUE;
+		readonly = TRUE;
 	}
 
 	memset (outBuf, 0, sizeof outBuf);
@@ -2990,6 +2978,7 @@ static BOOL GetDevicePropertyFromName(const TCHAR *DevicePath, DWORD Index, DWOR
 		DWORD err = GetLastError();
 		if (isnomediaerr (err)) {
 			udi->nomedia = 1;
+			write_log("no media\n");
 			goto amipartfound;
 		}
 		write_log (_T("IOCTL_DISK_GET_DRIVE_GEOMETRY failed with error code %d.\n"), err);
@@ -3003,11 +2992,35 @@ static BOOL GetDevicePropertyFromName(const TCHAR *DevicePath, DWORD Index, DWOR
 			udi->readonly = 1;
 	}
 
-	if (showonly) {
-		udi->dangerous = -10;
-		udi->readonly = -1;
-		goto amipartfound;
+	udi->offset = 0;
+	udi->size = 0;
+
+#if 0
+	if (readonly) {
+		memset(outBuf, 0, sizeof(outBuf));
+		status = DeviceIoControl(hDevice, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
+			&outBuf, sizeof(outBuf), &returnedLength, NULL);
+		if (status) {
+			dli = (DRIVE_LAYOUT_INFORMATION_EX *)outBuf;
+			if (dli->PartitionCount && dli->PartitionStyle == PARTITION_STYLE_MBR) {
+				write_log("MBR but access denied\n");
+				ret = 1;
+				udi->dangerous = -10;
+				udi->readonly = -1;
+				goto end;
+			}
+			if (dli->PartitionCount && dli->PartitionStyle == PARTITION_STYLE_GPT) {
+				write_log("GPT but access denied\n");
+				ret = 1;
+				goto end;
+			}
+		}
+		write_log("skipped, unsupported drive\n");
+		udiindex = -1;
+		ret = 1;
+		goto end;
 	}
+#endif
 
 	gli_ok = 1;
 	gli.Length.QuadPart = 0;
@@ -3025,8 +3038,6 @@ static BOOL GetDevicePropertyFromName(const TCHAR *DevicePath, DWORD Index, DWOR
 		goto end;
 	}
 
-	udi->offset = 0;
-	udi->size = 0;
 	if (geom_ok) {
 		udi->bytespersector = dg.BytesPerSector;
 		if (dg.BytesPerSector < 512) {
@@ -3048,8 +3059,9 @@ static BOOL GetDevicePropertyFromName(const TCHAR *DevicePath, DWORD Index, DWOR
 		udi->heads = dg.TracksPerCylinder;
 	}
 
-	if (gli_ok && gli.Length.QuadPart)
+	if (gli_ok && gli.Length.QuadPart) {
 		udi->size = gli.Length.QuadPart;
+	}
 
 	if (ischs(udi->identity) && gli.Length.QuadPart == 0) {
 		int c, h, s;
@@ -3065,45 +3077,65 @@ static BOOL GetDevicePropertyFromName(const TCHAR *DevicePath, DWORD Index, DWOR
 	trim (orgname);
 
 	memset (outBuf, 0, sizeof (outBuf));
-	status = DeviceIoControl(hDevice, IOCTL_DISK_GET_DRIVE_LAYOUT, NULL, 0,
+	status = DeviceIoControl(hDevice, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, NULL, 0,
 		&outBuf, sizeof (outBuf), &returnedLength, NULL);
 	if (!status) {
 		DWORD err = GetLastError();
-		write_log (_T("IOCTL_DISK_GET_DRIVE_LAYOUT failed with error code %d.\n"), err);
+		write_log (_T("IOCTL_DISK_GET_DRIVE_LAYOUT_EX failed with error code %d.\n"), err);
 	} else {
-		dli = (DRIVE_LAYOUT_INFORMATION*)outBuf;
-		if (dli->PartitionCount) {
+		dli = (DRIVE_LAYOUT_INFORMATION_EX*)outBuf;
+		if (dli->PartitionCount && dli->PartitionStyle == PARTITION_STYLE_MBR) {
 			int nonzeropart = 0;
 			int gotpart = 0;
 			int safepart = 0;
+			udi->dangerous = -6;
+			udi->readonly = readonly ? 2 : 0;
+			if (dli->PartitionCount == 1 && dli->PartitionEntry[0].StartingOffset.QuadPart == 0) {
+				goto checkrdb;
+			}
 			write_log (_T("%d MBR partitions found\n"), dli->PartitionCount);
 			for (i = 0; i < dli->PartitionCount && (*index2) < MAX_FILESYSTEM_UNITS; i++) {
-				PARTITION_INFORMATION *pi = &dli->PartitionEntry[i];
-				if (pi->PartitionType == PARTITION_ENTRY_UNUSED)
-					continue;
+				PARTITION_INFORMATION_EX *pi = &dli->PartitionEntry[i];
 				write_log (_T("%d: num: %d type: %02X offset: %I64d size: %I64d, "), i,
-					pi->PartitionNumber, pi->PartitionType, pi->StartingOffset.QuadPart, pi->PartitionLength.QuadPart);
-				if (pi->RecognizedPartition == 0) {
-					write_log (_T("unrecognized\n"));
+					pi->PartitionNumber, pi->Mbr.PartitionType, pi->StartingOffset.QuadPart, pi->PartitionLength.QuadPart);
+
+				if (pi->PartitionLength.QuadPart == 0) {
+					write_log(_T("zero size\n"));
 					continue;
 				}
+
+				bool accepted = false;
+				if (i == 0) {
+					// check if drive is MBR partitioned with RDB on top of it.
+					int dang = safetycheck(hDevice, udi->device_path, 0, buffer, dg.BytesPerSector, udi->identity, udi->chsdetected, &accepted);
+					if (accepted) {
+						udi->dangerous = dang;
+					}
+				}
+
+				if (!accepted && (pi->Mbr.RecognizedPartition == 0 || pi->Mbr.PartitionType == PARTITION_ENTRY_UNUSED)) {
+					write_log(_T("unrecognized\n"));
+					continue;
+				}
+
 				nonzeropart++;
-				if (pi->PartitionType != 0x76 && pi->PartitionType != 0x30) {
-					write_log (_T("type not 0x76 or 0x30\n"));
-					continue;
-				}
 				udi++;
 				(*index2)++;
 				memmove (udi, udi2, sizeof (*udi));
 				udi->device_name[0] = 0;
 				udi->offset = pi->StartingOffset.QuadPart;
 				udi->size = pi->PartitionLength.QuadPart;
-				write_log (_T("used\n"));
 				_stprintf (udi->device_name, _T(":P#%d_%s"), pi->PartitionNumber, orgname);
 				_stprintf(udi->device_full_path, _T("%s:%s"), udi->device_name, udi->device_path);
 				checkhdname(udi);
+				if (pi->Mbr.PartitionType != 0x76 && pi->Mbr.PartitionType != 0x30) {
+					write_log(_T("type not 0x76 or 0x30\n"));
+				} else {
+					write_log(_T("selected\n"));
+					udi->partitiondrive = true;
+				}
 				udi->dangerous = -5;
-				udi->partitiondrive = true;
+				udi->readonly = readonly ? 2 : 0;
 				safepart = 1;
 				gotpart = 1;
 			}
@@ -3114,14 +3146,56 @@ static BOOL GetDevicePropertyFromName(const TCHAR *DevicePath, DWORD Index, DWOR
 			} else if (safepart) {
 				goto amipartfound; /* ugly but bleh.. */
 			}
+		} else if (dli->PartitionCount && dli->PartitionStyle == PARTITION_STYLE_GPT) {
+			int nonzeropart = 0;
+			int gotpart = 0;
+			int safepart = 0;
+			udi->dangerous = -11;
+			udi->readonly = readonly ? 2 : 0;
+			write_log(_T("%d GPT partitions found\n"), dli->PartitionCount);
+			for (i = 0; i < dli->PartitionCount && (*index2) < MAX_FILESYSTEM_UNITS; i++) {
+				PARTITION_INFORMATION_EX *pi = &dli->PartitionEntry[i];
+				nonzeropart++;
+				if (pi->Gpt.PartitionType == PARTITION_GPT_AMIGA) {
+					udi++;
+					(*index2)++;
+					memmove(udi, udi2, sizeof(*udi));
+					udi->device_name[0] = 0;
+					udi->offset = pi->StartingOffset.QuadPart;
+					udi->size = pi->PartitionLength.QuadPart;
+					_stprintf(udi->device_name, _T(":GP#%08x_%04x_%04x_%02x%02x_%02x%02x%02x%02x%02x%02x_%s"),
+						pi->Gpt.PartitionId.Data1, pi->Gpt.PartitionId.Data2, pi->Gpt.PartitionId.Data3,
+						pi->Gpt.PartitionId.Data4[0], pi->Gpt.PartitionId.Data4[1], pi->Gpt.PartitionId.Data4[2], pi->Gpt.PartitionId.Data4[3],
+						pi->Gpt.PartitionId.Data4[4], pi->Gpt.PartitionId.Data4[5], pi->Gpt.PartitionId.Data4[6], pi->Gpt.PartitionId.Data4[7],
+						pi->Gpt.Name);
+					_stprintf(udi->device_full_path, _T("%s:%s"), udi->device_name, udi->device_path);
+					checkhdname(udi);
+					udi->dangerous = -5;
+					udi->partitiondrive = true;
+					safepart = 1;
+				}
+			}
+			if (!nonzeropart) {
+				write_log(_T("empty GPT partition table detected\n"));
+				goto end;
+			} else if (!gotpart) {
+				write_log(_T("non-empty GPT partition table detected, no supported partition GUIDs found\n"));
+				goto end;
+			} else if (safepart) {
+				goto amipartfound;
+			}
+
 		} else {
-			write_log (_T("no MBR partition table detected, checking for RDB\n"));
+			write_log (_T("no MBR or GPT partition table detected\n"));
 		}
 	}
+checkrdb:
 	if (udi->offset == 0 && udi->size) {
-		udi->dangerous = safetycheck (hDevice, udi->device_path, 0, buffer, dg.BytesPerSector, udi->identity, udi->chsdetected);
-		if (udi->dangerous > 0)
+		udi->dangerous = safetycheck (hDevice, udi->device_path, 0, buffer, dg.BytesPerSector, udi->identity, udi->chsdetected, NULL);
+		if (udi->dangerous > 0) {
+			write_log("Drive not added: %d\n", udi->dangerous);
 			goto end;
+		}
 	}
 amipartfound:
 	_stprintf (udi2->device_name, _T(":%s"), orgname);
@@ -3347,6 +3421,9 @@ TCHAR *hdf_getnameharddrive (int index, int flags, int *sectorsize, int *dangero
 		*dangerousdrive = 0;
 	switch (udi->dangerous)
 	{
+	case -11:
+		dang = _T("[GPT]");
+		break;
 	case -10:
 		dang = _T("[???]");
 		noaccess = true;
@@ -3398,8 +3475,9 @@ TCHAR *hdf_getnameharddrive (int index, int flags, int *sectorsize, int *dangero
 			if (dangerousdrive)
 				*dangerousdrive &= ~1;
 		}
-
-		if (udi->readonly) {
+		if (udi->readonly > 1) {
+			rw = _T("ACCESS DENIED");
+		} else if (udi->readonly) {
 			rw = _T("RO");
 			if (dangerousdrive && !nomedia)
 				*dangerousdrive |= 2;
@@ -3411,7 +3489,9 @@ TCHAR *hdf_getnameharddrive (int index, int flags, int *sectorsize, int *dangero
 			if (nomedia) {
 				_tcscpy (tmp, _T("N/A"));
 			} else {
-				if (size >= 1024 * 1024 * 1024)
+				if (size == 0)
+					_tcscpy(tmp, _T("?"));
+				else if (size >= 1024 * 1024 * 1024)
 					_stprintf (tmp, _T("%.1fG"), ((double)(uae_u32)(size / (1024 * 1024))) / 1024.0);
 				else if (size < 10 * 1024 * 1024)
 					_stprintf (tmp, _T("%lldK"), size / 1024);
@@ -3583,13 +3663,17 @@ int harddrive_to_hdf (HWND hDlg, struct uae_prefs *p, int idx)
 	DWORD retcode = 0;
 	HWND hwnd, hwndprogress, hwndprogresstxt;
 	MSG msg;
-	int pct, cnt;
+	int pct;
 	DWORD r;
 	bool chsmode = false;
 	DWORD erc = 0;
 	int cyls = 0, heads = 0, secs = 0;
 	int cyl = 0, head = 0;
 	int specialaccessmode = 0;
+	int progressdialogreturn = 0;
+	int seconds = -1;
+
+	SAVECDS;
 
 	cache = VirtualAlloc (NULL, COPY_CACHE_SIZE, MEM_COMMIT, PAGE_READWRITE);
 	if (!cache)
@@ -3655,22 +3739,24 @@ int harddrive_to_hdf (HWND hDlg, struct uae_prefs *p, int idx)
 	SetFilePointer (hdst, 0, &li.HighPart, FILE_BEGIN);
 	li.QuadPart = 0;
 	SetFilePointer (h, 0, &li.HighPart, FILE_BEGIN);
-	progressdialogreturn = -1;
-	progressdialogactive = 1;
-	hwnd = CustomCreateDialog(IDD_PROGRESSBAR, hDlg, ProgressDialogProc);
+	hwnd = CustomCreateDialog(IDD_PROGRESSBAR, hDlg, ProgressDialogProc, &cdstate);
 	if (hwnd == NULL)
 		goto err;
 	hwndprogress = GetDlgItem (hwnd, IDC_PROGRESSBAR);
 	hwndprogresstxt = GetDlgItem (hwnd, IDC_PROGRESSBAR_TEXT);
 	ShowWindow (hwnd, SW_SHOW);
 	pct = 0;
-	cnt = 1000;
 	sizecnt = 0;
 	written = 0;
+	
 	for (;;) {
+		progressdialogreturn = cdstate.active > 0 ? -1 : 0;
 		if (progressdialogreturn >= 0)
 			break;
-		if (cnt > 0) {
+		SYSTEMTIME t;
+		GetLocalTime(&t);
+		if (t.wSecond != seconds) {
+			seconds = t.wSecond;
 			SendMessage (hwndprogress, PBM_SETPOS, (WPARAM)pct, 0);
 			if (chsmode) {
 				_stprintf(tmp2, _T("Cyl %d/%d Head %d/%d"), cyl, cyls, head, heads);
@@ -3685,7 +3771,6 @@ int harddrive_to_hdf (HWND hDlg, struct uae_prefs *p, int idx)
 					DispatchMessage (&msg);
 				}
 			}
-			cnt = 0;
 		}
 		got = gotdst = 0;
 		li.QuadPart = sizecnt;
@@ -3749,11 +3834,10 @@ int harddrive_to_hdf (HWND hDlg, struct uae_prefs *p, int idx)
 			progressdialogreturn = 2;
 			break;
 		}
-		cnt++;
 		sizecnt += got;
 		pct = (int)(sizecnt * 100 / size);
 	}
-	if (progressdialogactive) {
+	if (cdstate.active) {
 		DestroyWindow (hwnd);
 		while (PeekMessage (&msg, 0, 0, 0, PM_REMOVE)) {
 			TranslateMessage (&msg);
@@ -3781,6 +3865,7 @@ err:
 	}
 
 ok:
+	RESTORECDS;
 	if (h != INVALID_HANDLE_VALUE)
 		CloseHandle (h);
 	if (cache)

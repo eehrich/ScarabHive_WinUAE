@@ -22,20 +22,20 @@
 #include "gayle.h"
 #include "savestate.h"
 #include "uae.h"
-#include "gui.h"
-#include "threaddep/thread.h"
-#include "a2091.h"
 #include "ncr_scsi.h"
 #include "ncr9x_scsi.h"
-#include "blkdev.h"
 #include "scsi.h"
 #include "ide.h"
-#include "idecontrollers.h"
+#ifdef WITH_PCI
 #include "pci_hw.h"
+#endif
 #include "debug.h"
 #include "autoconf.h"
 #include "rommgr.h"
 #include "devices.h"
+#ifdef WITH_DSP
+#include "dsp3210/dsp_glue.h"
+#endif
 
 #define PCMCIA_SRAM 1
 #define PCMCIA_IDE 2
@@ -475,6 +475,15 @@ static int gayle_read (uaecptr addr)
 	uaecptr oaddr = addr;
 	uae_u32 v = 0;
 	int got = 0;
+#ifdef WITH_DSP
+	if (is_dsp_installed) {
+		uaecptr daddr = addr & 0xffff;
+		if (daddr == 0x5f || daddr == 0x80) {
+			v = dsp_read();
+			return v;
+		}
+	}
+#endif
 	if (currprefs.cs_ide == IDE_A600A1200) {
 		if ((addr & 0xA0000) != 0xA0000)
 			return 0;
@@ -513,9 +522,18 @@ static void gayle_write (uaecptr addr, int val)
 {
 	uaecptr oaddr = addr;
 	int got = 0;
+#ifdef WITH_DSP
+	if (is_dsp_installed) {
+		uaecptr daddr = addr & 0xffff;
+		if (daddr  == 0x5f || daddr == 0x80) {
+			dsp_write(val);
+		}
+	}
+#endif
 	if (currprefs.cs_ide == IDE_A600A1200) {
-		if ((addr & 0xA0000) != 0xA0000)
+		if ((addr & 0xA0000) != 0xA0000) {
 			return;
+		}
 	}
 	addr &= 0xffff;
 	if (currprefs.cs_pcmcia) {
@@ -540,7 +558,6 @@ static void gayle_write (uaecptr addr, int val)
 				write_log (_T("PCMCIA CONFIG WRITE %08X=%02X PC=%08X\n"), oaddr, (uae_u32)val & 0xff, M68K_GETPC);
 		}
 	}
-
 	if (GAYLE_LOG)
 		write_log (_T("GAYLE_WRITE %08X=%02X PC=%08X\n"), oaddr, (uae_u32)val & 0xff, M68K_GETPC);
 	if (!got)
@@ -629,6 +646,7 @@ static bool isdataflyerscsiplus(uaecptr addr, uae_u32 *v, int size)
 
 static bool isa4000t (uaecptr *paddr)
 {
+#ifdef NCR
 	if (!is_a4000t_scsi())
 		return false;
 	uaecptr addr = *paddr;
@@ -637,6 +655,9 @@ static bool isa4000t (uaecptr *paddr)
 	addr &= 0xff;
 	*paddr = addr;
 	return true;
+#else
+	return false;
+#endif
 }
 
 static uae_u32 REGPARAM2 gayle_lget (uaecptr addr)
@@ -734,6 +755,7 @@ static void REGPARAM2 gayle_lput (uaecptr addr, uae_u32 value)
 		return;
 	}
 	if (isa4000t(&addr)) {
+#ifdef NCR
 		if (addr >= NCR_ALT_OFFSET) {
 			addr &= NCR_MASK;
 			ncr710_io_bput_a4000t(addr + 3, value >> 0);
@@ -747,6 +769,7 @@ static void REGPARAM2 gayle_lput (uaecptr addr, uae_u32 value)
 			ncr710_io_bput_a4000t(addr + 1, value >> 16);
 			ncr710_io_bput_a4000t(addr + 0, value >> 24);
 		}
+#endif
 		return;
 	}
 	ide_reg = get_gayle_ide_reg (addr, &ide);
@@ -1000,8 +1023,10 @@ static uae_u8 *pcmcia_common;
 static uae_u8 *pcmcia_attrs;
 static int pcmcia_write_min, pcmcia_write_max;
 static uae_u16 pcmcia_idedata;
+#ifdef WITH_PCI
 static const struct pci_board *ne2000;
 static struct pci_board_state *ne2000_board_state;
+#endif
 
 static uaecptr from_gayle_pcmcmia(uaecptr addr)
 {
@@ -1111,17 +1136,20 @@ static uae_u32 gayle_attr_read (uaecptr addr)
 			}
 		}
 	} else if (pcmcia_type == PCMCIA_NE2000) {
-		if ((addr & 0xc0) >= 0xc0) {
-			int offset = addr - 0xc0;
-			return pcmcia_configuration[offset];
+		if (addr == 0x3f8) {
+			v = pcmcia_configuration[0];
+			return v;
 		} else if (pcmcia_configured >= 0 && (addr & 0xffff) >= 0x300) {
 			int reg = get_pcmcmia_ne2000_reg(addr);
+#ifdef WITH_PCI
 			if (ne2000) {
 				v = ne2000->bars[0].bget(ne2000_board_state, reg);
 			}
+#endif
 			return v;
 		}
 	} else if (pcmcia_type == PCMCIA_SURFSQUIRREL) {
+#ifdef NCR9X
 		if ((addr & 0x20600) == 0x20400) {
 			int reg = (addr >> 12) & 15;
 			v = squirrel_ncr9x_scsi_get(reg, 0);
@@ -1131,6 +1159,7 @@ static uae_u32 gayle_attr_read (uaecptr addr)
 			v = squirrel_ncr9x_scsi_get(16, 0);
 			return v;
 		}
+#endif
 	}
 	if (pcmcia_attrs_full) {
 		v = pcmcia_attrs[addr];
@@ -1188,14 +1217,18 @@ static void gayle_attr_write (uaecptr addr, uae_u32 v)
 		 } else if (pcmcia_type == PCMCIA_NE2000) {
 			if (addr == 0x3f8) {
 				pcmcia_configured = v & 0x3f;
+				pcmcia_configuration[0] = v;
 				write_log(_T("PCMCIA NE2000 IO configured = %02x\n"), v);
 			} else if (pcmcia_configured >= 0 && (addr & 0xffff) >= 0x300) {
 				int reg = get_pcmcmia_ne2000_reg(addr);
+#ifdef WITH_PCI
 				if (ne2000) {
 					ne2000->bars[0].bput(ne2000_board_state, reg, v);
 				}
+#endif
 			}
 		} else if (pcmcia_type == PCMCIA_SURFSQUIRREL) {
+#ifdef NCR9X
 			if ((addr & 0x20400) == 0x20400) {
 				int reg = (addr >> 12) & 15;
 				squirrel_ncr9x_scsi_put(reg, v, 0);
@@ -1203,27 +1236,30 @@ static void gayle_attr_write (uaecptr addr, uae_u32 v)
 			if ((addr & 0x20600) == 0x20200) {
 				squirrel_ncr9x_scsi_put(16, v, 0);
 			}
+#endif
 		}
 	}
 }
 
 //	PCMCIA CNET NE2000 config dump:
-
 static const uae_u8 ne2000pcmcia[] =
 {
+	// CISTPL_DEVICE
 	0x01, 0x03, 0x00, 0x00, 0xff,
-	
+	// CISTPL_VERS_1
 	0x15, 0x21, 0x04, 0x01, 0x43, 0x4e, 0x65, 0x74, 0x00,
 	0x43, 0x4e, 0x34, 0x30, 0x42, 0x43, 0x20, 0x45, 0x74, 0x68, 0x65, 0x72, 0x6e, 0x65, 0x74, 0x00,
 	0x44, 0x00,
 	0x4e, 0x45, 0x32, 0x30, 0x30, 0x30, 0x00,
 	0xff,
-
+	// CISTPL_CONFIG
 	0x1a, 0x05, 0x01, 0x20, 0xf8, 0x03, 0x03,
-
+	// CISTPL_CFTABLE_ENTRY
 	0x1b, 0x11, 0xe0, 0x81, 0x1d, 0x3f, 0x55, 0x4d, 0x5d, 0x06, 0x86, 0x46, 0x26, 0xfc, 0x24, 0x65, 0x30, 0xff, 0xff,
-
-	0x21, 0x02, 0x06, 0x00
+	// CISTPL_FUNCID
+	0x21, 0x02, 0x06, 0x00,
+	// CISTPL_END
+	0xff
 };
 
 static void ne2000_pcmcia_irq_callback(struct pci_board_state *pcibs, bool irq)
@@ -1419,8 +1455,9 @@ static void check_sram_flush (int addr)
 			int start = pcmcia_write_min & mask;
 			int end = (pcmcia_write_max + blocksize - 1) & mask;
 			int len = end - start;
+			uae_u32 error = 0;
 			if (len > 0) {
-				hdf_write (&pcmcia_disk->hfd, pcmcia_common + start, start, len);
+				hdf_write (&pcmcia_disk->hfd, pcmcia_common + start, start, len, &error);
 				pcmcia_write_min = -1;
 				pcmcia_write_max = -1;
 			}
@@ -1445,12 +1482,14 @@ static int freepcmcia (int reset)
 		}
 	}
 	remove_ide_unit(idedrive, PCMCIA_IDE_ID * 2);
+#ifdef WITH_PCI
 	if (ne2000) {
 		ne2000->free(ne2000_board_state);
 		xfree(ne2000_board_state);
 		ne2000_board_state = NULL;
 		ne2000 = NULL;
 	}
+#endif
 
 	if (pcmcia_card)
 		gayle_cs_change (GAYLE_CS_CCDET, 0);
@@ -1505,6 +1544,7 @@ static int initpcmcia (const TCHAR *path, int readonly, int type, int reset, str
 
 		if (!pcmcia_disk->hfd.drive_empty) {
 			int extrasize = 0;
+			uae_u32 error = 0;
 			pcmcia_common_size = (int)pcmcia_disk->hfd.virtsize;
 			if (pcmcia_disk->hfd.virtsize > 4 * 1024 * 1024) {
 				write_log (_T("PCMCIA SRAM: too large device, %llu bytes\n"), pcmcia_disk->hfd.virtsize);
@@ -1515,10 +1555,10 @@ static int initpcmcia (const TCHAR *path, int readonly, int type, int reset, str
 				pcmcia_common_size = 4 * 1024 * 1024;
 			}
 			pcmcia_common = xcalloc (uae_u8, pcmcia_common_size);
-			hdf_read (&pcmcia_disk->hfd, pcmcia_common, 0, pcmcia_common_size);
+			hdf_read (&pcmcia_disk->hfd, pcmcia_common, 0, pcmcia_common_size, &error);
 			pcmcia_card = 1;
 			if (extrasize >= 512 && extrasize < 1 * 1024 * 1024) {
-				hdf_read(&pcmcia_disk->hfd, pcmcia_attrs, pcmcia_common_size, extrasize);
+				hdf_read(&pcmcia_disk->hfd, pcmcia_attrs, pcmcia_common_size, extrasize, &error);
 				write_log(_T("PCMCIA SRAM: Attribute data read %ld bytes\n"), extrasize);
 				pcmcia_attrs_full = 1;
 			} else {
@@ -1535,7 +1575,10 @@ static int initpcmcia (const TCHAR *path, int readonly, int type, int reset, str
 		ide_initialize(idedrive, PCMCIA_IDE_ID);
 
 		pcmcia_common_size = 0;
-		pcmcia_readonly = uci->readonly;
+		pcmcia_readonly = false;
+		if (uci) {
+			pcmcia_readonly = uci->readonly;
+		}
 		pcmcia_attrs_size = 0x40000;
 		pcmcia_attrs = xcalloc (uae_u8, pcmcia_attrs_size);
 		pcmcia_type = type;
@@ -1545,7 +1588,7 @@ static int initpcmcia (const TCHAR *path, int readonly, int type, int reset, str
 		initscideattr (pcmcia_readonly);
 
 	} else if (type == PCMCIA_NE2000) {
-
+#ifdef WITH_PCI
 		ne2000 = &ne2000_pci_board_pcmcia;
 		ne2000_board_state = xcalloc(pci_board_state, 1);
 		ne2000_board_state->irq_callback = ne2000_pcmcia_irq_callback;
@@ -1562,6 +1605,7 @@ static int initpcmcia (const TCHAR *path, int readonly, int type, int reset, str
 			pcmcia_card = 1;
 			initne2000attr();
 		}
+#endif
 	
 	} else if (type == PCMCIA_ARCHOSHD) {
 
@@ -1603,11 +1647,15 @@ static int initpcmcia (const TCHAR *path, int readonly, int type, int reset, str
 
 		struct romconfig *rc = get_device_romconfig(&currprefs, ROMTYPE_SSQUIRREL, 0);
 		if (rc) {
+#ifdef NCR9X
 			ncr_squirrel_init(rc, 0xa00000);
+#endif
 		}
 
 		if (reset && path) {
+#ifdef NCR9X
 			squirrel_add_scsi_unit(0, uci, rc);
+#endif
 		}
 
 	}
@@ -1747,6 +1795,7 @@ static uae_u32 REGPARAM2 gayle_attr_wget (uaecptr addr)
 				return pcmcia_idedata;
 			}
 		} else if (pcmcia_type == PCMCIA_NE2000) {
+#ifdef WITH_PCI
 			int reg = get_pcmcmia_ne2000_reg(addr);
 			if (reg >= 0) {
 				if (ne2000) {
@@ -1755,6 +1804,7 @@ static uae_u32 REGPARAM2 gayle_attr_wget (uaecptr addr)
 				}
 				return v;
 			}
+#endif
 		}
 	}
 
@@ -1784,6 +1834,7 @@ static void REGPARAM2 gayle_attr_wput (uaecptr addr, uae_u32 value)
 				return;
 			}
 		} else if (pcmcia_type == PCMCIA_NE2000) {
+#ifdef WITH_PCI
 			int reg = get_pcmcmia_ne2000_reg(addr);
 			if (reg >= 0) {
 				if (ne2000) {
@@ -1793,6 +1844,7 @@ static void REGPARAM2 gayle_attr_wput (uaecptr addr, uae_u32 value)
 				}
 				return;
 			}
+#endif
 		}
 	}
 
@@ -2107,10 +2159,83 @@ static void pcmcia_card_check(int changecheck, int insertdev)
 	}
 }
 
+// at least 0.5 s of PAL or NTSC lines, so drivers see the card gone
+#define PCMCIA_HOTPLUG_OUT_HSYNCS 8000
+
+static bool pcmcia_hotplug_remove, pcmcia_hotplug_insert;
+static int pcmcia_hotplug_board = -1;
+// lines left until a removed card may come back
+static int pcmcia_hotplug_out;
+
+// first configured PCMCIA board, -1 if none
+static int pcmcia_hotplug_find(void)
+{
+	for (int i = 0; i < MAX_EXPANSION_BOARDS; i++) {
+		struct boardromconfig *brc = &currprefs.expansionboard[i];
+		if (brc->device_type) {
+			const struct expansionromtype *ert = get_device_expansion_rom(brc->device_type);
+			if (ert && (ert->deviceflags & EXPANSIONTYPE_PCMCIA)) {
+				return i;
+			}
+		}
+	}
+	return -1;
+}
+
+// Remove or insert the PCMCIA card, as if a user pulled it from the slot
+// or pushed it back in. op 0: query, op 1: remove, op 2: insert.
+// Returns GAYLE_PCMCIA_HOTPLUG plus 1 while a card is in the slot, or 0
+// when no PCMCIA card is configured. Remove and insert run on the next
+// horizontal line, outside the caller's trap; a removed card stays out
+// for at least PCMCIA_HOTPLUG_OUT_HSYNCS lines.
+uae_u32 gayle_pcmcia_hotplug(uae_u32 op)
+{
+	if (!currprefs.cs_pcmcia || pcmcia_hotplug_find() < 0) {
+		return 0;
+	}
+	if (op == 1) {
+		pcmcia_hotplug_remove = true;
+		pcmcia_hotplug_insert = false;
+	} else if (op == 2) {
+		pcmcia_hotplug_insert = true;
+	}
+	return GAYLE_PCMCIA_HOTPLUG | (pcmcia_card ? 1 : 0);
+}
+
+static void pcmcia_hotplug_run(void)
+{
+	if (pcmcia_hotplug_remove) {
+		pcmcia_hotplug_remove = false;
+		pcmcia_delayed_insert_count = 0;
+		pcmcia_delayed_insert = 0;
+		if (pcmcia_card) {
+			int num = pcmcia_eject2(&currprefs);
+			if (num >= 0) {
+				pcmcia_hotplug_board = num;
+				pcmcia_hotplug_out = PCMCIA_HOTPLUG_OUT_HSYNCS;
+			}
+		}
+	}
+	if (pcmcia_hotplug_insert) {
+		pcmcia_hotplug_insert = false;
+		int num = pcmcia_hotplug_board >= 0 ? pcmcia_hotplug_board : pcmcia_hotplug_find();
+		if (!pcmcia_card && !pcmcia_delayed_insert_count && num >= 0) {
+			if (pcmcia_hotplug_out > 0) {
+				pcmcia_delayed_insert = num + 1;
+				pcmcia_delayed_insert_count = pcmcia_hotplug_out;
+			} else {
+				pcmcia_card_check(1, num + 1);
+			}
+		}
+	}
+}
+
 static void gayle_hsync(void)
 {
+#ifdef WITH_PCI
 	if (ne2000)
 		ne2000->hsync(ne2000_board_state);
+#endif
 	if (ide_interrupt_hsync(idedrive[0]) || ide_interrupt_hsync(idedrive[2]) || ide_interrupt_hsync(idedrive[4]) || checkpcmciane2000irq())
 		devices_rethink_all(rethink_gayle);
 	if (archoshd[0])
@@ -2121,6 +2246,12 @@ static void gayle_hsync(void)
 			pcmcia_card_check(1, pcmcia_delayed_insert);
 			pcmcia_delayed_insert = 0;
 		}
+	}
+	if (pcmcia_hotplug_out > 0) {
+		pcmcia_hotplug_out--;
+	}
+	if (pcmcia_hotplug_remove || pcmcia_hotplug_insert) {
+		pcmcia_hotplug_run();
 	}
 }
 
@@ -2199,7 +2330,7 @@ static void gayle_init(void)
 	device_add_check_config(check_prefs_changed_gayle);
 	device_add_rethink(rethink_gayle);
 	device_add_hsync(gayle_hsync);
-	device_add_exit(gayle_free);
+	device_add_exit(gayle_free, NULL);
 }
 
 uae_u8 *save_gayle(size_t *len, uae_u8 *dstptr)

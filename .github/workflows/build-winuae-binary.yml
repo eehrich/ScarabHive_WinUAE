@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - scarabhive
+      - scarabhive-6
       - master
   pull_request:
     branches:
@@ -16,7 +17,7 @@ env:
 
 jobs:
   Build-WinUAE-64bit-binary:
-    runs-on: windows-2022
+    runs-on: windows-latest  # official WinUAE builds with the v145 toolset
 
     steps:
     - uses: actions/checkout@v4
@@ -32,20 +33,6 @@ jobs:
 
     - name: Add NASM to PATH
       uses: ilammy/setup-nasm@v1
-
-    - name: Run code generators (build68k, genlinetoscr, genblitter, gencpu, gencomp)
-      shell: powershell
-      run: |
-        foreach ($proj in @(
-          "od-win32\build68k_msvc\build68k_msvc.vcxproj",
-          "od-win32\genlinetoscr_msvc\genlinetoscr_msvc.vcxproj",
-          "od-win32\genblitter_msvc\genblitter_msvc.vcxproj",
-          "od-win32\gencpu_msvc\gencpu_msvc.vcxproj",
-          "od-win32\gencomp_msvc\gencomp_msvc.vcxproj"
-        )) {
-          msbuild /m /p:Platform=Win32 /p:Configuration=Release /p:PlatformToolset=v143 $proj
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        }
 
     - name: Build x64 FullRelease
       run: msbuild /m /p:Platform=x64 /p:Configuration=FullRelease od-win32\winuae_msvc15\winuae_msvc.vcxproj

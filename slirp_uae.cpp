@@ -61,7 +61,7 @@ int uae_slirp_init(void)
 
 #ifdef WITH_QEMU_SLIRP
 	if (impl == QEMU_IMPLEMENTATION) {
-		return uae_qemu_uae_init() == NULL;
+		return uae_qemu_uae_init() ? 0 : -1;
 	}
 #endif
 #ifdef WITH_BUILTIN_SLIRP
@@ -135,43 +135,51 @@ int uae_slirp_redir(int is_udp, int host_port, struct in_addr guest_addr,
 
 static volatile int slirp_thread_active;
 static uae_thread_id slirp_tid;
+static bool slirp_thread_started;
 extern uae_sem_t slirp_sem2;
 
 static void slirp_receive_func(void *arg)
 {
-	slirp_thread_active = 1;
-	while (slirp_thread_active) {
-		// Wait for packets to arrive
+	while (slirp_thread_active == 1) {
 		fd_set rfds, wfds, xfds;
 		INT_PTR nfds;
 		int ret, timeout;
 
-		// ... in the output queue
 		nfds = -1;
 		FD_ZERO(&rfds);
 		FD_ZERO(&wfds);
 		FD_ZERO(&xfds);
-		uae_sem_wait (&slirp_sem2);
+
+		// Add timeout protection for semaphore acquisition
+		if (uae_sem_trywait_delay(&slirp_sem2, 500)) {
+			// Couldn't acquire semaphore within timeout
+			continue;
+		}
+
 		timeout = slirp_select_fill(&nfds, &rfds, &wfds, &xfds);
-		uae_sem_post (&slirp_sem2);
+		uae_sem_post(&slirp_sem2);
 		if (nfds < 0) {
 			/* Windows does not honour the timeout if there is not
 			   descriptor to wait for */
-			sleep_millis (timeout / 1000);
+			sleep_millis(timeout / 1000);
 			ret = 0;
 		} else {
 			struct timeval tv;
 			tv.tv_sec = 0;
 			tv.tv_usec = timeout;
-			ret = select(0, &rfds, &wfds, &xfds, &tv);
+			ret = select(nfds + 1, &rfds, &wfds, &xfds, &tv);
 			if (ret == SOCKET_ERROR) {
 				write_log(_T("SLIRP socket ERR=%d\n"), WSAGetLastError());
+				sleep_millis(10);
+				continue;
 			}
 		}
 		if (ret >= 0) {
-			uae_sem_wait (&slirp_sem2);
+			if (uae_sem_trywait_delay(&slirp_sem2, 500)) {
+				continue;
+			}
 			slirp_select_poll(&rfds, &wfds, &xfds);
-			uae_sem_post (&slirp_sem2);
+			uae_sem_post(&slirp_sem2);
 		}
 	}
 	slirp_thread_active = -1;
@@ -195,15 +203,21 @@ bool uae_slirp_start (void)
 #ifdef WITH_BUILTIN_SLIRP
 	if (impl == BUILTIN_IMPLEMENTATION) {
 		uae_slirp_end ();
-		uae_start_thread(_T("slirp-receive"), slirp_receive_func, NULL,
-						 &slirp_tid);
+		slirp_thread_active = 1;
+		if (!uae_start_thread(_T("slirp-receive"), slirp_receive_func, NULL,
+						 &slirp_tid)) {
+			slirp_thread_active = 0;
+			slirp_thread_started = false;
+			return false;
+		}
+		slirp_thread_started = true;
 		return true;
 	}
 #endif
 	return false;
 }
 
-void uae_slirp_end (void)
+void uae_slirp_end(void)
 {
 #ifdef WITH_QEMU_SLIRP
 	if (impl == QEMU_IMPLEMENTATION) {
@@ -213,12 +227,10 @@ void uae_slirp_end (void)
 #endif
 #ifdef WITH_BUILTIN_SLIRP
 	if (impl == BUILTIN_IMPLEMENTATION) {
-		if (slirp_thread_active > 0) {
+		if (slirp_thread_started) {
 			slirp_thread_active = 0;
-			while (slirp_thread_active == 0) {
-				sleep_millis (10);
-			}
-			uae_end_thread (&slirp_tid);
+			uae_wait_thread(slirp_tid);
+			slirp_thread_started = false;
 		}
 		slirp_thread_active = 0;
 		return;

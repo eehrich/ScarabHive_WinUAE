@@ -23,19 +23,20 @@
 #include <commdlg.h>
 #include <dlgs.h>
 #include <prsht.h>
-#include <richedit.h>
 #include <shellapi.h>
 #include <Shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
 #include <dbt.h>
 #include <Cfgmgr32.h>
+#include <dwmapi.h>
 
 #include "resource.h"
 #include "sysconfig.h"
 #include "sysdeps.h"
 #include "gui.h"
 #include "options.h"
+#include "cpu_selection.h"
 #include "memory.h"
 #include "rommgr.h"
 #include "custom.h"
@@ -44,13 +45,11 @@
 #include "traps.h"
 #include "disk.h"
 #include "uae.h"
-#include "threaddep/thread.h"
 #include "filesys.h"
 #include "autoconf.h"
 #include "inputdevice.h"
 #include "inputrecord.h"
 #include "xwin.h"
-#include "keyboard.h"
 #include "zfile.h"
 #include "parallel.h"
 #include "audio.h"
@@ -66,14 +65,9 @@
 #include "win32gfx.h"
 #include "sounddep/sound.h"
 #include "od-win32/parser.h"
-#include "od-win32/ahidsound.h"
-#include "target.h"
 #include "savestate.h"
 #include "avioutput.h"
 #include "direct3d.h"
-#include "akiko.h"
-#include "cdtv.h"
-#include "gfxfilter.h"
 #include "driveclick.h"
 #include "scsi.h"
 #include "cpuboard.h"
@@ -85,9 +79,9 @@
 #include "catweasel.h"
 #include "lcd.h"
 #include "uaeipc.h"
-#include "crc32.h"
 #include "rp.h"
 #include "statusline.h"
+#include "statusbar.h"
 #include "zarchive.h"
 #include "gfxboard.h"
 #include "win32_uaenet.h"
@@ -95,7 +89,6 @@
 #ifdef RETROPLATFORM
 #include "rp.h"
 #endif
-#include "ini.h"
 #include "specialmonitors.h"
 #include "gayle.h"
 #ifdef FLOPPYBRIDGE
@@ -103,16 +96,19 @@
 #include "floppybridge/floppybridge_lib.h"
 #endif
 
+#include <Vssym32.h>
+#include "darkmode.h"
+
 #define GUI_SCALE_DEFAULT 100
 
 
 #define ARCHIVE_STRING _T("*.zip;*.7z;*.rar;*.lha;*.lzh;*.lzx")
 
 #define DISK_FORMAT_STRING _T("(*.adf;*.adz;*.gz;*.dms;*.ipf;*.scp;*.fdi;*.exe)\0*.adf;*.adz;*.gz;*.dms;*.ipf;*.scp;*.fdi;*.exe;*.ima;*.wrp;*.dsq;*.st;*.raw;") ARCHIVE_STRING _T("\0")
-#define ROM_FORMAT_STRING _T("(*.rom;*.roz;*.bin;*.a500;*.a600;*.a1200;*.a4000)\0*.rom;*.roz;*.bin;*.a500;*.a600;*.a1200;*.a4000;") ARCHIVE_STRING _T("\0")
+#define ROM_FORMAT_STRING _T("(*.rom;*.roz;*.bin;*.a500;*.a600;*.a1000;*.a1200;*.a4000)\0*.rom;*.roz;*.bin;*.a500;*.a600;*.a1000;*.a1200;*.a4000;") ARCHIVE_STRING _T("\0")
 #define USS_FORMAT_STRING_RESTORE _T("(*.uss)\0*.uss;*.gz;") ARCHIVE_STRING _T("\0")
 #define USS_FORMAT_STRING_SAVE _T("(*.uss)\0*.uss\0")
-#define HDF_FORMAT_STRING _T("(*.hdf;*.vhd;*.rdf;*.hdz;*.rdz;*.chd)\0*.hdf;*.vhd;*.rdf;*.hdz;*.rdz;*.chd\0")
+#define HDF_FORMAT_STRING _T("(*.hdf;*.hda;*.vhd;*.rdf;*.hdz;*.rdz;*.chd)\0*.hdf;*.hda;*.vhd;*.rdf;*.hdz;*.rdz;*.chd\0")
 #define INP_FORMAT_STRING _T("(*.inp)\0*.inp\0")
 #define  CD_FORMAT_STRING _T("(*.cue;*.ccd;*.mds;*.iso;*.chd;*.nrg)\0*.cue;*.ccd;*.mds;*.iso;*.chd;*.nrg;") ARCHIVE_STRING _T("\0")
 #define GEO_FORMAT_STRING _T("(*.geo)\0*.geo\0")
@@ -134,42 +130,36 @@ static int qs_override;
 int gui_active, gui_left;
 static struct newresource *panelresource;
 int dialog_inhibit;
-static HMODULE hHtmlHelp;
+pathtype path_type;
+static int harddisk_dlg_cd_num;
+
+int externaldialogactive;
+
+struct customdialogstate cdstate;
+
+static int CustomCreateDialogBox(int templ, HWND hDlg, DLGPROC proc);
 
 void HtmlHelp(const TCHAR *panel)
 {
 	TCHAR help_file[MAX_DPATH];
 	int found = -1;
-	const TCHAR *ext[] = { _T("chm"), _T("pdf"), NULL };
-	const TCHAR *chm = _T("WinUAE");
-	for (int i = 0; ext[i] != NULL; i++) {
-		_stprintf(help_file, _T("%s%s.%s"), start_path_data, chm, ext[i]);
-		if (!zfile_exists(help_file)) {
-			_stprintf(help_file, _T("%s%s.%s"), start_path_exe, chm, ext[i]);
-		}
-		if (zfile_exists(help_file)) {
-			found = i;
-			break;
-		}
-	}
-	if (found == 0) {
-		if (!hHtmlHelp) {
-			hHtmlHelp = LoadLibrary(_T("HHCTRL.OCX"));
-		}
-		if (hHtmlHelp) {
-			HWND(WINAPI * pHtmlHelp)(HWND, LPCWSTR, UINT, LPDWORD);
-			pHtmlHelp = (HWND(WINAPI *)(HWND, LPCWSTR, UINT, LPDWORD))GetProcAddress(hHtmlHelp, "HtmlHelpW");
-			if (pHtmlHelp) {
-				pHtmlHelp(NULL, help_file, 0, (LPDWORD)panel);
-				return;
+	const TCHAR *ext[] = { _T("pdf"), NULL };
+	const TCHAR *chm[] = { _T("WinUAE"), _T("WinUAEHelp"), NULL };
+	for (int i = 0; ext[i] != NULL && found < 0; i++) {
+		for (int j = 0; chm[j] && found < 0; j++) {
+			_stprintf(help_file, _T("%s%s.%s"), start_path_data, chm[j], ext[i]);
+			if (!zfile_exists(help_file)) {
+				_stprintf(help_file, _T("%s%s.%s"), start_path_exe, chm[j], ext[i]);
+			}
+			if (zfile_exists(help_file)) {
+				found = i;
 			}
 		}
 	}
-	if (found <= 0) {
+	if (found < 0) {
 		_tcscpy(help_file, _T("https://www.winuae.net/help/"));
 		if (panel) {
-			_tcscat(help_file, _T("#"));
-			_tcscat(help_file, panel);
+			_stprintf(help_file + _tcslen(help_file), _T("%s.uae"), panel);
 		}
 	}
 	HINSTANCE h = ShellExecute(NULL, _T("open"), help_file, NULL, NULL, SW_SHOWNORMAL);
@@ -200,7 +190,7 @@ bool isguiactive(void)
 }
 
 static const int defaultaspectratios[] = {
-		5, 4, 4, 3, 16, 10, 15, 9, 27, 16, 128, 75, 16, 9, 256, 135, 21, 9, 16, 3,
+		5, 4, 4, 3, 16, 10, 15, 9, 27, 16, 128, 75, 16, 9, 256, 135, 21, 9, 32, 9, 16, 3,
 		-1
 };
 static int getaspectratioindex (int ar)
@@ -250,7 +240,7 @@ void WIN32GUI_LoadUIString (DWORD id, TCHAR *string, DWORD dwStringLen)
 		LoadString (hInst, id, string, dwStringLen);
 }
 
-static int quickstart_model = 0, quickstart_conf = 0, quickstart_compa = 1;
+static int quickstart_model = 0, quickstart_conf = 0, quickstart_compa = 0;
 static int quickstart_model_confstore[16];
 static int quickstart_floppy = 1, quickstart_cd = 0, quickstart_ntsc = 0;
 static int quickstart_floppytype[2], quickstart_floppysubtype[2];
@@ -263,7 +253,7 @@ static bool firstautoloadconfig = false;
 static void addfloppytype (HWND hDlg, int n);
 static void addfloppyhistory (HWND hDlg);
 static void addhistorymenu (HWND hDlg, const TCHAR*, int f_text, int type, bool manglepath, int num);
-static void addcdtype (HWND hDlg, int id);
+static void addcdtype (HWND hDlg, int id, int cdnum);
 static void getfloppyname (HWND hDlg, int n, int cd, int f_text);
 
 static int C_PAGES;
@@ -301,6 +291,28 @@ struct GUIPAGE {
 	int focusid;
 };
 static struct GUIPAGE ppage[MAX_C_PAGES];
+
+static void CALLBACK gui_control_cb(HWND h, UINT v, UINT_PTR v3, DWORD v4)
+{
+	HWND ha = GetActiveWindow();
+	if (externaldialogactive) {
+		if (ha) {
+			HWND p = GetParent(ha);
+			HWND mainhwnd = AMonitors[0].hAmigaWnd;
+			if (p && (p == cdstate.hwnd || p == guiDlg || p == mainhwnd)) {
+				process_gui_control(ha, NULL);
+			}
+		}
+	} else if (cdstate.active) {
+		if (ha == cdstate.hwnd) {
+			process_gui_control(cdstate.hwnd, cdstate.res);
+		}
+	} else {
+		if (ha == h) {
+			process_gui_control(h, panelresource);
+		}
+	}
+}
 
 static bool ischecked(HWND hDlg, DWORD id)
 {
@@ -398,19 +410,56 @@ static int gui_get_string_cursor(int *table, HWND hDlg, int item)
 	return table[posn];
 }
 
-static void commonproc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
+INT_PTR commonproc2(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam, bool *handled)
 {
+	if (dialog_inhibit) {
+		*handled = true;
+		return FALSE;
+	}
+
+	if (msg == WM_INITDIALOG) {
+		darkmode_initdialog(hDlg);
+	} else if (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC) {
+		INT_PTR v = darkmode_ctlcolor(wParam, handled);
+		if (*handled) {
+			return v;
+		}
+	} else if (msg == WM_THEMECHANGED) {
+		darkmode_themechanged(hDlg);
+	}
+	*handled = false;
+	return 0;
+}
+
+static INT_PTR commonproc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam, bool *handled)
+{
+	*handled = false;
+
+	if (dialog_inhibit) {
+		*handled = true;
+		return FALSE;
+	}
+
 	if (msg == WM_DPICHANGED) {
 		RECT *const r = (RECT *)lParam;
 		SetWindowPos(hDlg, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+		*handled = true;
+	} else {
+		INT_PTR v = commonproc2(hDlg, msg, wParam, lParam, handled);
+		if (*handled) {
+			return v;
+		}
 	}
+	return 0;
 }
 
-static int stringboxdialogactive;
 static INT_PTR CALLBACK StringBoxDialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	switch(msg)
 	{
@@ -418,7 +467,7 @@ static INT_PTR CALLBACK StringBoxDialogProc (HWND hDlg, UINT msg, WPARAM wParam,
 		PostQuitMessage (0);
 		return TRUE;
 	case WM_CLOSE:
-		stringboxdialogactive = 0;
+		CustomDialogClose(hDlg, 0);
 		DestroyWindow (hDlg);
 		return TRUE;
 	case WM_INITDIALOG:
@@ -427,17 +476,14 @@ static INT_PTR CALLBACK StringBoxDialogProc (HWND hDlg, UINT msg, WPARAM wParam,
 		switch (LOWORD (wParam))
 		{
 		case IDOK:
-			stringboxdialogactive = -1;
-			DestroyWindow (hDlg);
+			CustomDialogClose(hDlg, 1);
 			return TRUE;
 		case IDCANCEL:
-			stringboxdialogactive = 0;
-			DestroyWindow (hDlg);
+			CustomDialogClose(hDlg, 0);
 			return TRUE;
 		}
 		break;
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
@@ -495,8 +541,23 @@ static TCHAR *getfilepath (TCHAR *s)
 	return NULL;
 }
 
-typedef HRESULT (CALLBACK* SHCREATEITEMFROMPARSINGNAME)
-	(PCWSTR,IBindCtx*,REFIID,void**); // Vista+ only
+typedef HRESULT(CALLBACK* SHCREATEITEMFROMPARSINGNAME)
+	(PCWSTR, IBindCtx*, REFIID, void**); // Vista+ only
+
+static void addplace(SHCREATEITEMFROMPARSINGNAME psh, IFileOpenDialog *pfd, const TCHAR *path)
+{
+	if (path[0]) {
+		IShellItem *shellitem = NULL;
+		TCHAR path2[MAX_DPATH];
+		_tcscpy(path2, path);
+		fullpath(path2, sizeof(path2) / sizeof(TCHAR), false);
+		HRESULT hr = psh(path2, NULL, IID_IShellItem, (void**)&shellitem);
+		if (SUCCEEDED(hr)) {
+			hr = pfd->AddPlace(shellitem, FDAP_BOTTOM);
+			shellitem->Release();
+		}
+	}
+}
 
 // OPENFILENAME->IFileOpenDialog wrapper
 static BOOL GetFileDialog (OPENFILENAME *opn, const GUID *guid, int mode)
@@ -509,6 +570,7 @@ static BOOL GetFileDialog (OPENFILENAME *opn, const GUID *guid, int mode)
 	int ret;
 	COMDLG_FILTERSPEC *fs = NULL;
 	int filtercnt = 0;
+	TCHAR tmp[MAX_DPATH];
 
 	static const GUID fsdialogguid = { 0xe768b477, 0x3684, 0x4128, { 0x91, 0x55, 0x8c, 0x8f, 0xd9, 0x2d, 0x16, 0x7b } };
 
@@ -578,16 +640,50 @@ static BOOL GetFileDialog (OPENFILENAME *opn, const GUID *guid, int mode)
 		pfd->SetDefaultExtension (opn->lpstrDefExt);
 	}
 	if (opn->lpstrInitialDir) {
-		TCHAR tmp[MAX_DPATH];
 		const TCHAR *p = opn->lpstrInitialDir;
 		if (GetFullPathName (p, sizeof tmp / sizeof (TCHAR), tmp, NULL)) 
 			p = tmp;
 		hr = pSHCreateItemFromParsingName (p, NULL, IID_IShellItem, (void**)&shellitem);
-		if (SUCCEEDED (hr))
+		if (SUCCEEDED (hr)) {
 			pfd->SetFolder (shellitem);
+			shellitem->Release();
+		}
 	}
 
-	hr = pfd->Show (opn->hwndOwner);
+	addplace(pSHCreateItemFromParsingName, pfd, start_path_exe);
+	addplace(pSHCreateItemFromParsingName, pfd, start_path_data);
+	fetch_path(_T("ConfigurationPath"), tmp, sizeof(tmp) / sizeof(TCHAR));
+	addplace(pSHCreateItemFromParsingName, pfd, tmp);
+	fetch_path(_T("FloppyPath"), tmp, sizeof(tmp) / sizeof(TCHAR));
+	addplace(pSHCreateItemFromParsingName, pfd, tmp);
+	fetch_path(_T("KickstartPath"), tmp, sizeof(tmp) / sizeof(TCHAR));
+	addplace(pSHCreateItemFromParsingName, pfd, tmp);
+	fetch_path(_T("hdfPath"), tmp, sizeof(tmp) / sizeof(TCHAR));
+	addplace(pSHCreateItemFromParsingName, pfd, tmp);
+	fetch_path(_T("CDPath"), tmp, sizeof(tmp) / sizeof(TCHAR));
+	addplace(pSHCreateItemFromParsingName, pfd, tmp);
+	fetch_path(_T("StatefilePath"), tmp, sizeof(tmp) / sizeof(TCHAR));
+	addplace(pSHCreateItemFromParsingName, pfd, tmp);
+
+	externaldialogactive = 1;
+	// GUI control without GUI
+	if (gui_control && hGUIWnd == NULL) {
+		HWND h = AMonitors[0].hAmigaWnd;
+		if (h) {
+			SetTimer(h, 8, 20, gui_control_cb);
+		}
+	}
+
+	hr = pfd->Show(opn->hwndOwner);
+
+	externaldialogactive = 0;
+	if (gui_control && hGUIWnd == NULL) {
+		HWND h = AMonitors[0].hAmigaWnd;
+		if (h) {
+			KillTimer(h, 8);
+		}
+	}
+
 	if (SUCCEEDED (hr)) {
 		UINT idx;
 		IShellItemArray *pitema;
@@ -672,8 +768,6 @@ static BOOL GetFileDialog (OPENFILENAME *opn, const GUID *guid, int mode)
 
 
 	pfd->Release ();
-	if (shellitem)
-		shellitem->Release ();
 	if (filtercnt) {
 		xfree (fs);
 	}
@@ -808,7 +902,7 @@ UAEREG *read_disk_history (int type)
 		if (_tcslen (tmp) == 7) {
 			idx2 = _tstol (tmp + 5) - 1;
 			if (idx2 >= 0)
-				DISK_history_add (tmp2, idx2, type, type != HISTORY_FLOPPY && type != HISTORY_CD);
+				DISK_history_add (tmp2, idx2, type, 1);
 		}
 		idx++;
 	}
@@ -820,9 +914,30 @@ void exit_gui (int ok)
 {
 	if (!gui_active)
 		return;
-	if (guiDlg == NULL)
-		return;
-	SendMessage (guiDlg, WM_COMMAND, ok ? IDOK : IDCANCEL, 0);
+	if (guiDlg && hGUIWnd) {
+		SendMessage (guiDlg, WM_COMMAND, ok ? IDOK : IDCANCEL, 0);
+	}
+}
+
+static bool getdlgnumber(HWND hDlg, int *vpp, int min, int max)
+{
+	TCHAR txt[100], *p;
+	txt[0] = 0;
+	if (SendMessage(hDlg, WM_GETTEXT, (WPARAM)sizeof(txt) / sizeof(TCHAR), (LPARAM)txt)) {
+		int vp = _tcstol(txt, &p, 10);
+		if (vp < min) {
+			vp = min;
+			_stprintf(txt, _T("%d"), vp);
+			SendMessage(hDlg, WM_SETTEXT, 0, (LPARAM)txt);
+		} else if (vp > max) {
+			vp = max;
+			_stprintf(txt, _T("%d"), vp);
+			SendMessage(hDlg, WM_SETTEXT, 0, (LPARAM)txt);
+		}
+		*vpp = vp;
+		return true;
+	}
+	return false;
 }
 
 static int getcbn (HWND hDlg, int v, TCHAR *out, int maxlen)
@@ -1559,111 +1674,10 @@ struct romscandata {
 	int got;
 };
 
-static struct romdata *scan_single_rom_2 (struct zfile *f)
-{
-	uae_u8 buffer[20] = { 0 };
-	uae_u8 *rombuf;
-	int cl = 0, size;
-	struct romdata *rd = 0;
-
-	zfile_fseek(f, 0, SEEK_END);
-	size = zfile_ftell32(f);
-	zfile_fseek(f, 0, SEEK_SET);
-	if (size > 524288 * 2)  {/* don't skip KICK disks or 1M ROMs */
-		write_log (_T("'%s': too big %d, ignored\n"), zfile_getname(f), size);
-		return 0;
-	}
-	zfile_fread (buffer, 1, 11, f);
-	if (!memcmp (buffer, "KICK", 4)) {
-		zfile_fseek (f, 512, SEEK_SET);
-		if (size > 262144)
-			size = 262144;
-	} else if (!memcmp (buffer, "AMIROMTYPE1", 11)) {
-		cl = 1;
-		size -= 11;
-	} else {
-		zfile_fseek (f, 0, SEEK_SET);
-	}
-	rombuf = xcalloc (uae_u8, size);
-	if (!rombuf)
-		return 0;
-	zfile_fread (rombuf, 1, size, f);
-	if (cl > 0) {
-		decode_cloanto_rom_do (rombuf, size, size);
-		cl = 0;
-	}
-	if (!cl) {
-		rd = getromdatabydata (rombuf, size);
-		if (!rd && (size & 65535) == 0) {
-			/* check byteswap */
-			int i;
-			for (i = 0; i < size; i+=2) {
-				uae_u8 b = rombuf[i];
-				rombuf[i] = rombuf[i + 1];
-				rombuf[i + 1] = b;
-			}
-			rd = getromdatabydata (rombuf, size);
-		}
-	}
-	if (!rd) {
-		const TCHAR *name = my_getfilepart(zfile_getname(f));
-		rd = getfrombydefaultname(name, size);
-	}
-	if (!rd) {
-		write_log (_T("!: Name='%s':%d\nCRC32=%08X SHA1=%s\n"),
-			zfile_getname (f), size, get_crc32 (rombuf, size), get_sha1_txt (rombuf, size));
-	} else {
-		TCHAR tmp[MAX_DPATH];
-		getromname (rd, tmp);
-		write_log (_T("*: %s:%d = %s\nCRC32=%08X SHA1=%s\n"),
-			zfile_getname (f), size, tmp, get_crc32 (rombuf, size), get_sha1_txt (rombuf, size));
-	}
-	xfree (rombuf);
-	return rd;
-}
-
-static struct romdata *scan_single_rom (const TCHAR *path)
-{
-	struct zfile *z;
-	TCHAR tmp[MAX_DPATH];
-	struct romdata *rd;
-
-	_tcscpy (tmp, path);
-	rd = scan_arcadia_rom (tmp, 0);
-	if (rd)
-		return rd;
-	rd = getromdatabypath (path);
-	if (rd && rd->crc32 == 0xffffffff)
-		return rd;
-	z = zfile_fopen (path, _T("rb"), ZFD_NORMAL);
-	if (!z)
-		return 0;
-	return scan_single_rom_2 (z);
-}
-
 static void abspathtorelative (TCHAR *name)
 {
 	if (!_tcsncmp (start_path_exe, name, _tcslen (start_path_exe)))
 		memmove (name, name + _tcslen (start_path_exe), (_tcslen (name) - _tcslen (start_path_exe) + 1) * sizeof (TCHAR));
-}
-
-static int extpri(const TCHAR *p, int size)
-{
-	const TCHAR *s = _tcsrchr(p, '.');
-	if (s == NULL)
-		return 80;
-	// if archive: lowest priority
-	if (!my_existsfile(p))
-		return 100;
-	int pri = 10;
-	// prefer matching size
-	struct mystat ms;
-	if (my_stat(p, &ms)) {
-		if (ms.size == size) {
-			pri--;
-		}
-	}
-	return pri;
 }
 
 static int addrom (UAEREG *fkey, struct romdata *rd, const TCHAR *name)
@@ -1680,8 +1694,6 @@ static int addrom (UAEREG *fkey, struct romdata *rd, const TCHAR *name)
 	pathname[0] = 0;
 	if (name) {
 		_tcscpy (pathname, name);
-		if (getregmode ())
-			abspathtorelative (pathname);
 	}
 	if (rd->crc32 == 0xffffffff) {
 		if (rd->configname)
@@ -1698,12 +1710,13 @@ static int addrom (UAEREG *fkey, struct romdata *rd, const TCHAR *name)
 			s = _tcschr(s2, '\"');
 			if (s)
 				*s = 0;
-			int pri1 = extpri(s2, rd->size);
-			int pri2 = extpri(pathname, rd->size);
+			int pri1 = romscan_priority(s2, rd->size);
+			int pri2 = romscan_priority(pathname, rd->size);
 			if (pri2 >= pri1)
 				return 1;
 		}
 	}
+	fullpath(pathname, sizeof(pathname) / sizeof(TCHAR));
 	if (pathname[0]) {
 		_tcscat(tmp2, _T(" / \""));
 		_tcscat(tmp2, pathname);
@@ -1714,82 +1727,40 @@ static int addrom (UAEREG *fkey, struct romdata *rd, const TCHAR *name)
 	return 1;
 }
 
-static int isromext (const TCHAR *path, bool deepscan)
-{
-	const TCHAR *ext;
-	int i;
-
-	if (!path)
-		return 0;
-	ext = _tcsrchr (path, '.');
-	if (!ext)
-		return 0;
-	ext++;
-
-	if (!_tcsicmp (ext, _T("rom")) || !_tcsicmp (ext, _T("bin")) ||  !_tcsicmp (ext, _T("adf")) || !_tcsicmp (ext, _T("key"))
-		|| !_tcsicmp (ext, _T("a500")) || !_tcsicmp (ext, _T("a1200")) || !_tcsicmp (ext, _T("a4000")) || !_tcsicmp (ext, _T("cd32")))
-		return 1;
-	if (_tcslen (ext) >= 2 && toupper(ext[0]) == 'U' && isdigit (ext[1]))
-		return 1;
-	if (!deepscan)
-		return 0;
-	for (i = 0; uae_archive_extensions[i]; i++) {
-		if (!_tcsicmp (ext, uae_archive_extensions[i]))
-			return 1;
-	}
-	return 0;
-}
-
-static bool infoboxdialogstate;
-static HWND infoboxhwnd;
 static INT_PTR CALLBACK InfoBoxDialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	switch(msg)
 	{
 	case WM_DESTROY:
 		PostQuitMessage (0);
-		infoboxdialogstate = false;
+		CustomDialogClose(hDlg, 1);
 		return TRUE;
 	case WM_CLOSE:
-		DestroyWindow (hDlg);
-		infoboxdialogstate = false;
+		CustomDialogClose(hDlg, 1);
 	return TRUE;
-	case WM_INITDIALOG:
-	{
-		HWND owner = GetParent (hDlg);
-		if (!owner) {
-			owner = GetDesktopWindow ();
-			RECT ownerrc, merc;
-			GetWindowRect (owner, &ownerrc);
-			GetWindowRect (hDlg, &merc);
-			SetWindowPos (hDlg, NULL,
-				ownerrc.left + ((ownerrc.right - ownerrc.left) - (merc.right - merc.left)) /2,
-				ownerrc.top + ((ownerrc.bottom - ownerrc.top) - (merc.bottom - merc.top)) / 2,
-				0, 0,
-				SWP_NOSIZE);
-		}
-		return TRUE;
-	}
 	case WM_COMMAND:
 		switch (LOWORD (wParam))
 		{
 		case IDCANCEL:
-			infoboxdialogstate = false;
-			DestroyWindow (hDlg);
+			CustomDialogClose(hDlg, 1);
 			return TRUE;
 		}
 		break;
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 static bool scan_rom_hook (const TCHAR *name, int line)
 {
 	MSG msg;
-	if (!infoboxhwnd)
+	if (cdstate.status)
+		return false;
+	if (!cdstate.active)
 		return true;
 	if (name != NULL) {
 		const TCHAR *s = NULL;
@@ -1800,65 +1771,51 @@ static bool scan_rom_hook (const TCHAR *name, int line)
 			if (s)
 				s++;
 		}
-		SetWindowText (GetDlgItem (infoboxhwnd, line == 1 ? IDC_INFOBOX_TEXT1 : (line == 2 ? IDC_INFOBOX_TEXT2 : IDC_INFOBOX_TEXT3)), s ? s : name);
+		SetWindowText (GetDlgItem (cdstate.hwnd, line == 1 ? IDC_INFOBOX_TEXT1 : (line == 2 ? IDC_INFOBOX_TEXT2 : IDC_INFOBOX_TEXT3)), s ? s : name);
 	}
-	while (PeekMessage (&msg, infoboxhwnd, 0, 0, PM_REMOVE)) {
-		if (!IsDialogMessage (infoboxhwnd, &msg)) {
+	while (PeekMessage (&msg, cdstate.hwnd, 0, 0, PM_REMOVE)) {
+		if (!IsDialogMessage (cdstate.hwnd, &msg)) {
 			TranslateMessage (&msg);
 			DispatchMessage (&msg);
 		}
 	}
-	return infoboxdialogstate;
+	return cdstate.active;
 }
 
-static int scan_rom_2 (struct zfile *f, void *vrsd)
+static bool scan_rom_result(void *user, romscan_event event, const TCHAR *path, struct romdata *rd)
 {
-	struct romscandata *rsd = (struct romscandata*)vrsd;
-	const TCHAR *path = zfile_getname(f);
-	const TCHAR *romkey = _T("rom.key");
-	struct romdata *rd;
-
-	scan_rom_hook (NULL, 0);
-	if (!isromext (path, true))
-		return 0;
-	rd = scan_single_rom_2 (f);
-	if (rd) {
-		TCHAR name[MAX_DPATH];
-		getromname (rd, name);
-		scan_rom_hook (name, 3);
-		addrom (rsd->fkey, rd, path);
-		if (rd->type & ROMTYPE_KEY)
-			addkeyfile (path);
-		rsd->got = 1;
-	} else if (_tcslen (path) > _tcslen (romkey) && !_tcsicmp (path + _tcslen (path) - _tcslen (romkey), romkey)) {
-		addkeyfile (path);
-	}
-	return 0;
-}
-
-static int scan_rom (const TCHAR *path, UAEREG *fkey, bool deepscan)
-{
-	struct romscandata rsd = { fkey, 0 };
-	struct romdata *rd;
-	int cnt = 0;
-
-	if (!isromext (path, deepscan)) {
-		//write_log("ROMSCAN: skipping file '%s', unknown extension\n", path);
-		return 0;
-	}
-	scan_rom_hook (path, 2);
-	for (;;) {
-		TCHAR tmp[MAX_DPATH];
-		_tcscpy (tmp, path);
-		rd = scan_arcadia_rom (tmp, cnt++);
-		if (rd) {
-			if (!addrom (fkey, rd, tmp))
-				return 1;
-			continue;
+	struct romscandata *rsd = (struct romscandata*)user;
+	switch (event)
+	{
+	case ROMSCAN_FILE:
+		scan_rom_hook(path, 2);
+		break;
+	case ROMSCAN_MEMBER:
+		scan_rom_hook(NULL, 0);
+		break;
+	case ROMSCAN_ARCADIA:
+		if (!addrom(rsd->fkey, rd, path)) {
+			rsd->got = 1;
+			return false;
+		}
+		break;
+	case ROMSCAN_ROM:
+		{
+			TCHAR name[MAX_DPATH];
+			getromname(rd, name);
+			scan_rom_hook(name, 3);
+			addrom(rsd->fkey, rd, path);
+			rsd->got = 1;
 		}
 		break;
 	}
-	zfile_zopen (path, scan_rom_2, (void*)&rsd);
+	return true;
+}
+
+static int scan_rom(const TCHAR *path, UAEREG *fkey, bool deepscan)
+{
+	struct romscandata rsd = { fkey, 0 };
+	romscan_file(path, deepscan, scan_rom_result, &rsd);
 	return rsd.got;
 }
 
@@ -1869,7 +1826,7 @@ static int listrom (const int *roms)
 	i = 0;
 	while (roms[i] >= 0) {
 		struct romdata *rd = getromdatabyid (roms[i]);
-		if (rd && romlist_get (rd))
+		if (rd && rd->crc32 != 0xffffffff && romlist_get(rd))
 			return 1;
 		i++;
 	}
@@ -1892,12 +1849,12 @@ static void show_rom_list (void)
 		59, 71, 61, -1, -1, // A3000
 		16, 46, 31, 13, 12, -1, -1, // A4000
 		17, -1, -1, // A4000T
-		18, -1, 19, -1, -1, // CD32
+		18, 64, -1, 19, 64, -1, -1, // CD32
 		20, 21, 22, -1, 6, 32, -1, -1, // CDTV
 		9, 10, -1, 107, 108, -1, -1, // CDTV-CR
 		49, 50, 75, 51, 76, 77, -1, 5, 4, -1, -2, // ARCADIA
 
-		18, -1, 19, -1, 74, 23, -1, -1,  // CD32 FMV
+		18, 64, -1, 19, 64, -1, 74, 23, -1, -1,  // CD32 FMV
 
 		69, 67, 70, 115, -1, -1, // nordic power
 		65, 68, -1, -1, // x-power
@@ -2028,14 +1985,51 @@ static int scan_roms_3 (UAEREG *fkey, TCHAR **paths, const TCHAR *path)
 
 extern int get_rom_path (TCHAR *out, pathtype mode);
 
+struct romscan_paths_data {
+	UAEREG *fkey;
+	TCHAR **paths;
+	int count;
+	int result;
+};
+
+static bool scan_rom_pass(void *user)
+{
+	struct romscan_paths_data *data = (struct romscan_paths_data*)user;
+	if (!scan_rom_hook(NULL, 0)) {
+		return false;
+	}
+	TCHAR path[MAX_DPATH];
+	fetch_path(_T("KickstartPath"), path, sizeof path / sizeof(TCHAR));
+	data->count += scan_roms_3(data->fkey, data->paths, path);
+	static pathtype pt[] = { PATH_TYPE_DEFAULT, PATH_TYPE_WINUAE, PATH_TYPE_NEWWINUAE, PATH_TYPE_NEWAF, PATH_TYPE_AMIGAFOREVERDATA, PATH_TYPE_END };
+	for (int i = 0; pt[i] != PATH_TYPE_END; i++) {
+		data->result = get_rom_path(path, pt[i]);
+		if (data->result < 0) {
+			break;
+		}
+		data->count += scan_roms_3(data->fkey, data->paths, path);
+	}
+	return true;
+}
+
+static void restart_rom_scan(void *user)
+{
+	struct romscan_paths_data *data = (struct romscan_paths_data*)user;
+	write_log(_T("ROM scan: more keys found, restarting..\n"));
+	for (int i = 0; i < MAX_ROM_PATHS; i++) {
+		xfree(data->paths[i]);
+		data->paths[i] = NULL;
+	}
+}
+
 int scan_roms (HWND hDlg, int show)
 {
-	TCHAR path[MAX_DPATH];
 	static int recursive;
-	int id, i, ret, keys, cnt;
+	int id, i, ret, cnt;
 	UAEREG *fkey, *fkey2;
 	TCHAR *paths[MAX_ROM_PATHS];
 	MSG msg;
+	HWND hwnd = NULL;
 
 	if (recursive)
 		return 0;
@@ -2043,46 +2037,30 @@ int scan_roms (HWND hDlg, int show)
 
 	ret = 0;
 
+	SAVECDS;
+
 	regdeletetree (NULL, _T("DetectedROMs"));
 	fkey = regcreatetree (NULL, _T("DetectedROMs"));
 	if (fkey == NULL)
 		goto end;
 
-	infoboxdialogstate = true;
-	infoboxhwnd = NULL;
+	InitializeDarkMode();
+
 	if (!rp_isactive ()) {
-		HWND hwnd = CustomCreateDialog(IDD_INFOBOX, hDlg, InfoBoxDialogProc);
+		hwnd = CustomCreateDialog(IDD_INFOBOX, hDlg, InfoBoxDialogProc, &cdstate);
 		if (!hwnd)
 			goto end;
-		infoboxhwnd = hwnd;
 	}
 
 	cnt = 0;
 	for (i = 0; i < MAX_ROM_PATHS; i++)
 		paths[i] = NULL;
 	scan_rom_hook (NULL, 0);
-	while (scan_rom_hook (NULL, 0)) {
-		keys = get_keyring ();
-		fetch_path (_T("KickstartPath"), path, sizeof path / sizeof (TCHAR));
-		cnt += scan_roms_3 (fkey, paths, path);
-		if (1) {
-			static pathtype pt[] = { PATH_TYPE_DEFAULT, PATH_TYPE_WINUAE, PATH_TYPE_NEWWINUAE, PATH_TYPE_NEWAF, PATH_TYPE_AMIGAFOREVERDATA, PATH_TYPE_END };
-			for (i = 0; pt[i] != PATH_TYPE_END; i++) {
-				ret = get_rom_path (path, pt[i]);
-				if (ret < 0)
-					break;
-				cnt += scan_roms_3 (fkey, paths, path);
-			}
-			if (get_keyring() > keys) { /* more keys detected in previous scan? */
-				write_log (_T("ROM scan: more keys found, restarting..\n"));
-				for (i = 0; i < MAX_ROM_PATHS; i++) {
-					xfree (paths[i]);
-					paths[i] = NULL;
-				}
-				continue;
-			}
-		}
-		break;
+	{
+		struct romscan_paths_data data = { fkey, paths, 0, 0 };
+		romscan_with_keyring(scan_rom_pass, restart_rom_scan, &data, -1);
+		cnt = data.count;
+		ret = data.result;
 	}
 	if (cnt == 0)
 		scan_roms_3 (fkey, paths, workprefs.path_rom.path[0]);
@@ -2093,28 +2071,30 @@ int scan_roms (HWND hDlg, int show)
 	fkey2 = regcreatetree (NULL, _T("DetectedROMS"));
 	if (fkey2) {
 		id = 1;
-		for (;;) {
+		while (id < MAX_ROMMGR_ROMS) {
 			struct romdata *rd = getromdatabyid (id);
-			if (!rd)
-				break;
-			if (rd->crc32 == 0xffffffff)
-				addrom (fkey, rd, NULL);
+			if (rd) {
+				if (rd->crc32 == 0xffffffff) {
+					addrom (fkey, rd, NULL);
+				}
+			}
 			id++;
 		}
 		regclosetree (fkey2);
 	}
 
 end:
-	if (infoboxhwnd) {
-		HWND hwnd = infoboxhwnd;
-		infoboxhwnd = NULL;
+	if (hwnd) {
 		DestroyWindow (hwnd);
 		while (PeekMessage (&msg, 0, 0, 0, PM_REMOVE)) {
 			TranslateMessage (&msg);
 			DispatchMessage (&msg);
 		}
 	}
-	read_rom_list ();
+
+	RESTORECDS;
+
+	read_rom_list(false);
 	if (show)
 		show_rom_list ();
 
@@ -2134,7 +2114,7 @@ static void box_art_check(struct uae_prefs *p, const TCHAR *config)
 }
 
 struct ConfigStruct {
-	TCHAR Name[MAX_DPATH];
+	TCHAR Name[MAX_PATH];
 	TCHAR Path[MAX_DPATH];
 	TCHAR Fullpath[MAX_DPATH];
 	TCHAR HostLink[MAX_DPATH];
@@ -2146,6 +2126,7 @@ struct ConfigStruct {
 	int Type, Directory;
 	struct ConfigStruct *Parent, *Child;
 	int host, hardware;
+	bool expanded;
 	HTREEITEM item;
 	FILETIME t;
 };
@@ -2223,6 +2204,9 @@ int target_cfgfile_load (struct uae_prefs *p, const TCHAR *filename, int type, i
 	TCHAR tmp1[MAX_DPATH], tmp2[MAX_DPATH];
 	TCHAR fname[MAX_DPATH], cname[MAX_DPATH];
 
+	if (isdefault) {
+		path_statefile[0] = 0;
+	}
 	error_log(NULL);
 	_tcscpy (fname, filename);
 	cname[0] = 0;
@@ -2233,6 +2217,7 @@ int target_cfgfile_load (struct uae_prefs *p, const TCHAR *filename, int type, i
 		else
 			_tcscpy (fname, filename);
 	}
+	target_setdefaultstatefilename(filename);
 
 	if (!isdefault)
 		qs_override = 1;
@@ -2293,7 +2278,7 @@ int target_cfgfile_load (struct uae_prefs *p, const TCHAR *filename, int type, i
 }
 
 static int gui_width, gui_height;
-int gui_fullscreen;
+int gui_fullscreen, gui_darkmode;
 static RECT gui_fullscreen_rect;
 static bool gui_resize_enabled = true;
 static bool gui_resize_allowed = true;
@@ -2315,6 +2300,10 @@ static void m(int monid)
 
 static void flipgui(int opengui)
 {
+	if (isfullscreen() > 0) {
+		reset_drawing();
+	}
+	end_draw_denise();
 	D3D_guimode(0, opengui);
 	if (full_property_sheet)
 		return;
@@ -2348,9 +2337,10 @@ void gui_display (int shortcut)
 	flipgui(1);
 
 	if (setpaused (7)) {
-		inputdevice_unacquire ();
+		inputdevice_unacquire();
+		rawinput_release();
 		wait_keyrelease();
-		clearallkeys ();
+		clearallkeys();
 		setmouseactive(0, 0);
 	}
 
@@ -2400,18 +2390,19 @@ void gui_display (int shortcut)
 		}
 	}
 	mon->manual_painting_needed--; /* So that WM_PAINT doesn't need to use custom refreshing */
-	reset_sound ();
-	inputdevice_copyconfig (&changed_prefs, &currprefs);
-	inputdevice_config_change_test ();
-	clearallkeys ();
+	reset_sound();
+	inputdevice_copyconfig(&changed_prefs, &currprefs);
+	inputdevice_config_change_test();
+	clearallkeys();
 	flipgui(0);
 	if (resumepaused (7)) {
-		inputdevice_acquire (TRUE);
+		inputdevice_acquire(TRUE);
 		setmouseactive(0, 1);
 	}
-	fpscounter_reset ();
-	screenshot_free ();
-	write_disk_history ();
+	rawinput_alloc();
+	fpscounter_reset();
+	screenshot_free();
+	write_disk_history();
 	gui_active--;
 	here--;
 }
@@ -2529,50 +2520,48 @@ static UINT_PTR CALLBACK ofnhook (HWND hDlg, UINT message, WPARAM wParam, LPARAM
 
 static void eject_cd (void)
 {
-	workprefs.cdslots[0].name[0] = 0;
+	workprefs.cdslots[harddisk_dlg_cd_num].name[0] = 0;
 	if (full_property_sheet)
-		workprefs.cdslots[0].type = SCSI_UNIT_DEFAULT;
+		workprefs.cdslots[harddisk_dlg_cd_num].type = SCSI_UNIT_DEFAULT;
 	quickstart_cddrive[0] = 0;
-	workprefs.cdslots[0].inuse = false;
+	workprefs.cdslots[harddisk_dlg_cd_num].inuse = false;
 	if (full_property_sheet) {
 		quickstart_cdtype = 0;
 	} else {
 		if (quickstart_cdtype > 0) {
 			quickstart_cdtype = 1;
-			workprefs.cdslots[0].inuse = true;
+			workprefs.cdslots[harddisk_dlg_cd_num].inuse = true;
 		}
 	}
 }
 
 void gui_infotextbox(HWND hDlg, const TCHAR *text)
 {
-	stringboxdialogactive = 1;
-	HWND hwnd = CustomCreateDialog (IDD_DISKINFO, hDlg ? hDlg : hGUIWnd, StringBoxDialogProc);
-	if (hwnd == NULL)
-		return;
-
-	HFONT font = CreateFont (getscaledfontsize(-1), 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, _T("Lucida Console"));
-	if (font)
-		SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETFONT, WPARAM(font), FALSE);
-	SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETTEXT, 0, (LPARAM)text);
-	while (stringboxdialogactive == 1) {
-		MSG msg;
-		int ret;
-		WaitMessage ();
-		while ((ret = GetMessage (&msg, NULL, 0, 0))) {
-			if (ret == -1)
-				break;
-			if (!IsWindow (hwnd) || !IsDialogMessage (hwnd, &msg)) {
-				TranslateMessage (&msg);
-				DispatchMessage (&msg);
+	SAVECDS;
+	HWND hwnd = CustomCreateDialog(IDD_DISKINFO, hDlg ? hDlg : hGUIWnd, StringBoxDialogProc, &cdstate);
+	if (hwnd != NULL) {
+		HFONT font = CreateFont (getscaledfontsize(-1, hDlg), 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, _T("Lucida Console"));
+		if (font)
+			SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETFONT, WPARAM(font), FALSE);
+		SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETTEXT, 0, (LPARAM)text);
+		while (cdstate.active) {
+			MSG msg;
+			int ret;
+			WaitMessage();
+			while ((ret = GetMessage(&msg, NULL, 0, 0))) {
+				if (ret == -1)
+					break;
+				if (!IsWindow(hwnd) || !IsDialogMessage(hwnd, &msg)) {
+					TranslateMessage(&msg);
+					DispatchMessage(&msg);
+				}
 			}
 		}
-		if (stringboxdialogactive == -1)
-			break;
+		if (font) {
+			DeleteObject(font);
+		}
 	}
-	if (font) {
-		DeleteObject(font);
-	}
+	RESTORECDS;
 }
 
 static void infofloppy (HWND hDlg, int n)
@@ -2642,31 +2631,31 @@ static void infofloppy (HWND hDlg, int n)
 		_tcscat (text, _T("\r\n"));
 	}
 
-	stringboxdialogactive = 1;
-	HWND hwnd = CustomCreateDialog (IDD_DISKINFO, hDlg, StringBoxDialogProc);
-	if (hwnd == NULL)
-		return;
-
-	HFONT font = CreateFont (getscaledfontsize(-1), 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, _T("Lucida Console"));
-	if (font)
-		SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETFONT, WPARAM(font), FALSE);
-	SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETTEXT, 0, (LPARAM)text);
-	while (stringboxdialogactive == 1) {
-		MSG msg;
-		int ret;
-		WaitMessage ();
-		while ((ret = GetMessage (&msg, NULL, 0, 0))) {
-			if (ret == -1)
-				break;
-			if (!IsWindow (hwnd) || !IsDialogMessage (hwnd, &msg)) {
-				TranslateMessage (&msg);
-				DispatchMessage (&msg);
+	SAVECDS;
+	HWND hwnd = CustomCreateDialog(IDD_DISKINFO, hDlg, StringBoxDialogProc, &cdstate);
+	if (hwnd != NULL) {
+		HFONT font = CreateFont (getscaledfontsize(-1, hDlg), 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, _T("Lucida Console"));
+		if (font)
+			SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETFONT, WPARAM(font), FALSE);
+		SendMessage (GetDlgItem (hwnd, IDC_DISKINFOBOX), WM_SETTEXT, 0, (LPARAM)text);
+		while (cdstate.active) {
+			MSG msg;
+			int ret;
+			WaitMessage ();
+			while ((ret = GetMessage (&msg, NULL, 0, 0))) {
+				if (ret == -1)
+					break;
+				if (!IsWindow (hwnd) || !IsDialogMessage (hwnd, &msg)) {
+					TranslateMessage (&msg);
+					DispatchMessage (&msg);
+				}
 			}
 		}
-		if (stringboxdialogactive == -1)
-			break;
+		if (font) {
+			DeleteObject(font);
+		}
 	}
-	DeleteObject (font);
+	RESTORECDS;
 }
 
 static void ejectfloppy (int n)
@@ -2678,19 +2667,25 @@ static void ejectfloppy (int n)
 		// no disk in drive when GUI was entered
 		// make sure possibly disks inserted after GUI was entered
 		// are removed.
-		if (changed_prefs.floppyslots[n].df[0] == 0)
+		if (changed_prefs.floppyslots[n].df[0] == 0) {
 			disk_insert(n, _T(""));
+		} else {
+			disk_eject(n);
+		}
 	}
 }
 
 static void selectcd (struct uae_prefs *prefs, HWND hDlg, int num, int id, const TCHAR *full_path)
 {
 	SetDlgItemText (hDlg, id, full_path);
-	if (quickstart_cddrive[0])
+	if (quickstart_cddrive[harddisk_dlg_cd_num])
 		eject_cd ();
-	_tcscpy (prefs->cdslots[0].name, full_path);
-	fullpath (prefs->cdslots[0].name, sizeof prefs->cdslots[0].name / sizeof (TCHAR));
-	DISK_history_add (prefs->cdslots[0].name, -1, HISTORY_CD, 0);
+	_tcscpy (prefs->cdslots[harddisk_dlg_cd_num].name, full_path);
+	if (full_property_sheet && workprefs.cdslots[harddisk_dlg_cd_num].type == SCSI_UNIT_DISABLED) {
+		workprefs.cdslots[harddisk_dlg_cd_num].type = SCSI_UNIT_DEFAULT;
+	}
+	fullpath (prefs->cdslots[harddisk_dlg_cd_num].name, sizeof prefs->cdslots[harddisk_dlg_cd_num].name / sizeof (TCHAR));
+	DISK_history_add (prefs->cdslots[harddisk_dlg_cd_num].name, -1, HISTORY_CD, 0);
 }
 
 static void selectdisk (struct uae_prefs *prefs, HWND hDlg, int num, int id, const TCHAR *full_path)
@@ -2796,6 +2791,9 @@ int DiskSelection_2 (HWND hDlg, WPARAM wParam, int flag, struct uae_prefs *prefs
 	TCHAR szFormat[MAX_DPATH];
 	TCHAR szFilter[MAX_DPATH] = { 0 };
 
+	// If control is pressed, override Paths panel path selection.
+	bool qualpress = GetAsyncKeyState(VK_CONTROL) < 0;
+
 	memset (&openFileName, 0, sizeof (OPENFILENAME));
 
 	if (path_out && path_out[0]) {
@@ -2822,15 +2820,23 @@ int DiskSelection_2 (HWND hDlg, WPARAM wParam, int flag, struct uae_prefs *prefs
 			break;
 		case 6:
 		case 7:
-			getfilter (flag, _T("KickstartPath"), previousfilter, filtername);
-			fetch_path (_T("KickstartPath"), init_path, sizeof (init_path) / sizeof (TCHAR));
+			getfilter(flag, _T("KickstartPath"), previousfilter, filtername);
+			if (qualpress) {
+				fetch_path(_T("romPath"), init_path, sizeof(init_path) / sizeof(TCHAR));
+			} else {
+				fetch_path(_T("KickstartPath"), init_path, sizeof (init_path) / sizeof (TCHAR));
+			}
 			guid = &diskselectionguids[2];
 			break;
 		case 4:
 		case 5:
 		case 8:
-			getfilter (flag, _T("ConfigurationPath"), previousfilter, filtername);
-			fetch_path (_T("ConfigurationPath"), init_path, sizeof (init_path) / sizeof (TCHAR));
+			getfilter(flag, _T("ConfigurationPath"), previousfilter, filtername);
+			if (qualpress) {
+				fetch_path(_T("configPath"), init_path, sizeof(init_path) / sizeof(TCHAR));
+			} else {
+				fetch_path (_T("ConfigurationPath"), init_path, sizeof (init_path) / sizeof (TCHAR));
+			}
 			guid = &diskselectionguids[3];
 			break;
 		case 9:
@@ -2841,21 +2847,23 @@ int DiskSelection_2 (HWND hDlg, WPARAM wParam, int flag, struct uae_prefs *prefs
 					_tcscpy (init_path, savestate_fname);
 					for (;;) {
 						TCHAR *p;
-						if (my_existsdir (init_path)) {
+						if (my_existsdir(init_path)) {
 							ok = 1;
 							break;
 						}
-						p = _tcsrchr (init_path, '\\');
+						p = _tcsrchr(init_path, '\\');
 						if (!p)
-							p = _tcsrchr (init_path, '/');
+							p = _tcsrchr(init_path, '/');
 						if (!p)
 							break;
 						*p = 0;
 					}
 				}
-				if (!ok) {
-					getfilter (flag, _T("StatefilePath"), previousfilter, filtername);
-					fetch_path (_T("StatefilePath"), init_path, sizeof (init_path) / sizeof (TCHAR));
+				getfilter(flag, _T("StatefilePath"), previousfilter, filtername);
+				if (qualpress) {
+					fetch_path(_T("statePath"), init_path, sizeof (init_path) / sizeof (TCHAR));
+				} else if (!ok) {
+					fetch_path(_T("StatefilePath"), init_path, sizeof(init_path) / sizeof(TCHAR));
 				}
 				guid = &diskselectionguids[4];
 			}
@@ -2863,7 +2871,11 @@ int DiskSelection_2 (HWND hDlg, WPARAM wParam, int flag, struct uae_prefs *prefs
 		case 11:
 		case 19:
 			getfilter(flag, _T("NVRAMPath"), previousfilter, filtername);
-			fetch_path(_T("NVRAMPath"), init_path, sizeof(init_path) / sizeof(TCHAR));
+			if (qualpress) {
+				fetch_path(_T("nvrPath"), init_path, sizeof(init_path) / sizeof(TCHAR));
+			} else {
+				fetch_path(_T("NVRAMPath"), init_path, sizeof(init_path) / sizeof(TCHAR));
+			}
 			guid = &diskselectionguids[10];
 			break;
 		case 15:
@@ -3240,7 +3252,7 @@ int DiskSelection_2 (HWND hDlg, WPARAM wParam, int flag, struct uae_prefs *prefs
 			_tcscpy (workprefs.rtcfile, full_path);
 			fullpath(workprefs.rtcfile, MAX_DPATH);
 			break;
-		case IDC_CARTFILE:
+		case IDC_CUSTOMCARTFILE:
 			_tcscpy (workprefs.cartfile, full_path);
 			fullpath (workprefs.cartfile, MAX_DPATH);
 			break;
@@ -3279,10 +3291,42 @@ int DiskSelection_2 (HWND hDlg, WPARAM wParam, int flag, struct uae_prefs *prefs
 					setdpath (_T("FloppyPath"), openFileName.lpstrFile);
 				}
 			} else if (flag == 2 || flag == 3 || flag == 23) {
-				amiga_path = _tcsstr (openFileName.lpstrFile, openFileName.lpstrFileTitle);
+				amiga_path = _tcsstr(openFileName.lpstrFile, openFileName.lpstrFileTitle);
 				if (amiga_path && amiga_path != openFileName.lpstrFile) {
 					*amiga_path = 0;
-					setdpath (_T("hdfPath"), openFileName.lpstrFile);
+					setdpath(_T("hdfPath"), openFileName.lpstrFile);
+				}
+			} else if (flag == 4 || flag == 5 || flag == 8) {
+				if (qualpress) {
+					amiga_path = _tcsstr(openFileName.lpstrFile, openFileName.lpstrFileTitle);
+					if (amiga_path && amiga_path != openFileName.lpstrFile) {
+						*amiga_path = 0;
+						setdpath(_T("configPath"), openFileName.lpstrFile);
+					}
+				}
+			} else if (flag == 6 || flag == 7) {
+				if (qualpress) {
+					amiga_path = _tcsstr(openFileName.lpstrFile, openFileName.lpstrFileTitle);
+					if (amiga_path && amiga_path != openFileName.lpstrFile) {
+						*amiga_path = 0;
+						setdpath(_T("romPath"), openFileName.lpstrFile);
+					}
+				}
+			} else if (flag == 9|| flag == 10) {
+				if (qualpress) {
+					amiga_path = _tcsstr(openFileName.lpstrFile, openFileName.lpstrFileTitle);
+					if (amiga_path && amiga_path != openFileName.lpstrFile) {
+						*amiga_path = 0;
+						setdpath(_T("statePath"), openFileName.lpstrFile);
+					}
+				}
+			} else if (flag == 11 || flag == 19) {
+				if (qualpress) {
+					amiga_path = _tcsstr(openFileName.lpstrFile, openFileName.lpstrFileTitle);
+					if (amiga_path && amiga_path != openFileName.lpstrFile) {
+						*amiga_path = 0;
+						setdpath(_T("nvrPath"), openFileName.lpstrFile);
+					}
 				}
 			} else if (flag == 17) {
 				amiga_path = _tcsstr (openFileName.lpstrFile, openFileName.lpstrFileTitle);
@@ -3923,6 +3967,10 @@ static void writeconfigcache (const TCHAR *path)
 	getconfigcache (cachepath, path);
 	bool hidden = my_isfilehidden (cachepath);
 	my_setfilehidden (cachepath, false);
+	if (!configstoresize) {
+		_wunlink(cachepath);
+		return;
+	}
 	zcache = _tfopen (cachepath, _T("w, ccs=UTF-8"));
 	if (!zcache)
 		return;
@@ -4098,7 +4146,7 @@ static struct ConfigStruct *CreateConfigStore (struct ConfigStruct *oldconfig, i
 static TCHAR *HandleConfiguration (HWND hDlg, int flag, struct ConfigStruct *config, TCHAR *newpath)
 {
 	TCHAR name[MAX_DPATH], desc[MAX_DPATH];
-	TCHAR path[MAX_DPATH];
+	TCHAR path[MAX_DPATH], oldcn[MAX_DPATH];
 	static TCHAR full_path[MAX_DPATH];
 	int ok = 1;
 	bool absolutepath = false;
@@ -4106,6 +4154,7 @@ static TCHAR *HandleConfiguration (HWND hDlg, int flag, struct ConfigStruct *con
 	full_path[0] = 0;
 	name[0] = 0;
 	desc[0] = 0;
+	_tcscpy(oldcn, config_filename);
 	config_pathfilename[0] = 0;
 	GetDlgItemText (hDlg, IDC_EDITNAME, name, MAX_DPATH);
 	if ((name[0] == '\\' && name[1] == '\\') || (_istalpha(name[0]) && name[1] == ':'))
@@ -4174,7 +4223,24 @@ static TCHAR *HandleConfiguration (HWND hDlg, int flag, struct ConfigStruct *con
 			TCHAR szMessage[MAX_DPATH];
 			WIN32GUI_LoadUIString (IDS_MUSTSELECTCONFIG, szMessage, MAX_DPATH);
 			pre_gui_message (szMessage);
-		} else {
+			ok = 0;
+		}
+		if (ok && !zfile_exists(path)) {
+			TCHAR fname[MAX_DPATH];
+			fetch_configurationpath(fname, sizeof(fname) / sizeof(TCHAR));
+			if (_tcsncmp(fname, path, _tcslen(fname)))
+				_tcscat(fname, path);
+			else
+				_tcscpy(fname, path);
+			if (!zfile_exists(fname)) {
+				TCHAR szMessage[MAX_DPATH];
+				WIN32GUI_LoadUIString(IDS_COULDNOTLOADCONFIG, szMessage, MAX_DPATH);
+				pre_gui_message(szMessage);
+				_tcscpy(config_filename, oldcn);
+				ok = 0;
+			}
+		}
+		if (ok) {
 			if (target_cfgfile_load (&workprefs, path, configtypepanel, 0) == 0) {
 				TCHAR szMessage[MAX_DPATH];
 				WIN32GUI_LoadUIString (IDS_COULDNOTLOADCONFIG, szMessage, MAX_DPATH);
@@ -4263,7 +4329,7 @@ static TCHAR *HandleConfiguration (HWND hDlg, int flag, struct ConfigStruct *con
 		break;
 	}
 
-	setguititle (NULL);
+	setguititle(NULL);
 	return ok ? full_path : NULL;
 }
 
@@ -4335,13 +4401,15 @@ struct remapcustoms_s
 };
 static struct remapcustoms_s remapcustoms[] =
 {
-	{ 0, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE,
+	{ 0, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE | IDEV_MAPPED_INVERT,
 	NULL },
-	{ IDEV_MAPPED_AUTOFIRE_SET, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE,
+	{ IDEV_MAPPED_AUTOFIRE_SET, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE | IDEV_MAPPED_INVERT,
 	NULL },
-	{ IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE,
+	{ IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE | IDEV_MAPPED_INVERT,
 	NULL },
-	{ IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_INVERTTOGGLE, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE,
+	{ IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_INVERTTOGGLE, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE | IDEV_MAPPED_INVERT,
+	NULL },
+	{ IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_INVERT | IDEV_MAPPED_TOGGLE, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE | IDEV_MAPPED_INVERT,
 	NULL },
 	{ NULL }
 };
@@ -4477,7 +4545,7 @@ static void update_listview_input (HWND hDlg)
 	}
 }
 
-static int inputmap_port = -1, inputmap_port_remap = -1;
+static int inputmap_port = -1, inputmap_port_remap = -1, inputmap_port_sub = 0;
 static int inputmap_groupindex[MAX_COMPA_INPUTLIST + 1];
 static int inputmap_handle (HWND list, int currentdevnum, int currentwidgetnum,
 	int *inputmap_portp, int *inputmap_indexp,
@@ -4581,6 +4649,8 @@ static int inputmap_handle (HWND list, int currentdevnum, int currentwidgetnum,
 													_tcscat(target, remapcustoms[2].name);
 												else if (flags & IDEV_MAPPED_INVERTTOGGLE)
 													_tcscat(target, remapcustoms[3].name);
+												else if (flags & IDEV_MAPPED_INVERT)
+													_tcscat(target, remapcustoms[4].name);
 												else
 													_tcscat(target, remapcustoms[1].name);
 												_tcscat(target, _T("]"));
@@ -4654,7 +4724,7 @@ static int clicked_entry = -1;
 #define MISC1_COLUMNS 1
 #define MAX_COLUMN_HEADING_WIDTH 20
 #define CD_COLUMNS 3
-#define BOARD_COLUMNS 5
+#define BOARD_COLUMNS 6
 
 #define LV_LOADSAVE 1
 #define LV_HARDDISK 2
@@ -4718,6 +4788,9 @@ static const struct miscentry misclist[] = {
 	{ 0, 0, _T("Debug memory space"), &workprefs.debug_mem },
 	{ 0, 1, _T("Force hard reset if CPU halted"), &workprefs.crash_auto_reset },
 	{ 0, 0, _T("A600/A1200/A4000 IDE scsi.device disable"), &workprefs.scsidevicedisable },
+	{ 0, 1, _T("Warp mode reset"), &workprefs.turbo_boot },
+	{ 0, 1, _T("GUI game pad control"), &workprefs.win32_gui_control },
+	{ 0, 1, _T("Default on screen keyboard (Pad button 4)"), &workprefs.input_default_onscreen_keyboard },
 	{ 0, 0, NULL }
 };
 
@@ -4733,6 +4806,9 @@ static void harddisktype (TCHAR *s, struct uaedev_config_info *ci)
 		break;
 		case UAEDEV_HDF:
 		_tcscpy (s, _T("HDF"));
+		break;
+		case UAEDEV_NET:
+		_tcscpy (s, _T("NET"));
 		break;
 		default:
 		_tcscpy (s, _T("n/a"));
@@ -4999,11 +5075,12 @@ static void InitializeListView (HWND hDlg)
 		listview_id = IDC_BOARDLIST;
 		listview_num_columns = BOARD_COLUMNS;;
 		lv_type = LV_BOARD;
-		_tcscpy(column_heading[0], _T("Type"));
-		_tcscpy(column_heading[1], _T("Name"));
-		_tcscpy(column_heading[2], _T("Start"));
-		_tcscpy(column_heading[3], _T("Size"));
-		_tcscpy(column_heading[4], _T("ID"));
+		WIN32GUI_LoadUIString(IDS_BOARDTYPE, column_heading[0], MAX_COLUMN_HEADING_WIDTH);
+		WIN32GUI_LoadUIString(IDS_BOARDNAME, column_heading[1], MAX_COLUMN_HEADING_WIDTH);
+		WIN32GUI_LoadUIString(IDS_BOARDSTART, column_heading[2], MAX_COLUMN_HEADING_WIDTH);
+		WIN32GUI_LoadUIString(IDS_BOARDEND, column_heading[3], MAX_COLUMN_HEADING_WIDTH);
+		WIN32GUI_LoadUIString(IDS_BOARDSIZE, column_heading[4], MAX_COLUMN_HEADING_WIDTH);
+		WIN32GUI_LoadUIString(IDS_BOARDID, column_heading[5], MAX_COLUMN_HEADING_WIDTH);
 
 	} else if (hDlg == pages[HARDDISK_ID]) {
 
@@ -5027,8 +5104,8 @@ static void InitializeListView (HWND hDlg)
 		WIN32GUI_LoadUIString (IDS_INPUTHOSTWIDGET, column_heading[0], MAX_COLUMN_HEADING_WIDTH);
 		WIN32GUI_LoadUIString (IDS_INPUTAMIGAEVENT, column_heading[1], MAX_COLUMN_HEADING_WIDTH);
 		WIN32GUI_LoadUIString (IDS_INPUTAUTOFIRE, column_heading[2], MAX_COLUMN_HEADING_WIDTH);
-		WIN32GUI_LoadUIString (IDS_INPUTTOGGLE, column_heading[3], MAX_COLUMN_HEADING_WIDTH);
-		_tcscpy (column_heading[4], _T("Invert"));
+		WIN32GUI_LoadUIString(IDS_INPUTTOGGLE, column_heading[3], MAX_COLUMN_HEADING_WIDTH);
+		WIN32GUI_LoadUIString(IDS_INPUTINVERT, column_heading[4], MAX_COLUMN_HEADING_WIDTH);
 		WIN32GUI_LoadUIString (IDS_INPUTQUALIFIER, column_heading[5], MAX_COLUMN_HEADING_WIDTH);
 		_tcscpy (column_heading[6], _T("#"));
 
@@ -5044,7 +5121,7 @@ static void InitializeListView (HWND hDlg)
 		listview_id = IDC_ASSOCIATELIST;
 		listview_num_columns = MISC2_COLUMNS;
 		lv_type = LV_MISC2;
-		_tcscpy (column_heading[0], _T("Extension"));
+		WIN32GUI_LoadUIString(IDS_ASSOCIATEEXTENSION, column_heading[0], MAX_COLUMN_HEADING_WIDTH);
 		_tcscpy (column_heading[1], _T(""));
 
 	} else if (hDlg == pages[MISC1_ID]) {
@@ -5076,6 +5153,7 @@ static void InitializeListView (HWND hDlg)
 	}
 
 	list = GetDlgItem(hDlg, listview_id);
+	SubclassListViewControl(list);
 	listview_type = lv_type;
 	listview_columns = listview_num_columns;
 
@@ -5110,17 +5188,25 @@ static void InitializeListView (HWND hDlg)
 
 	if (lv_type == LV_BOARD) {
 
+		listview_column_width[0] = MulDiv(40, dpi, 72);
 		listview_column_width[1] = MulDiv(200, dpi, 72);
 		listview_column_width[2] = MulDiv(90, dpi, 72);
 		listview_column_width[3] = MulDiv(90, dpi, 72);
 		listview_column_width[4] = MulDiv(90, dpi, 72);
+		listview_column_width[5] = MulDiv(90, dpi, 72);
 		i = 0;
 		if (full_property_sheet)
 			expansion_generate_autoconfig_info(&workprefs);
 		uaecptr highest_expamem = 0;
+		uaecptr addr = 0;
 		for (;;) {
 			TCHAR tmp[200];
-			struct autoconfig_info *aci = expansion_get_autoconfig_data(full_property_sheet ? &workprefs : &currprefs, i);
+			struct autoconfig_info *aci = NULL;
+			if (full_property_sheet) {
+				aci = expansion_get_autoconfig_data(&workprefs, i);
+			} else {
+				aci = expansion_get_bank_data(&currprefs, &addr);
+			}
 			if (aci) {
 				if (aci->zorro == 3 && aci->size != 0 && aci->start + aci->size > highest_expamem)
 					highest_expamem = aci->start + aci->size;
@@ -5139,7 +5225,7 @@ static void InitializeListView (HWND hDlg)
 				if (expansion_can_move(&workprefs, i))
 					lvstruct.lParam |= 1;
 				// outside or crosses 2G "border"
-				if (aci->zorro == 3 && aci->start + aci->size > 0x80000000 || aci->start + aci->size < aci->start)
+				if (aci->zorro == 3 && (aci->start + aci->size > 0x80000000 || aci->start + aci->size < aci->start))
 					lvstruct.lParam |= 2;
 				// outside or crosses 4G "border"
 				if (aci->zorro == 3 && aci->start == 0xffffffff)
@@ -5161,13 +5247,17 @@ static void InitializeListView (HWND hDlg)
 			result = ListView_InsertItem(list, &lvstruct);
 			tmp[0] = 0;
 			TCHAR *s = tmp;
-			if (aci && aci->parent_of_previous) {
-				_tcscat(s, _T(" - "));
+			if (full_property_sheet) {
+				if (aci && aci->parent_of_previous) {
+					_tcscat(s, _T(" - "));
+				}
+				if (aci && (aci->parent_address_space || aci->parent_romtype) && !aci->parent_of_previous) {
+					_tcscat(s, _T("? "));
+				}
 			}
-			if (aci && (aci->parent_address_space || aci->parent_romtype) && !aci->parent_of_previous)
-				_tcscat(s, _T("? "));
-			if (aci)
+			if (aci && aci->name) {
 				_tcscat(s, aci->name);
+			}
 			ListView_SetItemText(list, result, 1, tmp);
 			if (aci) {
 				if (aci->start != 0xffffffff)
@@ -5176,17 +5266,22 @@ static void InitializeListView (HWND hDlg)
 					_tcscpy(tmp, _T("-"));
 				ListView_SetItemText(list, result, 2, tmp);
 				if (aci->size != 0)
-					_stprintf(tmp, _T("0x%08x"), aci->size);
+					_stprintf(tmp, _T("0x%08x"), aci->start + aci->size - 1);
 				else
 					_tcscpy(tmp, _T("-"));
 				ListView_SetItemText(list, result, 3, tmp);
+				if (aci->size != 0)
+					_stprintf(tmp, _T("0x%08x"), aci->size);
+				else
+					_tcscpy(tmp, _T("-"));
+				ListView_SetItemText(list, result, 4, tmp);
 				if (aci->autoconfig_bytes[0] != 0xff)
 					_stprintf(tmp, _T("0x%04x/0x%02x"),
 					(aci->autoconfig_bytes[4] << 8) | aci->autoconfig_bytes[5], aci->autoconfig_bytes[1]);
 				else
 					_tcscpy(tmp, _T("-"));
-				ListView_SetItemText(list, result, 4, tmp);
-			} else {
+				ListView_SetItemText(list, result, 5, tmp);
+			} else if (full_property_sheet) {
 				_stprintf(tmp, _T("0x%08x"), highest_expamem);
 				ListView_SetItemText(list, result, 2, tmp);
 			}
@@ -5241,7 +5336,7 @@ static void InitializeListView (HWND hDlg)
 
 	} else if (lv_type == LV_MISC1) {
 
-		int itemids[] = { IDS_MISCLISTITEMS1, IDS_MISCLISTITEMS2, IDS_MISCLISTITEMS3, IDS_MISCLISTITEMS4 , -1 };
+		int itemids[] = { IDS_MISCLISTITEMS1, IDS_MISCLISTITEMS2, IDS_MISCLISTITEMS3, IDS_MISCLISTITEMS4, IDS_MISCLISTITEMS5, IDS_MISCLISTITEMS6, -1 };
 		int itemoffset = 0;
 		int itemcnt = 0;
 		listview_column_width[0] = MulDiv(150, dpi, 72);
@@ -5358,7 +5453,6 @@ static void InitializeListView (HWND hDlg)
 			width = MulDiv(ListView_GetStringWidth(list, cds->name), dpi, 72) + listpadding;
 			if (width > listview_column_width[2])
 				listview_column_width[2] = width;
-			break;
 		}
 
 	} else if (lv_type == LV_HARDDISK) {
@@ -5683,6 +5777,38 @@ static void ConfigToRegistry(struct ConfigStruct *config, int type)
 	}
 	regsetstr(NULL, configregfolder[type], config_folder);
 	regsetstr(NULL, configregsearch[type], config_search);
+	int idx = 0;
+	int exp = 1;
+	UAEREG *fkey = NULL;
+	while (idx < configstoresize) {
+		config = configstore[idx];
+		if (config->Directory && config->expanded) {
+			if (!fkey) {
+				fkey = regcreatetree(NULL, _T("ConfigurationListView"));
+			}
+			if (fkey) {
+				TCHAR tmp[100];
+				_stprintf(tmp, _T("Expanded%03d"), exp++);
+				regsetstr(fkey, tmp, config->Path);
+			}
+		}
+		idx++;
+	}
+	while (exp < 1000) {
+		TCHAR tmp[100];
+		_stprintf(tmp, _T("Expanded%03d"), exp++);
+		if (!fkey) {
+			fkey = regcreatetree(NULL, _T("ConfigurationListView"));
+		}
+		if (!fkey) {
+			break;
+		}
+		if (!regexists(fkey, tmp)) {
+			break;
+		}
+		regdelete(fkey, tmp);
+	}
+	regclosetree(fkey);
 }
 static void ConfigToRegistry2(DWORD ct, int type, DWORD noauto)
 {
@@ -5709,15 +5835,24 @@ static void checkautoload(HWND	hDlg, struct ConfigStruct *config)
 }
 
 static struct ConfigStruct *InfoSettingsProcConfig;
-static INT_PTR CALLBACK InfoSettingsProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
+static INT_PTR CALLBACK InfoSettingsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	static int recursive = 0;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	switch (msg)
 	{
+	case WM_DESTROY:
+		PostQuitMessage(0);
+		return TRUE;
+	case WM_CLOSE:
+		CustomDialogClose(hDlg, 0);
+		return TRUE;
 	case WM_INITDIALOG:
 	{
 		recursive++;
@@ -5770,11 +5905,13 @@ static INT_PTR CALLBACK InfoSettingsProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 			DiskSelection(hDlg, IDC_PATH_NAME, 8, &workprefs, NULL, NULL);
 			break;
 			case IDOK:
-			EndDialog(hDlg, 1);
-			break;
+			CustomDialogClose(hDlg, -1);
+			recursive = 0;
+			return TRUE;
 			case IDCANCEL:
-			EndDialog(hDlg, 0);
-			break;
+			CustomDialogClose(hDlg, 0);
+			recursive = 0;
+			return TRUE;
 			case IDC_CONFIGAUTO:
 			if (configtypepanel > 0) {
 				int ct = ischecked(hDlg, IDC_CONFIGAUTO) ? 1 : 0;
@@ -5803,7 +5940,6 @@ static INT_PTR CALLBACK InfoSettingsProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 		recursive--;
 		break;
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
@@ -5821,17 +5957,11 @@ static int addConfigFolder(HWND hDlg, const TCHAR *s, bool directory)
 	return idx;
 }
 
-static HTREEITEM AddConfigNode (HWND hDlg, struct ConfigStruct *config, const TCHAR *name, const TCHAR *desc, const TCHAR *path, int isdir, int expand, HTREEITEM parent)
+static HTREEITEM AddConfigNode(HWND hDlg, struct ConfigStruct *config, const TCHAR *name, const TCHAR *desc, const TCHAR *path, int isdir, int expand, HTREEITEM parent, TCHAR *file_name, TCHAR *file_path, HWND TVhDlg)
 {
-	TVINSERTSTRUCT is;
-	HWND TVhDlg;
+	TVINSERTSTRUCT is = { 0 };
 	TCHAR s[MAX_DPATH] = _T("");
-	TCHAR file_name[MAX_DPATH] = _T(""), file_path[MAX_DPATH] = _T("");
 
-	GetDlgItemText (hDlg, IDC_EDITNAME, file_name, MAX_DPATH);
-	GetDlgItemText (hDlg, IDC_EDITPATH, file_path, MAX_DPATH);
-	TVhDlg = GetDlgItem (hDlg, IDC_CONFIGTREE);
-	memset (&is, 0, sizeof (is));
 	is.hInsertAfter = isdir < 0 ? TVI_ROOT : TVI_SORT;
 	is.hParent = parent;
 	is.itemex.mask = TVIF_TEXT | TVIF_STATE | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM;
@@ -5938,6 +6068,12 @@ static int LoadConfigTreeView (HWND hDlg, int idx, HTREEITEM parent)
 				return cnt;
 		}
 	}
+
+	TCHAR file_name[MAX_DPATH] = _T(""), file_path[MAX_DPATH] = _T("");
+	GetDlgItemText(hDlg, IDC_EDITNAME, file_name, MAX_DPATH);
+	GetDlgItemText(hDlg, IDC_EDITPATH, file_path, MAX_DPATH);
+	HWND TVhDlg = GetDlgItem(hDlg, IDC_CONFIGTREE);
+
 	cparent = configstore[idx]->Parent;
 	idx = 0;
 	while (idx < configstoresize) {
@@ -5970,7 +6106,7 @@ static int LoadConfigTreeView (HWND hDlg, int idx, HTREEITEM parent)
 						expand = true;
 					}
 					stridx = addConfigFolder(hDlg, config->Path, true);
-					HTREEITEM par = AddConfigNode(hDlg, config, config->Name, NULL, config->Path, 1, expand, parent);
+					HTREEITEM par = AddConfigNode(hDlg, config, config->Name, NULL, config->Path, 1, expand, parent, file_name, file_path, TVhDlg);
 					int idx2 = 0;
 					for (;;) {
 						if (configstore[idx2] == config->Child) {
@@ -5990,7 +6126,7 @@ static int LoadConfigTreeView (HWND hDlg, int idx, HTREEITEM parent)
 					}
 				} else if (!config->Directory) {
 					if (((config->Type == 0 || config->Type == 3) && configtype == 0) || (config->Type == configtype)) {
-						config->item = AddConfigNode(hDlg, config, config->Name, config->Description, config->Path, 0, 0, parent);
+						config->item = AddConfigNode(hDlg, config, config->Name, config->Description, config->Path, 0, 0, parent, file_name, file_path, TVhDlg);
 						cnt++;
 					}
 				}
@@ -6043,6 +6179,7 @@ static HTREEITEM InitializeConfigTreeView (HWND hDlg)
 {
 	HIMAGELIST himl = ImageList_Create (16, 16, ILC_COLOR8 | ILC_MASK, 3, 0);
 	HWND TVhDlg = GetDlgItem(hDlg, IDC_CONFIGTREE);
+	SubclassTreeViewControl(TVhDlg);
 	HTREEITEM parent;
 	TCHAR path[MAX_DPATH];
 
@@ -6064,7 +6201,7 @@ static HTREEITEM InitializeConfigTreeView (HWND hDlg)
 	}
 	DeleteConfigTree (hDlg);
 	GetConfigPath (path, NULL, FALSE);
-	parent = AddConfigNode (hDlg, NULL, path, NULL, NULL, 0, 1, NULL);
+	parent = AddConfigNode (hDlg, NULL, path, NULL, NULL, 0, 1, NULL, NULL, NULL, TVhDlg);
 	LoadConfigTreeView (hDlg, -1, parent);
 	ew(hDlg, IDC_CONFIGFOLDER, xSendDlgItemMessage(hDlg, IDC_CONFIGFOLDER, CB_GETCOUNT, 0, 0L) > 1);
 	return parent;
@@ -6110,6 +6247,38 @@ static struct ConfigStruct *initloadsave (HWND hDlg, struct ConfigStruct *config
 		if (config2)
 			config = config2;
 	}
+
+	if (regexiststree(NULL, _T("ConfigurationListView"))) {
+		UAEREG *fkey = regcreatetree(NULL, _T("ConfigurationListView"));
+		if (fkey) {
+			int exp = 1;
+			while (exp < 1000) {
+				TCHAR tmp[100];
+				TCHAR name[MAX_DPATH];
+				_stprintf(tmp, _T("Expanded%03d"), exp++);
+				if (!regexists(fkey, tmp)) {
+					break;
+				}
+				int size = sizeof(name) / sizeof(TCHAR);
+				if (regquerystr(fkey, tmp, name, &size)) {
+					int idx = 0;
+					while (idx < configstoresize) {
+						struct ConfigStruct *config2 = configstore[idx];
+						if (config2->Directory) {
+							if (!_tcscmp(name, config2->Path)) {
+								TreeView_Expand(lv, config2->item, TVE_EXPAND);
+								config2->expanded = true;
+								break;
+							}
+						}
+						idx++;
+					}
+				}
+			}
+			regclosetree(fkey);
+		}
+	}
+
 	config = fixloadconfig (hDlg, config);
 
 	SetWindowRedraw(lv, TRUE);
@@ -6174,8 +6343,12 @@ static void loadsavecommands (HWND hDlg, WPARAM wParam, struct ConfigStruct **co
 		{
 			case IDC_CONFIGSEARCH:
 			{
+				TCHAR s[MAX_PATH];
+				_tcscpy(s, config_search);
 				GetDlgItemText(hDlg, IDC_CONFIGSEARCH, config_search, MAX_DPATH);
-				config = refreshconfiglist(hDlg, config);
+				if (_tcscmp(s, config_search)) {
+					config = refreshconfiglist(hDlg, config);
+				}
 				break;
 			}
 		}
@@ -6217,7 +6390,7 @@ static void loadsavecommands (HWND hDlg, WPARAM wParam, struct ConfigStruct **co
 			if (full_property_sheet) {
 				inputdevice_updateconfig (NULL, &workprefs);
 			} else {
-				uae_restart (-1, *pcfgfile);
+				uae_restart(&workprefs, -1, *pcfgfile);
 				exit_gui(1);
 			}
 		}
@@ -6230,7 +6403,7 @@ static void loadsavecommands (HWND hDlg, WPARAM wParam, struct ConfigStruct **co
 			if (full_property_sheet) {
 				inputdevice_updateconfig (NULL, &workprefs);
 			} else {
-				uae_restart (-1, *pcfgfile);
+				uae_restart(&workprefs, -1, *pcfgfile);
 				exit_gui(1);
 			}
 		}
@@ -6255,7 +6428,7 @@ static void loadsavecommands (HWND hDlg, WPARAM wParam, struct ConfigStruct **co
 		break;
 	case IDC_SETINFO:
 		InfoSettingsProcConfig = config;
-		if (CustomDialogBox(IDD_SETINFO, hDlg, InfoSettingsProc))
+		if (CustomCreateDialogBox(IDD_SETINFO, hDlg, InfoSettingsProc))
 			EnableWindow( GetDlgItem( hDlg, IDC_VIEWINFO ), workprefs.info[0] );
 		break;
 	}
@@ -6268,8 +6441,11 @@ static INT_PTR CALLBACK LoadSaveDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 	static int recursive;
 	static struct ConfigStruct *config;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -6349,7 +6525,7 @@ static INT_PTR CALLBACK LoadSaveDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 									if (cfgfile) {
 										ConfigToRegistry (config, configtypepanel);
 										if (!full_property_sheet)
-											uae_restart (0, cfgfile);
+											uae_restart(&workprefs, 0, cfgfile);
 										exit_gui (1);
 									}
 								}
@@ -6383,10 +6559,24 @@ static INT_PTR CALLBACK LoadSaveDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 						return TRUE;
 					}
 					break;
+				case TVN_ITEMEXPANDED:
+					{
+						LPNMTREEVIEW tv = (LPNMTREEVIEW)lParam;
+						struct ConfigStruct *c = (struct ConfigStruct*)tv->itemNew.lParam;
+						if (c) {
+							if (tv->action == TVE_EXPAND) {
+								c->expanded = true;
+							} else if (tv->action == TVE_COLLAPSE) {
+								c->expanded = false;
+							}
+						}
+						break;
+					}
 				}
+				break;
 			}
-			break;
 		}
+		break;
 	}
 
 	return FALSE;
@@ -6396,80 +6586,145 @@ static INT_PTR CALLBACK LoadSaveDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 
 static INT_PTR CALLBACK ErrorLogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	CHARFORMAT CharFormat;
 	TCHAR *err;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	switch (msg) {
 	case WM_COMMAND:
 		if (wParam == IDOK) {
-			EndDialog (hDlg, 1);
+			CustomDialogClose(hDlg, -1);
 			return TRUE;
 		} else if (wParam == IDC_ERRORLOGCLEAR) {
 			error_log (NULL);
-			EndDialog (hDlg, 1);
+			CustomDialogClose(hDlg, 0);
 			return TRUE;
 		}
 		break;
 	case WM_INITDIALOG:
-		err = get_error_log ();
-		if (err == NULL)
-			return FALSE;
-		CharFormat.cbSize = sizeof (CharFormat);
-		SetDlgItemText (hDlg, IDC_ERRORLOGMESSAGE, err);
-		xSendDlgItemMessage (hDlg, IDC_ERRORLOGMESSAGE, EM_GETCHARFORMAT, 0, (LPARAM) & CharFormat);
-		CharFormat.dwMask |= CFM_SIZE | CFM_FACE;
-		CharFormat.yHeight = 8 * 20; /* height in twips, where a twip is 1/20th of a point - for a pt.size of 18 */
-		_tcscpy (CharFormat.szFaceName, _T("Segoe UI"));
-		xSendDlgItemMessage (hDlg, IDC_ERRORLOGMESSAGE, EM_SETCHARFORMAT, SCF_ALL, (LPARAM) & CharFormat);
-		return TRUE;
+		{
+			err = get_error_log ();
+			if (err == NULL)
+				return FALSE;
+			HWND list = GetDlgItem(hDlg, IDC_ERRORLOGMESSAGE);
+			SubclassListViewControl(list);
+
+			LV_COLUMN lvcolumn;
+			RECT r;
+			GetClientRect(list, &r);
+			lvcolumn.mask = LVCF_WIDTH;
+			lvcolumn.mask = LVCF_FMT | LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+			lvcolumn.iSubItem = 0;
+			lvcolumn.fmt = LVCFMT_LEFT;
+			lvcolumn.pszText = _T("");
+			lvcolumn.cx = r.right - r.left;
+			ListView_InsertColumn(list, 0, &lvcolumn);
+
+			TCHAR *s = err;
+			int cnt = 0;
+			while (*s) {
+				TCHAR *se = _tcschr(s, '\n');
+				if (se) {
+					*se = 0;
+				}
+				LV_ITEM lvstruct;
+				lvstruct.mask = LVIF_TEXT | LVIF_PARAM;
+				lvstruct.pszText = s;
+				lvstruct.lParam = 0;
+				lvstruct.iItem = cnt;
+				lvstruct.iSubItem = 0;
+				ListView_InsertItem(list, &lvstruct);
+				if (!se) {
+					break;
+				}
+				cnt++;
+				s = se + 1;
+			}
+			xfree(err);
+			return TRUE;
+		}
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
+static TCHAR szContributors1[MAX_CONTRIBUTORS_LENGTH];
+static TCHAR szContributors2[MAX_CONTRIBUTORS_LENGTH];
+static TCHAR szContributors[MAX_CONTRIBUTORS_LENGTH * 2];
+
 static INT_PTR CALLBACK ContributorsProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	CHARFORMAT CharFormat;
-	TCHAR szContributors1[MAX_CONTRIBUTORS_LENGTH];
-	TCHAR szContributors2[MAX_CONTRIBUTORS_LENGTH];
-	TCHAR szContributors[MAX_CONTRIBUTORS_LENGTH * 2];
-
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	switch (msg) {
+	case WM_DESTROY:
+		PostQuitMessage(0);
+		return TRUE;
+	case WM_CLOSE:
+		CustomDialogClose(hDlg, 0);
+		return TRUE;
 	case WM_COMMAND:
 		if (wParam == ID_OK) {
-			EndDialog (hDlg, 1);
+			CustomDialogClose(hDlg, -1);
 			return TRUE;
 		}
 		break;
 	case WM_INITDIALOG:
-		CharFormat.cbSize = sizeof (CharFormat);
+		{
+			HWND list = GetDlgItem(hDlg, IDC_CONTRIBUTORS);
+			SubclassListViewControl(list);
 
-		WIN32GUI_LoadUIString(IDS_CONTRIBUTORS1, szContributors1, MAX_CONTRIBUTORS_LENGTH);
-		WIN32GUI_LoadUIString(IDS_CONTRIBUTORS2, szContributors2, MAX_CONTRIBUTORS_LENGTH);
-		_stprintf (szContributors, _T("%s%s"), szContributors1, szContributors2);
+			WIN32GUI_LoadUIString(IDS_CONTRIBUTORS1, szContributors1, MAX_CONTRIBUTORS_LENGTH);
+			WIN32GUI_LoadUIString(IDS_CONTRIBUTORS2, szContributors2, MAX_CONTRIBUTORS_LENGTH);
+			_stprintf (szContributors, _T("%s%s"), szContributors1, szContributors2);
 
-		SetDlgItemText (hDlg, IDC_CONTRIBUTORS, szContributors );
-		xSendDlgItemMessage (hDlg, IDC_CONTRIBUTORS, EM_GETCHARFORMAT, 0, (LPARAM) & CharFormat);
-		CharFormat.dwMask |= CFM_SIZE | CFM_FACE;
-		CharFormat.yHeight = 8 * 20; /* height in twips, where a twip is 1/20th of a point - for a pt.size of 18 */
-
-		_tcscpy (CharFormat.szFaceName, _T("Segoe UI"));
-		xSendDlgItemMessage (hDlg, IDC_CONTRIBUTORS, EM_SETCHARFORMAT, SCF_ALL, (LPARAM) & CharFormat);
-		return TRUE;
+			LV_COLUMN lvcolumn;
+			RECT r;
+			GetClientRect(list, &r);
+			lvcolumn.mask = LVCF_WIDTH;
+			lvcolumn.mask = LVCF_FMT | LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+			lvcolumn.iSubItem = 0;
+			lvcolumn.fmt = LVCFMT_LEFT;
+			lvcolumn.pszText = _T("");
+			lvcolumn.cx = r.right - r.left;
+			ListView_InsertColumn(list, 0, &lvcolumn);
+						
+			TCHAR *s = szContributors;
+			int cnt = 0;
+			while (*s) {
+				TCHAR *se = _tcschr(s, '\n');
+				if (se) {
+					*se = 0;
+				}
+				LV_ITEM lvstruct;
+				lvstruct.mask = LVIF_TEXT | LVIF_PARAM;
+				lvstruct.pszText = s;
+				lvstruct.lParam = 0;
+				lvstruct.iItem = cnt;
+				lvstruct.iSubItem = 0;
+				ListView_InsertItem(list, &lvstruct);
+				if (!se) {
+					break;
+				}
+				cnt++;
+				s = se + 1;
+			}
+			return TRUE;
+		}
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
 static void DisplayContributors (HWND hDlg)
 {
-	CustomDialogBox (IDD_CONTRIBUTORS, hDlg, ContributorsProc);
+	CustomCreateDialogBox(IDD_CONTRIBUTORS, hDlg, ContributorsProc);
 }
 
 typedef struct url_info
@@ -6491,39 +6746,18 @@ static urlinfo urls[] =
 //	{IDC_THEROOTS, FALSE, _T("Back To The Roots"), _T("http://back2roots.abime.net/")},
 	{IDC_ABIME, FALSE, _T("abime.net"), _T("http://www.abime.net/")},
 	{IDC_CAPS, FALSE, _T("SPS"), _T("http://www.softpres.org/")},
-	{IDC_AMIGASYS, FALSE, _T("AmigaSYS"), _T("http://www.amigasys.com/")},
+//	{IDC_AMIGASYS, FALSE, _T("AmigaSYS"), _T("http://www.amigasys.com/")},
 	{IDC_AMIKIT, FALSE, _T("AmiKit"), _T("http://amikit.amiga.sk/")},
 	{ -1, FALSE, NULL, NULL }
 };
 
-static void SetupRichText(HWND hDlg, urlinfo *url)
-{
-	CHARFORMAT CharFormat;
-	CharFormat.cbSize = sizeof (CharFormat);
-
-	SetDlgItemText (hDlg, url->id, url->display);
-	xSendDlgItemMessage (hDlg, url->id, EM_GETCHARFORMAT, 0, (LPARAM)&CharFormat);
-	CharFormat.dwMask   |= CFM_UNDERLINE | CFM_SIZE | CFM_FACE | CFM_COLOR;
-	CharFormat.dwEffects = url->state ? CFE_UNDERLINE : 0;
-	CharFormat.yHeight = 10 * 20; /* height in twips, where a twip is 1/20th of a point - for a pt.size of 18 */
-
-	CharFormat.crTextColor = GetSysColor (COLOR_ACTIVECAPTION);
-	_tcscpy (CharFormat.szFaceName, _T("Segoe UI"));
-	xSendDlgItemMessage (hDlg, url->id, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&CharFormat);
-	xSendDlgItemMessage (hDlg, url->id, EM_SETBKGNDCOLOR, 0, GetSysColor (COLOR_3DFACE));
-}
-
 static void url_handler (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	static int last_rectangle = -1;
-	int i;
-	BOOL found = FALSE;
-	HCURSOR m_hCursor = NULL;
 	POINT point;
 	point.x = LOWORD (lParam);
 	point.y = HIWORD (lParam);
 
-	for (i = 0; urls[i].id >= 0; i++)
+	for (int i = 0; urls[i].id >= 0; i++)
 	{
 		RECT rect;
 		GetWindowRect (GetDlgItem(hDlg, urls[i].id), &rect);
@@ -6536,40 +6770,7 @@ static void url_handler (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 				ShellExecute (NULL, NULL, urls[i].url , NULL, NULL, SW_SHOWNORMAL);
 				SetCursor(LoadCursor(NULL, IDC_ARROW));
 			}
-			else
-			{
-				if(i != last_rectangle)
-				{
-					// try and load the system hand (Win2000+)
-					m_hCursor = LoadCursor (NULL, IDC_HAND);
-					if (!m_hCursor)
-					{
-						// retry with our fallback hand
-						m_hCursor = LoadCursor (hInst, MAKEINTRESOURCE (IDC_MYHAND) );
-					}
-					SetCursor (m_hCursor);
-					urls[i].state = TRUE;
-					SetupRichText (hDlg, &urls[i]);
-
-					if(last_rectangle != -1)
-					{
-						urls[last_rectangle].state = FALSE;
-						SetupRichText (hDlg, &urls[last_rectangle]);
-					}
-				}
-			}
-			last_rectangle = i;
-			found = TRUE;
-			break;
 		}
-	}
-
-	if(!found && last_rectangle >= 0)
-	{
-		SetCursor (LoadCursor (NULL, IDC_ARROW));
-		urls[last_rectangle].state = FALSE;
-		SetupRichText (hDlg, &urls[last_rectangle]);
-		last_rectangle = -1;
 	}
 }
 
@@ -6609,6 +6810,15 @@ static void values_to_pathsdialog (HWND hDlg)
 	wsetpath(hDlg, _T("SaveimagePath"), IDC_PATHS_SAVEIMAGE, _T("SaveImages"));
 	wsetpath(hDlg, _T("VideoPath"), IDC_PATHS_AVIOUTPUT, _T("Videos"));
 	wsetpath(hDlg, _T("RipperPath"), IDC_PATHS_RIP, _T(".\\"));
+
+	if (path_type == PATH_TYPE_CUSTOM) {
+		SetDlgItemText(hDlg, IDC_CUSTOMDATAPATH, start_path_custom);
+		ew(hDlg, IDC_PATHS_CUSTOMDATA, TRUE);
+	} else {
+		SetDlgItemText(hDlg, IDC_CUSTOMDATAPATH, start_path_data);
+		ew(hDlg, IDC_PATHS_CUSTOMDATA, FALSE);
+	}
+	ew(hDlg, IDC_CUSTOMDATAPATH, FALSE);
 }
 
 static const TCHAR *pathnames[] = {
@@ -6637,6 +6847,7 @@ static void rewritepaths(void)
 static void resetregistry (void)
 {
 	regdeletetree(NULL, _T("DetectedROMs"));
+	regdeletetree(NULL, _T("ConfigurationListView"));
 	regdelete(NULL, _T("QuickStartMode"));
 	regdelete(NULL, _T("ConfigFile"));
 	regdelete(NULL, _T("ConfigFileHardware"));
@@ -6663,6 +6874,8 @@ static void resetregistry (void)
 	regdelete(NULL, _T("ShownsupportedModes"));
 	regdelete(NULL, _T("ArtImageCount"));
 	regdelete(NULL, _T("ArtImageWidth"));
+	regdelete(NULL, _T("KeySwapBackslashF11"));
+	regdelete(NULL, _T("KeyEndPageUp"));
 }
 
 #include "zip.h"
@@ -6823,7 +7036,6 @@ static void savelog (HWND hDlg, int all)
 #endif
 }
 
-pathtype path_type;
 static INT_PTR CALLBACK PathsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	const GUID pathsguid = { 0x5674338c, 0x7a0b, 0x4565, { 0xbf, 0x75, 0x62, 0x8c, 0x80, 0x4a, 0xef, 0xf7 } };
@@ -6834,8 +7046,11 @@ static INT_PTR CALLBACK PathsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 	int val, selpath = 0;
 	TCHAR tmp[MAX_DPATH];
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -6885,6 +7100,11 @@ static INT_PTR CALLBACK PathsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 		if (path_type == PATH_TYPE_WINUAE || path_type == PATH_TYPE_DEFAULT)
 			selpath = numtypes;
 		ptypes[numtypes++] = PATH_TYPE_WINUAE;
+		WIN32GUI_LoadUIString(IDS_DEFAULT_WINUAECUSTOM, tmp, sizeof tmp / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_PATHS_DEFAULTTYPE, CB_ADDSTRING, 0, (LPARAM)tmp);
+		if (path_type == PATH_TYPE_CUSTOM)
+			selpath = numtypes;
+		ptypes[numtypes++] = PATH_TYPE_CUSTOM;
 		xSendDlgItemMessage (hDlg, IDC_PATHS_DEFAULTTYPE, CB_SETCURSEL, selpath, 0);
 		EnableWindow (GetDlgItem (hDlg, IDC_PATHS_DEFAULTTYPE), numtypes > 0 ? TRUE : FALSE);
 		SetWindowText (GetDlgItem (hDlg, IDC_LOGPATH), bootlogpath);
@@ -6896,6 +7116,7 @@ static INT_PTR CALLBACK PathsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 		xSendDlgItemMessage (hDlg, IDC_LOGSELECT, CB_SETCURSEL, 0, 0);
 		CheckDlgButton (hDlg, IDC_LOGENABLE, winuaelog_temporary_enable || (full_property_sheet == 0 && currprefs.win32_logfile));
 		ew (hDlg, IDC_LOGENABLE, winuaelog_temporary_enable == false && full_property_sheet);
+		ew(hDlg, IDC_CUSTOMDATAPATH, selpath == PATH_TYPE_CUSTOM);
 		extern int consoleopen;
 		if (consoleopen || !full_property_sheet) {
 			CheckDlgButton (hDlg, IDC_LOGENABLE2, consoleopen ? TRUE : FALSE);
@@ -6990,7 +7211,6 @@ static INT_PTR CALLBACK PathsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 				if (DirectorySelection (hDlg, &pathsguid, tmp)) {
 					set_path (_T("NVRAMPath"), tmp);
 					values_to_pathsdialog (hDlg);
-					FreeConfigStore ();
 				}
 				break;
 			case IDC_PATHS_NVRAM:
@@ -7052,6 +7272,15 @@ static INT_PTR CALLBACK PathsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 				GetWindowText (GetDlgItem (hDlg, IDC_PATHS_RIP), tmp, sizeof (tmp) / sizeof (TCHAR));
 				set_path (_T("RipperPath"), tmp);
 				break;
+			case IDC_PATHS_CUSTOMDATA:
+				_tcscpy(tmp, start_path_custom);
+				if (DirectorySelection(hDlg, &pathsguid, tmp)) {
+					fullpath(tmp, sizeof(tmp) / sizeof(TCHAR), false);
+					fixtrailing(tmp);
+					_tcscpy(start_path_custom, tmp);
+					values_to_pathsdialog(hDlg);
+				}
+				break;
 			case IDC_PATHS_DEFAULT:
 				val = xSendDlgItemMessage (hDlg, IDC_PATHS_DEFAULTTYPE, CB_GETCURSEL, 0, 0L);
 				if (val != CB_ERR && val >= 0 && val < numtypes) {
@@ -7070,6 +7299,12 @@ static INT_PTR CALLBACK PathsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 					} else if (val == PATH_TYPE_AMIGAFOREVERDATA && start_path_new2[0]) {
 						path_type = PATH_TYPE_AMIGAFOREVERDATA;
 						_tcscpy (start_path_data, start_path_new1);
+					} else if (val == PATH_TYPE_CUSTOM) {
+						path_type = PATH_TYPE_CUSTOM;
+						if (!start_path_custom[0]) {
+							_tcscpy(start_path_custom, start_path_exe);
+						}
+						_tcscpy(start_path_data, start_path_custom);
 					}
 					SetCurrentDirectory (start_path_data);
 					setpathmode (path_type);
@@ -7158,6 +7393,7 @@ static void enable_for_quickstart (HWND hDlg)
 static void load_quickstart (HWND hDlg, int romcheck)
 {
 	bool cdmodel = quickstart_model == 8 || quickstart_model == 9;
+	bool pcmodel = quickstart_model == 12;
 	ew (guiDlg, IDC_RESETAMIGA, FALSE);
 	workprefs.nr_floppies = quickstart_floppy;
 	workprefs.ntscmode = quickstart_ntsc != 0;
@@ -7170,7 +7406,7 @@ static void load_quickstart (HWND hDlg, int romcheck)
 		}
 	}
 	for (int i = 0; i < 2; i++) {
-		if (cdmodel) {
+		if (cdmodel || pcmodel) {
 			quickstart_floppytype[i] = DRV_NONE;
 			quickstart_floppysubtype[i] = 0;
 			quickstart_floppysubtypeid[i][0] = 0;
@@ -7201,6 +7437,7 @@ static void load_quickstart (HWND hDlg, int romcheck)
 	addfloppyhistory (hDlg);
 	config_filename[0] = 0;
 	setguititle (NULL);
+	target_setdefaultstatefilename(config_filename);
 }
 
 static void quickstarthost (HWND hDlg, TCHAR *name)
@@ -7230,7 +7467,7 @@ static void init_quickstartdlg_tooltip (HWND hDlg, TCHAR *tt)
 	SendMessage (ToolTipHWND, TTM_ADDTOOL, 0, (LPARAM) (LPTOOLINFO) &ti);
 }
 
-static void init_quickstartdlg (HWND hDlg)
+static void init_quickstartdlg(HWND hDlg, bool initial)
 {
 	static int firsttime;
 	int i, j, idx, idx2, qssize, total;
@@ -7270,7 +7507,6 @@ static void init_quickstartdlg (HWND hDlg)
 			quickstarthost (hDlg, hostconf);
 		}
 	}
-	firsttime = 1;
 
 	CheckDlgButton (hDlg, IDC_QUICKSTARTMODE, quickstart);
 	CheckDlgButton (hDlg, IDC_NTSC, quickstart_ntsc != 0);
@@ -7300,7 +7536,7 @@ static void init_quickstartdlg (HWND hDlg)
 	total = 0;
 	xSendDlgItemMessage (hDlg, IDC_QUICKSTART_CONFIGURATION, CB_RESETCONTENT, 0, 0L);
 	if (amodels[quickstart_model].id == IDS_QS_MODEL_ARCADIA) {
-		struct romlist** rl = getarcadiaroms(0);
+		struct romlist **rl = getarcadiaroms(0);
 		for (i = 0; rl[i]; i++) {
 			xSendDlgItemMessage(hDlg, IDC_QUICKSTART_CONFIGURATION, CB_ADDSTRING, 0, (LPARAM)rl[i]->rd->name);
 			total++;
@@ -7351,10 +7587,12 @@ static void init_quickstartdlg (HWND hDlg)
 	xSendDlgItemMessage (hDlg, IDC_QUICKSTART_COMPATIBILITY, TBM_SETPOS, TRUE, quickstart_compa);
 
 	xSendDlgItemMessage (hDlg, IDC_QUICKSTART_HOSTCONFIG, CB_RESETCONTENT, 0, 0L);
-	WIN32GUI_LoadUIString (IDS_DEFAULT_HOST, tmp1, sizeof (tmp1) / sizeof (TCHAR));
-	xSendDlgItemMessage (hDlg, IDC_QUICKSTART_HOSTCONFIG, CB_ADDSTRING, 0, (LPARAM)tmp1);
+	WIN32GUI_LoadUIString(IDS_CURRENT_HOST, tmp1, sizeof(tmp1) / sizeof(TCHAR));
+	xSendDlgItemMessage(hDlg, IDC_QUICKSTART_HOSTCONFIG, CB_ADDSTRING, 0, (LPARAM)tmp1);
+	WIN32GUI_LoadUIString(IDS_DEFAULT_HOST, tmp1, sizeof(tmp1) / sizeof(TCHAR));
+	xSendDlgItemMessage(hDlg, IDC_QUICKSTART_HOSTCONFIG, CB_ADDSTRING, 0, (LPARAM)tmp1);
 	idx = 0;
-	j = 1;
+	j = 2;
 	for (i = 0; i < configstoresize; i++) {
 		if (configstore[i]->Type == CONFIG_TYPE_HOST) {
 			_tcscpy (tmp2, configstore[i]->Path);
@@ -7365,10 +7603,27 @@ static void init_quickstartdlg (HWND hDlg)
 			j++;
 		}
 	}
+	if (!_tcsicmp(hostconf, _T("Default Configuration"))) {
+		idx = 0;
+	}
+	if (!_tcsicmp(hostconf, _T("Reset Configuration"))) {
+		idx = 1;
+	}
 	xSendDlgItemMessage (hDlg, IDC_QUICKSTART_HOSTCONFIG, CB_SETCURSEL, idx, 0);
 	regsetint (NULL, _T("QuickStartModel"), quickstart_model);
 	regsetint (NULL, _T("QuickStartConfiguration"), quickstart_conf);
 	regsetint (NULL, _T("QuickStartCompatibility"), quickstart_compa);
+
+	if (quickstart && (initial || !firsttime)) {
+		quickstarthost(hDlg, hostconf);
+		if (idx == 0) {
+			load_quickstart(hDlg, 0);
+		} else if (idx == 1) {
+			default_prefs(&workprefs, false, 0);
+			load_quickstart(hDlg, 0);
+		}
+	}
+	firsttime = 1;
 }
 
 static void floppytooltip (HWND hDlg, int num, uae_u32 crc32);
@@ -7434,8 +7689,8 @@ static void testimage (HWND hDlg, int num)
 		gui_message (tmp);
 	}
 	if (reload && quickstart) {
-		load_quickstart (hDlg, 1);
-		init_quickstartdlg (hDlg);
+		load_quickstart(hDlg, 1);
+		init_quickstartdlg(hDlg, false);
 	}
 }
 
@@ -7636,8 +7891,11 @@ static INT_PTR CALLBACK QuickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, L
 	static int doinit;
 	int val;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch(msg)
 	{
@@ -7658,10 +7916,10 @@ static INT_PTR CALLBACK QuickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, L
 			break;
 		recursive++;
 		if (doinit) {
-			addfloppytype (hDlg, 0);
-			addfloppytype (hDlg, 1);
-			addfloppyhistory (hDlg);
-			init_quickstartdlg (hDlg);
+			addfloppytype(hDlg, 0);
+			addfloppytype(hDlg, 1);
+			addfloppyhistory(hDlg);
+			init_quickstartdlg(hDlg, false);
 			updatefloppytypes(hDlg);
 		}
 		doinit = 0;
@@ -7718,9 +7976,9 @@ static INT_PTR CALLBACK QuickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, L
 					if (i != quickstart_model) {
 						quickstart_model = i;
 						quickstart_conf = quickstart_model_confstore[quickstart_model];
-						init_quickstartdlg (hDlg);
+						init_quickstartdlg(hDlg, true);
 						if (quickstart)
-							load_quickstart (hDlg, 1);
+							load_quickstart(hDlg, 1);
 						if (quickstart && !full_property_sheet)
 							qs_request_reset |= 4;
 					}
@@ -7735,9 +7993,9 @@ static INT_PTR CALLBACK QuickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, L
 						qs_request_reset |= 4;
 					}
 					quickstart_model_confstore[quickstart_model] = quickstart_conf;
-					init_quickstartdlg (hDlg);
+					init_quickstartdlg(hDlg, true);
 					if (quickstart)
-						load_quickstart (hDlg, 1);
+						load_quickstart(hDlg, 1);
 					if (quickstart && !full_property_sheet)
 						qs_request_reset |= 2;
 				}
@@ -7747,9 +8005,22 @@ static INT_PTR CALLBACK QuickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, L
 				if (val != CB_ERR) {
 					xSendDlgItemMessage (hDlg, IDC_QUICKSTART_HOSTCONFIG, CB_GETLBTEXT, (WPARAM)val, (LPARAM)tmp);
 					regsetstr (NULL, _T("QuickStartHostConfig"), tmp);
+					if (val == 0 || val == 1) {
+						regsetstr(NULL, _T("QuickStartHostConfig"), val ? _T("Reset configuration") : _T("Default Configuration"));
+					}
 					quickstarthost (hDlg, tmp);
-					if (val == 0 && quickstart)
-						load_quickstart (hDlg, 0);
+					if (val == 0 && quickstart) {
+						if (HIWORD(wParam) != CBN_KILLFOCUS) {
+							default_prefs(&workprefs, false, 0);
+							target_cfgfile_load(&workprefs, _T("default.uae"), CONFIG_TYPE_DEFAULT, 0);
+						}
+						load_quickstart(hDlg, 0);
+					} else if (val == 1 && quickstart) {
+						if (HIWORD(wParam) != CBN_KILLFOCUS) {
+							default_prefs(&workprefs, false, 0);
+						}
+						load_quickstart(hDlg, 0);
+					}
 				}
 				break;
 			}
@@ -7757,22 +8028,22 @@ static INT_PTR CALLBACK QuickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, L
 			switch (LOWORD (wParam))
 			{
 			case IDC_NTSC:
-				quickstart_ntsc = ischecked (hDlg, IDC_NTSC);
-				regsetint (NULL, _T("QuickStartNTSC"), quickstart_ntsc);
+				quickstart_ntsc = ischecked(hDlg, IDC_NTSC);
+				regsetint(NULL, _T("QuickStartNTSC"), quickstart_ntsc);
 				if (quickstart) {
-					init_quickstartdlg (hDlg);
-					load_quickstart (hDlg, 0);
+					init_quickstartdlg(hDlg, true);
+					load_quickstart(hDlg, 0);
 				}
 				break;
 			case IDC_QUICKSTARTMODE:
-				quickstart = ischecked (hDlg, IDC_QUICKSTARTMODE);
-				regsetint (NULL, _T("QuickStartMode"), quickstart);
+				quickstart = ischecked(hDlg, IDC_QUICKSTARTMODE);
+				regsetint(NULL, _T("QuickStartMode"), quickstart);
 				quickstart_cd = 0;
 				if (quickstart) {
-					init_quickstartdlg (hDlg);
-					load_quickstart (hDlg, 0);
+					init_quickstartdlg(hDlg, true);
+					load_quickstart(hDlg, 0);
 				}
-				enable_for_quickstart (hDlg);
+				enable_for_quickstart(hDlg);
 				break;
 			}
 		}
@@ -7796,8 +8067,18 @@ static INT_PTR CALLBACK QuickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, L
 				ret = (int)FloppyDlgProc (hDlg, msg, wParam, lParam);
 			break;
 		case IDC_QUICKSTART_SETCONFIG:
+		{
+			val = xSendDlgItemMessage(hDlg, IDC_QUICKSTART_HOSTCONFIG, CB_GETCURSEL, 0, 0);
+			if (val != CB_ERR) {
+				xSendDlgItemMessage(hDlg, IDC_QUICKSTART_HOSTCONFIG, CB_GETLBTEXT, (WPARAM)val, (LPARAM)tmp);
+				quickstarthost(hDlg, tmp);
+				if (val == 1) {
+					default_prefs(&workprefs, false, 0);
+				}
+			}
 			load_quickstart (hDlg, 1);
 			break;
+		}
 		}
 		recursive--;
 		break;
@@ -7805,13 +8086,13 @@ static INT_PTR CALLBACK QuickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, L
 		if (recursive > 0)
 			break;
 		recursive++;
-		if ((HWND)lParam == GetDlgItem (hDlg, IDC_QUICKSTART_COMPATIBILITY)) {
-			val = (int)SendMessage ((HWND)lParam, TBM_GETPOS, 0, 0);
+		if ((HWND)lParam == GetDlgItem(hDlg, IDC_QUICKSTART_COMPATIBILITY)) {
+			val = (int)SendMessage((HWND)lParam, TBM_GETPOS, 0, 0);
 			if (val >= 0 && val != quickstart_compa) {
 				quickstart_compa = val;
-				init_quickstartdlg (hDlg);
+				init_quickstartdlg(hDlg, true);
 				if (quickstart)
-					load_quickstart (hDlg, 0);
+					load_quickstart(hDlg, 0);
 			}
 		}
 		recursive--;
@@ -7837,46 +8118,47 @@ static INT_PTR CALLBACK QuickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, L
 
 static void init_aboutdlg (HWND hDlg)
 {
-	CHARFORMAT CharFormat;
-	int i;
 
-	CharFormat.cbSize = sizeof (CharFormat);
-
-	SetDlgItemText (hDlg, IDC_RICHEDIT1, _T("WinUAE"));
-	xSendDlgItemMessage (hDlg, IDC_RICHEDIT1, EM_GETCHARFORMAT, 0, (LPARAM) & CharFormat);
-	CharFormat.dwMask |= CFM_BOLD | CFM_SIZE | CFM_FACE;
-	CharFormat.dwEffects = CFE_BOLD;
-	CharFormat.yHeight = 24 * 20; /* height in twips, where a twip is 1/20th of a point */
-
-	_tcscpy (CharFormat.szFaceName,  _T("Segoe UI"));
-	xSendDlgItemMessage (hDlg, IDC_RICHEDIT1, EM_SETCHARFORMAT, SCF_ALL, (LPARAM) & CharFormat);
-	xSendDlgItemMessage (hDlg, IDC_RICHEDIT1, EM_SETBKGNDCOLOR, 0, GetSysColor (COLOR_3DFACE));
-
-	SetDlgItemText (hDlg, IDC_RICHEDIT2, VersionStr );
-	xSendDlgItemMessage (hDlg, IDC_RICHEDIT2, EM_GETCHARFORMAT, 0, (LPARAM) & CharFormat);
-	CharFormat.dwMask |= CFM_SIZE | CFM_FACE;
-	CharFormat.yHeight = 12 * 20;
-	_tcscpy (CharFormat.szFaceName, _T("Segoe UI"));
-	xSendDlgItemMessage (hDlg, IDC_RICHEDIT2, EM_SETCHARFORMAT, SCF_ALL, (LPARAM) & CharFormat);
-	xSendDlgItemMessage (hDlg, IDC_RICHEDIT2, EM_SETBKGNDCOLOR, 0, GetSysColor (COLOR_3DFACE));
-
-	for(i = 0; urls[i].id >= 0; i++)
-		SetupRichText (hDlg, &urls[i]);
 }
 
 static INT_PTR CALLBACK AboutDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (dialog_inhibit)
-		return 0;
+	static HFONT font1, font2;
+
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch( msg )
 	{
 	case WM_INITDIALOG:
-		pages[ABOUT_ID] = hDlg;
-		currentpage = ABOUT_ID;
-		init_aboutdlg (hDlg);
-		break;
+		{
+			pages[ABOUT_ID] = hDlg;
+			currentpage = ABOUT_ID;
 
+			font1 = CreateFont(getscaledfontsize(-1, hDlg) * 3, 0, 0, 0, 0,
+				0, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
+				PROOF_QUALITY, FF_DONTCARE, _T("Segoe UI"));
+			font2 = CreateFont(getscaledfontsize(-1, hDlg) * 2, 0, 0, 0, 0,
+				0, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
+				PROOF_QUALITY, FF_DONTCARE, _T("Segoe UI"));
+
+			HWND hwnd = GetDlgItem(hDlg, IDC_RICHEDIT1);
+			SendMessage(hwnd, WM_SETFONT, (WPARAM)font1, 0);
+			SetWindowText(hwnd, _T("WinUAE"));
+			hwnd = GetDlgItem(hDlg, IDC_RICHEDIT2);
+			SendMessage(hwnd, WM_SETFONT, (WPARAM)font1, 0);
+			SetWindowText(hwnd, VersionStr);
+
+			for (int i = 0; urls[i].id >= 0; i++) {
+				hwnd = GetDlgItem(hDlg, urls[i].id);
+				SendMessage(hwnd, WM_SETFONT, (WPARAM)font2, 0);
+				SetWindowText(hwnd, urls[i].display);
+			}
+			return TRUE;
+		}
 	case WM_COMMAND:
 		if (wParam == IDC_CONTRIBUTORS)
 			DisplayContributors (hDlg);
@@ -7886,7 +8168,13 @@ static INT_PTR CALLBACK AboutDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 		break;
 	case WM_LBUTTONDOWN:
 	case WM_MOUSEMOVE:
-		url_handler (hDlg, msg, wParam, lParam);
+		url_handler(hDlg, msg, wParam, lParam);
+		break;
+	case WM_DESTROY:
+		DeleteObject(font1);
+		font1 = NULL;
+		DeleteObject(font2);
+		font2 = NULL;
 		break;
 	}
 
@@ -7901,8 +8189,9 @@ static void enable_for_displaydlg (HWND hDlg)
 #endif
 	ew(hDlg, IDC_SCREENMODE_RTG, rtg);
 	ew(hDlg, IDC_SCREENMODE_RTG2, rtg);
-	ew(hDlg, IDC_XCENTER, TRUE);
-	ew(hDlg, IDC_YCENTER, TRUE);
+	ew(hDlg, IDC_XCENTER, workprefs.gfx_overscanmode <= OVERSCANMODE_OVERSCAN);
+	ew(hDlg, IDC_YCENTER, workprefs.gfx_overscanmode <= OVERSCANMODE_OVERSCAN);
+	ew(hDlg, IDC_RLMASPECT, TRUE);
 	ew(hDlg, IDC_FRAMERATE, !workprefs.cpu_memory_cycle_exact);
 	ew(hDlg, IDC_LORES, !workprefs.gfx_autoresolution);
 	ew(hDlg, IDC_OVERSCANMODE, TRUE);
@@ -7955,7 +8244,6 @@ static void enable_for_chipsetdlg (HWND hDlg)
 	} else {
 		ew(hDlg, IDC_BLITWAIT, TRUE);
 	}
-	ew(hDlg, IDC_BLITIMM, !workprefs.cpu_cycle_exact);
 
 	ew(hDlg, IDC_GENLOCKMODE, genlock ? TRUE : FALSE);
 	ew(hDlg, IDC_GENLOCKMIX, genlock ? TRUE : FALSE);
@@ -7965,6 +8253,17 @@ static void enable_for_chipsetdlg (HWND hDlg)
 	ew(hDlg, IDC_GENLOCKFILESELECT, genlock && (workprefs.genlock_image >= 6 || (workprefs.genlock_image >= 3 && workprefs.genlock_image < 5)) ? TRUE : FALSE);
 
 	ew(hDlg, IDC_MONITOREMU_MON, workprefs.monitoremu != 0);
+
+	if (workprefs.keyboard_mode == KB_UAE || workprefs.keyboard_mode == KB_A2000_8039) {
+		if (!workprefs.keyboard_nkro) {
+			workprefs.keyboard_nkro = true;
+			CheckDlgButton(hDlg, IDC_KEYBOARDNKRO, TRUE);
+		}
+		ew(hDlg, IDC_KEYBOARDNKRO, FALSE);
+	} else {
+		ew(hDlg, IDC_KEYBOARDNKRO, TRUE);
+	}
+
 }
 
 static const int fakerefreshrates[] = { 50, 60, 100, 120, 0 };
@@ -8061,24 +8360,22 @@ static int display_mode_index (uae_u32 x, uae_u32 y, uae_u32 d)
 	struct MultiDisplay *md = getdisplay(&workprefs, 0);
 
 	j = 0;
-	for (i = 0; md->DisplayModes[i].depth >= 0; i++) {
+	for (i = 0; md->DisplayModes[i].inuse; i++) {
 		if (md->DisplayModes[i].res.width == x &&
-			md->DisplayModes[i].res.height == y &&
-			md->DisplayModes[i].depth == d)
+			md->DisplayModes[i].res.height == y)
 			break;
 		j++;
 	}
 	if (x == 0 && y == 0) {
 		j = 0;
-		for (i = 0; md->DisplayModes[i].depth >= 0; i++) {
+		for (i = 0; md->DisplayModes[i].inuse; i++) {
 			if (md->DisplayModes[i].res.width == md->rect.right - md->rect.left &&
-				md->DisplayModes[i].res.height == md->rect.bottom - md->rect.top &&
-				md->DisplayModes[i].depth == d)
+				md->DisplayModes[i].res.height == md->rect.bottom - md->rect.top)
 				break;
 			j++;
 		}
 	}
-	if(md->DisplayModes[i].depth < 0)
+	if(!md->DisplayModes[i].inuse)
 		j = -1;
 	return j;
 }
@@ -8197,68 +8494,19 @@ void init_da (HWND hDlg)
 static int gui_display_depths[3];
 static void init_display_mode (HWND hDlg)
 {
-	int d, d2, index;
-	int i, cnt;
+	int index;
 	struct MultiDisplay *md = getdisplay(&workprefs, 0);
 	struct monconfig *gm = &workprefs.gfx_monitor[0];
-
-	switch (workprefs.color_mode)
-	{
-	case 2:
-		d = 16;
-		break;
-	case 5:
-	default:
-		d = 32;
-		break;
-	}
-
-	if (workprefs.gfx_apmode[0].gfx_fullscreen) {
-		d2 = d;
-		if ((index = WIN32GFX_AdjustScreenmode (md, &gm->gfx_size_fs.width, &gm->gfx_size_fs.height, &d2)) >= 0) {
-			switch (d2)
-			{
-			case 15:
-			case 16:
-				workprefs.color_mode = 2;
-				d = 2;
-				break;
-			case 32:
-			default:
-				workprefs.color_mode = 5;
-				d = 4;
-				break;
-			}
-		}
-	} else {
-		d = d / 8;
-	}
 
 	if (gm->gfx_size_fs.special == WH_NATIVE) {
 		int cnt = (int)xSendDlgItemMessage (hDlg, IDC_RESOLUTION, CB_GETCOUNT, 0, 0);
 		xSendDlgItemMessage (hDlg, IDC_RESOLUTION, CB_SETCURSEL, cnt - 1, 0);
-		index = display_mode_index (gm->gfx_size_fs.width, gm->gfx_size_fs.height, d);
+		index = display_mode_index (gm->gfx_size_fs.width, gm->gfx_size_fs.height, 4);
 	} else {
-		index = display_mode_index (gm->gfx_size_fs.width, gm->gfx_size_fs.height, d);
+		index = display_mode_index (gm->gfx_size_fs.width, gm->gfx_size_fs.height, 4);
 		if (index >= 0)
 			xSendDlgItemMessage (hDlg, IDC_RESOLUTION, CB_SETCURSEL, md->DisplayModes[index].residx, 0);
 		gm->gfx_size_fs.special = 0;
-	}
-	xSendDlgItemMessage(hDlg, IDC_RESOLUTIONDEPTH, CB_RESETCONTENT, 0, 0);
-	cnt = 0;
-	gui_display_depths[0] = gui_display_depths[1] = gui_display_depths[2] = -1;
-	if (index >= 0) {
-		for (i = 0; md->DisplayModes[i].depth >= 0; i++) {
-			if (md->DisplayModes[i].depth > 1 && md->DisplayModes[i].residx == md->DisplayModes[index].residx) {
-				TCHAR tmp[64];
-				_stprintf (tmp, _T("%d"), md->DisplayModes[i].depth * 8);
-				xSendDlgItemMessage(hDlg, IDC_RESOLUTIONDEPTH, CB_ADDSTRING, 0, (LPARAM)tmp);
-				if (md->DisplayModes[i].depth == d)
-					xSendDlgItemMessage (hDlg, IDC_RESOLUTIONDEPTH, CB_SETCURSEL, cnt, 0);
-				gui_display_depths[cnt] = md->DisplayModes[i].depth;
-				cnt++;
-			}
-		}
 	}
 	init_frequency_combo (hDlg, index);
 
@@ -8466,12 +8714,14 @@ static void values_to_displaydlg (HWND hDlg)
 
 	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_RESETCONTENT, 0, 0);
 	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("TV (narrow)"));
-	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("TV (standard"));
+	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("TV (standard)"));
 	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("TV (wide)"));
 	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("Overscan"));
 	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("Overscan+"));
 	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("Extreme"));
 	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("Ultra extreme debug"));
+	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("Ultra extreme debug (HV)"));
+	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_ADDSTRING, 0, (LPARAM)_T("Ultra extreme debug (C)"));
 	xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_SETCURSEL, workprefs.gfx_overscanmode, 0);
 
 	xSendDlgItemMessage(hDlg, IDC_AUTORESOLUTIONSELECT, CB_RESETCONTENT, 0, 0);
@@ -8502,8 +8752,9 @@ static void values_to_displaydlg (HWND hDlg)
 	CheckDlgButton(hDlg, IDC_GRAYSCALE, workprefs.gfx_grayscale);
 	CheckDlgButton(hDlg, IDC_RESYNCBLANK, workprefs.gfx_monitorblankdelay > 0);
 
-	CheckDlgButton (hDlg, IDC_XCENTER, workprefs.gfx_xcenter);
-	CheckDlgButton (hDlg, IDC_YCENTER, workprefs.gfx_ycenter);
+	CheckDlgButton(hDlg, IDC_XCENTER, workprefs.gfx_overscanmode <= OVERSCANMODE_OVERSCAN ? workprefs.gfx_xcenter : FALSE);
+	CheckDlgButton(hDlg, IDC_YCENTER, workprefs.gfx_overscanmode <= OVERSCANMODE_OVERSCAN ? workprefs.gfx_ycenter : FALSE);
+	CheckDlgButton(hDlg, IDC_RLMASPECT, workprefs.gfx_keep_aspect);
 
 	xSendDlgItemMessage(hDlg, IDC_DISPLAY_BUFFERCNT, CB_RESETCONTENT, 0, 0);
 #if 0
@@ -8530,8 +8781,8 @@ static void init_resolution_combo (HWND hDlg)
 
 	idx = -1;
 	xSendDlgItemMessage(hDlg, IDC_RESOLUTION, CB_RESETCONTENT, 0, 0);
-	for (i = 0; md->DisplayModes[i].depth >= 0; i++) {
-		if (md->DisplayModes[i].depth > 1 && md->DisplayModes[i].residx != idx) {
+	for (i = 0; md->DisplayModes[i].inuse; i++) {
+		if (md->DisplayModes[i].residx != idx) {
 			_stprintf (tmp, _T("%dx%d%s"), md->DisplayModes[i].res.width, md->DisplayModes[i].res.height, md->DisplayModes[i].lace ? _T("i") : _T(""));
 			if (md->DisplayModes[i].rawmode)
 				_tcscat (tmp, _T(" (*)"));
@@ -8763,8 +9014,12 @@ static void values_from_displaydlg (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 		xSendDlgItemMessage (hDlg, IDC_FRAMERATE2, TBM_SETPOS, TRUE, (LPARAM)cr->rate);
 	}
 
-	workprefs.gfx_xcenter = ischecked (hDlg, IDC_XCENTER) ? 2 : 0; /* Smart centering */
-	workprefs.gfx_ycenter = ischecked (hDlg, IDC_YCENTER) ? 2 : 0; /* Smart centering */
+	if (workprefs.gfx_overscanmode <= OVERSCANMODE_OVERSCAN) {
+		/* Smart centering */
+		workprefs.gfx_xcenter = ischecked (hDlg, IDC_XCENTER) ? 2 : 0;
+		workprefs.gfx_ycenter = ischecked (hDlg, IDC_YCENTER) ? 2 : 0;
+	}
+	workprefs.gfx_keep_aspect = ischecked(hDlg, IDC_RLMASPECT);
 	workprefs.gfx_variable_sync = ischecked(hDlg, IDC_DISPLAY_VARSYNC) ? 1 : 0;
 	workprefs.gfx_windowed_resize = ischecked(hDlg, IDC_DISPLAY_RESIZE);
 
@@ -8788,36 +9043,24 @@ static void values_from_displaydlg (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 	bool native = false;
 	struct MultiDisplay *md = getdisplay(&workprefs, 0);
 	posn1 = xSendDlgItemMessage (hDlg, IDC_RESOLUTION, CB_GETCURSEL, 0, 0);
-	int posn2 = xSendDlgItemMessage (hDlg, IDC_RESOLUTIONDEPTH, CB_GETCURSEL, 0, 0);
 	if (posn1 != CB_ERR) {
-		if (posn2 == CB_ERR)
-			posn2 = 0;
 		workprefs.gfx_monitor[0].gfx_size_fs.special = 0;
-		for (dmode = 0; md->DisplayModes[dmode].depth >= 0; dmode++) {
+		for (dmode = 0; md->DisplayModes[dmode].inuse; dmode++) {
 			if (md->DisplayModes[dmode].residx == posn1)
 				break;
 		}
-		if (md->DisplayModes[dmode].depth <= 0) {
-			for (dmode = 0; md->DisplayModes[dmode].depth >= 0; dmode++) {
+		if (!md->DisplayModes[dmode].inuse) {
+			for (dmode = 0; md->DisplayModes[dmode].inuse; dmode++) {
 				if (md->DisplayModes[dmode].res.width == md->rect.right - md->rect.left &&
-					md->DisplayModes[dmode].res.height == md->rect.bottom - md->rect.top &&
-					md->DisplayModes[dmode].depth == gui_display_depths[posn2])
+					md->DisplayModes[dmode].res.height == md->rect.bottom - md->rect.top)
 					{
 						workprefs.gfx_monitor[0].gfx_size_fs.special = WH_NATIVE;
 						break;
 				}
 			}
-			if (md->DisplayModes[dmode].depth <= 0)
+			if (!md->DisplayModes[dmode].inuse) {
 				dmode = -1;
-		} else {
-			i = dmode;
-			while (md->DisplayModes[dmode].residx == posn1) {
-				if (md->DisplayModes[dmode].depth == gui_display_depths[posn2])
-					break;
-				dmode++;
 			}
-			if (md->DisplayModes[dmode].residx != posn1)
-				dmode = i;
 		}
 	}
 
@@ -8839,22 +9082,9 @@ static void values_from_displaydlg (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 			posn = xSendDlgItemMessage(hDlg, IDC_OVERSCANMODE, CB_GETCURSEL, 0, 0);
 			if (posn != CB_ERR)
 				workprefs.gfx_overscanmode = posn;
-		} else if ((LOWORD (wParam) == IDC_RESOLUTION || LOWORD(wParam) == IDC_RESOLUTIONDEPTH) && dmode >= 0) {
+		} else if (LOWORD (wParam) == IDC_RESOLUTION && dmode >= 0) {
 			workprefs.gfx_monitor[0].gfx_size_fs.width  = md->DisplayModes[dmode].res.width;
 			workprefs.gfx_monitor[0].gfx_size_fs.height = md->DisplayModes[dmode].res.height;
-			switch(md->DisplayModes[dmode].depth)
-			{
-			case 2:
-				workprefs.color_mode = 2;
-				break;
-			case 3:
-			case 4:
-				workprefs.color_mode = 5;
-				break;
-			default:
-				workprefs.color_mode = 0;
-				break;
-			}
 			/* Set the Int boxes */
 			SetDlgItemInt (hDlg, IDC_XSIZE, workprefs.gfx_monitor[0].gfx_size_win.width, FALSE);
 			SetDlgItemInt (hDlg, IDC_YSIZE, workprefs.gfx_monitor[0].gfx_size_win.height, FALSE);
@@ -8889,8 +9119,11 @@ static INT_PTR CALLBACK DisplayDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 {
 	static int recursive = 0;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -8980,35 +9213,42 @@ static void values_to_chipsetdlg (HWND hDlg)
 
 	switch(workprefs.chipset_mask)
 	{
-	case 0:
-		CheckRadioButton(hDlg, IDC_OCS, IDC_AGA, IDC_OCS + 0);
+	case CSMASK_A1000_NOEHB:
+		CheckRadioButton(hDlg, IDC_OCS, IDC_OCSA1000NOEHB, IDC_OCS + 6);
+		break;
+	case CSMASK_A1000:
+		CheckRadioButton(hDlg, IDC_OCS, IDC_OCSA1000, IDC_OCS + 5);
+		break;
+	case CSMASK_OCS:
+		CheckRadioButton(hDlg, IDC_OCS, IDC_OCSA1000, IDC_OCS + 0);
 		break;
 	case CSMASK_ECS_AGNUS:
-		CheckRadioButton(hDlg, IDC_OCS, IDC_AGA, IDC_OCS + 1);
+		CheckRadioButton(hDlg, IDC_OCS, IDC_OCSA1000, IDC_OCS + 1);
 		break;
 	case CSMASK_ECS_DENISE:
-		CheckRadioButton(hDlg, IDC_OCS, IDC_AGA, IDC_OCS + 2);
+		CheckRadioButton(hDlg, IDC_OCS, IDC_OCSA1000, IDC_OCS + 2);
 		break;
 	case CSMASK_ECS_AGNUS | CSMASK_ECS_DENISE:
-		CheckRadioButton(hDlg, IDC_OCS, IDC_AGA, IDC_OCS + 3);
+		CheckRadioButton(hDlg, IDC_OCS, IDC_OCSA1000, IDC_OCS + 3);
 		break;
 	case CSMASK_AGA:
 	case CSMASK_ECS_AGNUS | CSMASK_ECS_DENISE | CSMASK_AGA:
-		CheckRadioButton(hDlg, IDC_OCS, IDC_AGA, IDC_OCS + 4);
+		CheckRadioButton(hDlg, IDC_OCS, IDC_OCSA1000, IDC_OCS + 4);
 		break;
 	}
 	CheckDlgButton(hDlg, IDC_NTSC, workprefs.ntscmode);
 	CheckDlgButton(hDlg, IDC_GENLOCK, workprefs.genlock);
 	CheckDlgButton(hDlg, IDC_BLITIMM, workprefs.immediate_blits);
 	CheckDlgButton(hDlg, IDC_BLITWAIT, workprefs.waiting_blits);
-	CheckDlgButton(hDlg, IDC_KEYBOARD_CONNECTED, workprefs.keyboard_connected);
-	CheckDlgButton(hDlg, IDC_SUBPIXEL, workprefs.chipset_hr);
+	CheckDlgButton(hDlg, IDC_KEYBOARDNKRO, workprefs.keyboard_nkro);
+	xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_SETCURSEL, workprefs.keyboard_mode + 1, 0);
 	xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_SETCURSEL, workprefs.cs_hvcsync, 0);
 
 	CheckRadioButton(hDlg, IDC_COLLISION0, IDC_COLLISION3, IDC_COLLISION0 + workprefs.collision_level);
 	CheckDlgButton(hDlg, IDC_CYCLEEXACT, workprefs.cpu_cycle_exact);
 	CheckDlgButton(hDlg, IDC_CYCLEEXACTMEMORY, workprefs.cpu_memory_cycle_exact);
 	xSendDlgItemMessage(hDlg, IDC_CS_EXT, CB_SETCURSEL, workprefs.cs_compatible, 0);
+	xSendDlgItemMessage(hDlg, IDC_DISPLAY_OPTIMIZATION, CB_SETCURSEL, workprefs.cs_optimizations, 0);
 	xSendDlgItemMessage(hDlg, IDC_MONITOREMU, CB_SETCURSEL, workprefs.monitoremu, 0);
 	xSendDlgItemMessage(hDlg, IDC_MONITOREMU_MON, CB_SETCURSEL, workprefs.monitoremu_mon, 0);
 	xSendDlgItemMessage(hDlg, IDC_GENLOCKMODE, CB_SETCURSEL, workprefs.genlock_image, 0);
@@ -9032,8 +9272,11 @@ static void values_from_chipsetdlg (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 
 	workprefs.immediate_blits = ischecked (hDlg, IDC_BLITIMM);
 	workprefs.waiting_blits = ischecked (hDlg, IDC_BLITWAIT) ? 1 : 0;
-	workprefs.chipset_hr = ischecked(hDlg, IDC_SUBPIXEL);
-	workprefs.keyboard_connected = ischecked(hDlg, IDC_KEYBOARD_CONNECTED) ? 1 : 0;
+	workprefs.keyboard_nkro = ischecked(hDlg, IDC_KEYBOARDNKRO);
+	nn = xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_GETCURSEL, 0, 0);
+	if (nn != CB_ERR) {
+		workprefs.keyboard_mode = nn - 1;
+	}
 	int val = xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_GETCURSEL, 0, 0L);
 	if (val != CB_ERR)
 		workprefs.cs_hvcsync = val;
@@ -9082,14 +9325,17 @@ static void values_from_chipsetdlg (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 		}
 	}
 
-	workprefs.collision_level = ischecked (hDlg, IDC_COLLISION0) ? 0
-		: ischecked (hDlg, IDC_COLLISION1) ? 1
-		: ischecked (hDlg, IDC_COLLISION2) ? 2 : 3;
-	workprefs.chipset_mask = ischecked (hDlg, IDC_OCS) ? 0
-		: ischecked (hDlg, IDC_ECS_AGNUS) ? CSMASK_ECS_AGNUS
-		: ischecked (hDlg, IDC_ECS_DENISE) ? CSMASK_ECS_DENISE
-		: ischecked (hDlg, IDC_ECS) ? CSMASK_ECS_AGNUS | CSMASK_ECS_DENISE
+	workprefs.collision_level = ischecked(hDlg, IDC_COLLISION0) ? 0
+		: ischecked(hDlg, IDC_COLLISION1) ? 1
+		: ischecked(hDlg, IDC_COLLISION2) ? 2 : 3;
+	workprefs.chipset_mask = ischecked(hDlg, IDC_OCS) ? CSMASK_OCS
+		: ischecked(hDlg, IDC_OCSA1000NOEHB) ? CSMASK_A1000_NOEHB
+		: ischecked(hDlg, IDC_OCSA1000) ? CSMASK_A1000
+		: ischecked(hDlg, IDC_ECS_AGNUS) ? CSMASK_ECS_AGNUS
+		: ischecked(hDlg, IDC_ECS_DENISE) ? CSMASK_ECS_DENISE
+		: ischecked(hDlg, IDC_ECS) ? CSMASK_ECS_AGNUS | CSMASK_ECS_DENISE
 		: CSMASK_AGA | CSMASK_ECS_AGNUS | CSMASK_ECS_DENISE;
+
 	n1 = ischecked (hDlg, IDC_NTSC);
 	if (workprefs.ntscmode != n1) {
 		workprefs.ntscmode = n1;
@@ -9099,6 +9345,10 @@ static void values_from_chipsetdlg (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 		workprefs.cs_compatible = nn;
 		cs_compatible = nn;
 		built_in_chipset_prefs (&workprefs);
+	}
+	nn = xSendDlgItemMessage(hDlg, IDC_DISPLAY_OPTIMIZATION, CB_GETCURSEL, 0, 0);
+	if (nn != CB_ERR) {
+		workprefs.cs_optimizations = nn;
 	}
 	nn = xSendDlgItemMessage(hDlg, IDC_MONITOREMU, CB_GETCURSEL, 0, 0);
 	if (nn != CB_ERR)
@@ -9134,19 +9384,71 @@ static void setgenlock(HWND hDlg)
 	}
 }
 
+static void appendkbmcurom(TCHAR *s, bool hasrom)
+{
+	if (!hasrom) {
+		_tcscat(s, _T(" [ROM not found]"));
+	}
+}
+
 static INT_PTR CALLBACK ChipsetDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	static int recursive = 0;
 	TCHAR buffer[MAX_DPATH], tmp[MAX_DPATH];
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg) {
 	case WM_INITDIALOG:
 	{
 		pages[CHIPSET_ID] = hDlg;
 		currentpage = CHIPSET_ID;
+		int ids1[] = { 321, -1 };
+		int ids2[] = { 322, -1 };
+		int ids3[] = { 323, -1 };
+		struct romlist *has65001 = NULL;
+		struct romlist *has657036 = getromlistbyids(ids1, NULL);
+		struct romlist *has6805 = getromlistbyids(ids2, NULL);
+		struct romlist *has8039 = getromlistbyids(ids3, NULL);
+
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_RESETCONTENT, 0, 0);
+		WIN32GUI_LoadUIString(IDS_KEYBOARD_DISCONNECTED, tmp, sizeof(tmp) / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_ADDSTRING, 0, (LPARAM)tmp);
+		WIN32GUI_LoadUIString(IDS_KEYBOARD_HIGHLEVEL, tmp, sizeof(tmp) / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_ADDSTRING, 0, (LPARAM)tmp);
+		_tcscpy(tmp, _T("A500 / A500+ (6570-036 MCU)"));
+		appendkbmcurom(tmp, has657036);
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_ADDSTRING, 0, tmp);
+		_tcscpy(tmp, _T("A600 (6570-036 MCU)"));
+		appendkbmcurom(tmp, has657036);
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_ADDSTRING, 0, tmp);
+		_tcscpy(tmp, _T("A1000 (6500-1 MCU. ROM not yet dumped)"));
+		appendkbmcurom(tmp, has65001);
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_ADDSTRING, 0, tmp);
+		_tcscpy(tmp, _T("A1000 (6570-036 MCU)"));
+		appendkbmcurom(tmp, has657036);
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_ADDSTRING, 0, tmp);
+		_tcscpy(tmp, _T("A1200 (68HC05C MCU)"));
+		appendkbmcurom(tmp, has6805);
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_ADDSTRING, 0, tmp);
+		_tcscpy(tmp, _T("A2000 (Cherry, 8039 MCU)"));
+		appendkbmcurom(tmp, has8039);
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_ADDSTRING, 0, tmp);
+		_tcscpy(tmp, _T("A2000/A3000/A4000 (6570-036 MCU)"));
+		appendkbmcurom(tmp, has657036);
+		xSendDlgItemMessage(hDlg, IDC_KEYBOARDMODE, CB_ADDSTRING, 0, tmp);
+
+		xSendDlgItemMessage(hDlg, IDC_DISPLAY_OPTIMIZATION, CB_RESETCONTENT, 0, 0);
+		WIN32GUI_LoadUIString(IDS_DISPLAY_OPTIMIZATION_FULL, tmp, sizeof(tmp) / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_DISPLAY_OPTIMIZATION, CB_ADDSTRING, 0, (LPARAM)tmp);
+		WIN32GUI_LoadUIString(IDS_DISPLAY_OPTIMIZATION_PARTIAL, tmp, sizeof(tmp) / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_DISPLAY_OPTIMIZATION, CB_ADDSTRING, 0, (LPARAM)tmp);
+		WIN32GUI_LoadUIString(IDS_DISPLAY_OPTIMIZATION_NONE, tmp, sizeof(tmp) / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_DISPLAY_OPTIMIZATION, CB_ADDSTRING, 0, (LPARAM)tmp);
 
 		xSendDlgItemMessage(hDlg, IDC_CS_EXT, CB_RESETCONTENT, 0, 0);
 		xSendDlgItemMessage(hDlg, IDC_CS_EXT, CB_ADDSTRING, 0, (LPARAM)_T("Custom"));
@@ -9204,9 +9506,18 @@ static INT_PTR CALLBACK ChipsetDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 		}
 
 		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_RESETCONTENT, 0, 0);
-		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_ADDSTRING, 0, (LPARAM)_T("Combined"));
-		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_ADDSTRING, 0, (LPARAM)_T("Composite Sync"));
-		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_ADDSTRING, 0, (LPARAM)_T("H/V Sync"));
+		WIN32GUI_LoadUIString(IDS_SYNCMODE_COMBINED, buffer, sizeof buffer / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_ADDSTRING, 0, (LPARAM)buffer);
+		WIN32GUI_LoadUIString(IDS_SYNCMODE_CSYNC, buffer, sizeof buffer / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_ADDSTRING, 0, (LPARAM)buffer);
+		WIN32GUI_LoadUIString(IDS_SYNCMODE_HVSYNC, buffer, sizeof buffer / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_ADDSTRING, 0, (LPARAM)buffer);
+		WIN32GUI_LoadUIString(IDS_SYNCMODE_COMBINED2, buffer, sizeof buffer / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_ADDSTRING, 0, (LPARAM)buffer);
+		WIN32GUI_LoadUIString(IDS_SYNCMODE_CSYNC2, buffer, sizeof buffer / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_ADDSTRING, 0, (LPARAM)buffer);
+		WIN32GUI_LoadUIString(IDS_SYNCMODE_HVSYNC2, buffer, sizeof buffer / sizeof(TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_CS_HVCSYNC, CB_ADDSTRING, 0, (LPARAM)buffer);
 
 #ifndef	AGA
 		ew(hDlg, IDC_AGA, FALSE);
@@ -9312,8 +9623,6 @@ static void values_to_chipsetdlg2 (HWND hDlg)
 	}
 	CheckDlgButton(hDlg, IDC_CS_COMPATIBLE, workprefs.cs_compatible != 0);
 	CheckDlgButton(hDlg, IDC_CS_RESETWARNING, workprefs.cs_resetwarning);
-	CheckDlgButton(hDlg, IDC_CS_NOEHB, workprefs.cs_denisenoehb);
-	CheckDlgButton(hDlg, IDC_CS_DIPAGNUS, workprefs.cs_dipagnus);
 	CheckDlgButton(hDlg, IDC_CS_KSMIRROR_E0, workprefs.cs_ksmirror_e0);
 	CheckDlgButton(hDlg, IDC_CS_KSMIRROR_A8, workprefs.cs_ksmirror_a8);
 	CheckDlgButton(hDlg, IDC_CS_CIAOVERLAY, workprefs.cs_ciaoverlay);
@@ -9345,6 +9654,9 @@ static void values_to_chipsetdlg2 (HWND hDlg)
 	CheckDlgButton(hDlg, IDC_CS_MEMORYPATTERN, workprefs.cs_memorypatternfill);
 	xSendDlgItemMessage(hDlg, IDC_CS_UNMAPPED, CB_SETCURSEL, workprefs.cs_unmapped_space, 0);
 	xSendDlgItemMessage(hDlg, IDC_CS_CIASYNC, CB_SETCURSEL, workprefs.cs_eclocksync, 0);
+	xSendDlgItemMessage(hDlg, IDC_CS_AGNUSMODEL, CB_SETCURSEL, workprefs.cs_agnusmodel, 0);
+	xSendDlgItemMessage(hDlg, IDC_CS_AGNUSSIZE, CB_SETCURSEL, workprefs.cs_agnussize, 0);
+	xSendDlgItemMessage(hDlg, IDC_CS_DENISEMODEL, CB_SETCURSEL, workprefs.cs_denisemodel, 0);
 	txt[0] = 0;
 	_stprintf (txt, _T("%d"), workprefs.cs_rtc_adjust);
 	SetDlgItemText(hDlg, IDC_CS_RTCADJUST, txt);
@@ -9365,9 +9677,7 @@ static void values_to_chipsetdlg2 (HWND hDlg)
 		if (workprefs.ntscmode)
 			rev |= 0x10;
 		rev |= (workprefs.chipset_mask & CSMASK_AGA) ? 0x23 : 0;
-		rev |= (currprefs.chipset_mask & CSMASK_ECS_AGNUS) ? 0x20 : 0;
-		if (workprefs.chipmem.size > 1024 * 1024 && (workprefs.chipset_mask & CSMASK_ECS_AGNUS))
-			rev |= 0x21;
+		rev |= (workprefs.chipset_mask & CSMASK_ECS_AGNUS) ? 0x20 : 0;
 		_stprintf (txt, _T("%02X"), rev);
 	}
 	SetDlgItemText(hDlg, IDC_CS_AGNUSREV, txt);
@@ -9404,9 +9714,6 @@ static void values_from_chipsetdlg2 (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 	}
 	workprefs.cs_resetwarning = ischecked (hDlg, IDC_CS_RESETWARNING);
 	workprefs.cs_ciatodbug = ischecked (hDlg, IDC_CS_CIATODBUG);
-	workprefs.cs_denisenoehb = ischecked (hDlg, IDC_CS_NOEHB);
-	workprefs.cs_dipagnus = ischecked (hDlg, IDC_CS_DIPAGNUS);
-	workprefs.cs_agnusbltbusybug = workprefs.cs_dipagnus;
 	workprefs.cs_ksmirror_e0 = ischecked (hDlg, IDC_CS_KSMIRROR_E0);
 	workprefs.cs_ksmirror_a8 = ischecked (hDlg, IDC_CS_KSMIRROR_A8);
 	workprefs.cs_ciaoverlay = ischecked (hDlg, IDC_CS_CIAOVERLAY);
@@ -9444,6 +9751,18 @@ static void values_from_chipsetdlg2 (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 	val = xSendDlgItemMessage(hDlg, IDC_CS_CIASYNC, CB_GETCURSEL, 0, 0L);
 	if (val != CB_ERR)
 		workprefs.cs_eclocksync = val;
+
+	val = xSendDlgItemMessage(hDlg, IDC_CS_AGNUSMODEL, CB_GETCURSEL, 0, 0L);
+	if (val != CB_ERR)
+		workprefs.cs_agnusmodel = val;
+
+	val = xSendDlgItemMessage(hDlg, IDC_CS_AGNUSSIZE, CB_GETCURSEL, 0, 0L);
+	if (val != CB_ERR)
+		workprefs.cs_agnussize = val;
+
+	val = xSendDlgItemMessage(hDlg, IDC_CS_DENISEMODEL, CB_GETCURSEL, 0, 0L);
+	if (val != CB_ERR)
+		workprefs.cs_denisemodel = val;
 
 	cfgfile_compatibility_romtype(&workprefs);
 
@@ -9508,8 +9827,6 @@ static void enable_for_chipsetdlg2 (HWND hDlg)
 	ew(hDlg, IDC_CS_CDTVRAM, e);
 	ew(hDlg, IDC_CS_RESETWARNING, e);
 	ew(hDlg, IDC_CS_CIATODBUG, e);
-	ew(hDlg, IDC_CS_NOEHB, e);
-	ew(hDlg, IDC_CS_DIPAGNUS, e);
 	ew(hDlg, IDC_CS_Z3AUTOCONFIG, e);
 	ew(hDlg, IDC_CS_KSMIRROR_E0, e);
 	ew(hDlg, IDC_CS_KSMIRROR_A8, e);
@@ -9533,6 +9850,9 @@ static void enable_for_chipsetdlg2 (HWND hDlg)
 	ew(hDlg, IDC_CS_CIASYNC, e);
 	ew(hDlg, IDC_CS_CIA, e);
 	ew(hDlg, IDC_CS_MEMORYPATTERN, e);
+	ew(hDlg, IDC_CS_AGNUSMODEL, e);
+	ew(hDlg, IDC_CS_AGNUSSIZE, e);
+	ew(hDlg, IDC_CS_DENISEMODEL, e);
 }
 
 static INT_PTR CALLBACK ChipsetDlgProc2 (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -9540,8 +9860,11 @@ static INT_PTR CALLBACK ChipsetDlgProc2 (HWND hDlg, UINT msg, WPARAM wParam, LPA
 	static int recursive = 0;
 	TCHAR tmp[MAX_DPATH];
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg) {
 	case WM_INITDIALOG:
@@ -9554,6 +9877,20 @@ static INT_PTR CALLBACK ChipsetDlgProc2 (HWND hDlg, UINT msg, WPARAM wParam, LPA
 		xSendDlgItemMessage(hDlg, IDC_CS_CIASYNC, CB_ADDSTRING, 0, (LPARAM)_T("68000"));
 		xSendDlgItemMessage(hDlg, IDC_CS_CIASYNC, CB_ADDSTRING, 0, (LPARAM)_T("Gayle"));
 		xSendDlgItemMessage(hDlg, IDC_CS_CIASYNC, CB_ADDSTRING, 0, (LPARAM)_T("68000 Alternate"));
+		xSendDlgItemMessage(hDlg, IDC_CS_AGNUSMODEL, CB_RESETCONTENT, 0, 0L);
+		xSendDlgItemMessage(hDlg, IDC_CS_AGNUSMODEL, CB_ADDSTRING, 0, (LPARAM)_T("Auto"));
+		xSendDlgItemMessage(hDlg, IDC_CS_AGNUSMODEL, CB_ADDSTRING, 0, (LPARAM)_T("Velvet"));
+		xSendDlgItemMessage(hDlg, IDC_CS_AGNUSMODEL, CB_ADDSTRING, 0, (LPARAM)_T("A1000"));
+		xSendDlgItemMessage(hDlg, IDC_CS_AGNUSSIZE, CB_RESETCONTENT, 0, 0L);
+		xSendDlgItemMessage(hDlg, IDC_CS_AGNUSSIZE, CB_ADDSTRING, 0, (LPARAM)_T("Auto"));
+		xSendDlgItemMessage(hDlg, IDC_CS_AGNUSSIZE, CB_ADDSTRING, 0, (LPARAM)_T("512k"));
+		xSendDlgItemMessage(hDlg, IDC_CS_AGNUSSIZE, CB_ADDSTRING, 0, (LPARAM)_T("1M"));
+		xSendDlgItemMessage(hDlg, IDC_CS_AGNUSSIZE, CB_ADDSTRING, 0, (LPARAM)_T("2M"));
+		xSendDlgItemMessage(hDlg, IDC_CS_DENISEMODEL, CB_RESETCONTENT, 0, 0L);
+		xSendDlgItemMessage(hDlg, IDC_CS_DENISEMODEL, CB_ADDSTRING, 0, (LPARAM)_T("Auto"));
+		xSendDlgItemMessage(hDlg, IDC_CS_DENISEMODEL, CB_ADDSTRING, 0, (LPARAM)_T("Velvet"));
+		xSendDlgItemMessage(hDlg, IDC_CS_DENISEMODEL, CB_ADDSTRING, 0, (LPARAM)_T("A1000 No-EHB"));
+		xSendDlgItemMessage(hDlg, IDC_CS_DENISEMODEL, CB_ADDSTRING, 0, (LPARAM)_T("A1000"));
 		xSendDlgItemMessage(hDlg, IDC_CS_UNMAPPED, CB_RESETCONTENT, 0, 0L);
 		WIN32GUI_LoadUIString(IDS_UNMAPPED_ADDRESS, tmp, sizeof tmp / sizeof(TCHAR));
 		TCHAR *p1 = tmp;
@@ -9603,15 +9940,17 @@ static void enable_for_memorydlg (HWND hDlg)
 	z3 = FALSE;
 	fast = FALSE;
 #endif
-	ew (hDlg, IDC_Z3TEXT, z3);
-	ew (hDlg, IDC_Z3FASTRAM, z3);
-	ew (hDlg, IDC_Z3FASTMEM, z3);
-	ew (hDlg, IDC_Z3CHIPRAM, z3);
-	ew (hDlg, IDC_Z3CHIPMEM, z3);
-	ew (hDlg, IDC_FASTMEM, true);
-	ew (hDlg, IDC_FASTRAM, true);
-	ew (hDlg, IDC_Z3MAPPING, z3);
-	ew (hDlg, IDC_FASTTEXT, true);
+	ew(hDlg, IDC_Z3TEXT, z3);
+	ew(hDlg, IDC_Z3FASTRAM, z3);
+	ew(hDlg, IDC_Z3FASTMEM, z3);
+	ew(hDlg, IDC_Z3CHIPRAM, z3);
+	ew(hDlg, IDC_Z3CHIPMEM, z3);
+	ew(hDlg, IDC_FASTMEM, true);
+	ew(hDlg, IDC_FASTRAM, true);
+	ew(hDlg, IDC_CPUSLOTMEM, z3);
+	ew(hDlg, IDC_CPUSLOTRAM, z3);
+	ew(hDlg, IDC_Z3MAPPING, z3);
+	ew(hDlg, IDC_FASTTEXT, true);
 
 	bool isfast = fastram_select >= MAX_STANDARD_RAM_BOARDS && fastram_select < MAX_STANDARD_RAM_BOARDS + 2 * MAX_RAM_BOARDS && fastram_select_ramboard && fastram_select_ramboard->size;
 	ew(hDlg, IDC_AUTOCONFIG_MANUFACTURER, isfast && !manual);
@@ -9952,11 +10291,12 @@ static void setfastram_selectmenu(HWND hDlg, int mode)
 	enable_for_memorydlg(hDlg);
 }
 
-extern uae_u32 natmem_reserved_size;
+extern size_t natmem_reserved_size;
 static void setmax32bitram (HWND hDlg)
 {
-	TCHAR tmp[256];
-	uae_u32 size32 = 0, z3size_uae = 0, z3size_real = 0;
+	TCHAR tmp[256], tmp2[256];
+	uae_u32 size32 = 0;
+	size_t z3size_uae = 0, z3size_real = 0;
 
 	z3size_uae = natmem_reserved_size >= expamem_z3_pointer_uae ? natmem_reserved_size - expamem_z3_pointer_uae : 0;
 	z3size_real = natmem_reserved_size >= expamem_z3_pointer_real ? natmem_reserved_size - expamem_z3_pointer_real : 0;
@@ -9976,33 +10316,55 @@ static void setmax32bitram (HWND hDlg)
 	if (size32 >= first)
 		size32 -= first;
 
-	_stprintf (tmp, L"Configured 32-bit address space: %dM, reserved: %dM, Z3 available: %dM (UAE), %dM (Real)",
-		size32 / (1024 * 1024), (natmem_reserved_size - 256 * 1024 * 1024) / (1024 * 1024), z3size_uae / (1024 * 1024), z3size_real / (1024 * 1024));
+	WIN32GUI_LoadUIString(IDS_MEMINFO, tmp2, sizeof(tmp2) / sizeof(TCHAR));
+	_stprintf (tmp, tmp2, size32 / (1024 * 1024),
+		(uae_u32)((natmem_reserved_size - 256 * 1024 * 1024) / (1024 * 1024)),
+		(uae_u32)(z3size_uae / (1024 * 1024)),
+		(uae_u32)(z3size_real / (1024 * 1024)));
 	SetDlgItemText (hDlg, IDC_MAX32RAM, tmp);
+}
+
+static void copycpuboardmem(bool tomem)
+{
+	int maxmem = cpuboard_maxmemory(&workprefs);
+
+	if (tomem) {
+		if (cpuboard_memorytype(&workprefs) == BOARD_MEMORY_Z2) {
+			workprefs.cpuboardmem1.size = workprefs.fastmem[0].size;
+		}
+		if (cpuboard_memorytype(&workprefs) == BOARD_MEMORY_25BITMEM) {
+			workprefs.cpuboardmem1.size = workprefs.mem25bit.size;
+		}
+		if (cpuboard_memorytype(&workprefs) == BOARD_MEMORY_HIGHMEM) {
+			workprefs.cpuboardmem1.size = workprefs.mbresmem_high.size;
+		}
+		if (workprefs.cpuboardmem1.size > maxmem) {
+			workprefs.cpuboardmem1.size = maxmem;
+		}
+	} else {
+		if (workprefs.cpuboardmem1.size > maxmem) {
+			workprefs.cpuboardmem1.size = maxmem;
+		}
+		if (cpuboard_memorytype(&workprefs) == BOARD_MEMORY_Z2) {
+			workprefs.fastmem[0].size = workprefs.cpuboardmem1.size;
+		}
+		if (cpuboard_memorytype(&workprefs) == BOARD_MEMORY_25BITMEM) {
+			workprefs.mem25bit.size = workprefs.cpuboardmem1.size;
+		}
+		if (cpuboard_memorytype(&workprefs) == BOARD_MEMORY_HIGHMEM) {
+			workprefs.mbresmem_high.size = workprefs.cpuboardmem1.size;
+		}
+		if (workprefs.cpuboard_type == 0) {
+			workprefs.mem25bit.size = 0;
+		}
+	}
 }
 
 static void setcpuboardmemsize(HWND hDlg)
 {
-	if (workprefs.cpuboardmem1.size > cpuboard_maxmemory(&workprefs))
-		workprefs.cpuboardmem1.size = cpuboard_maxmemory(&workprefs);
-
-	if (cpuboard_memorytype(&workprefs) == BOARD_MEMORY_Z2) {
-		workprefs.fastmem[0].size = workprefs.cpuboardmem1.size;
-	}
-	if (cpuboard_memorytype(&workprefs) == BOARD_MEMORY_25BITMEM) {
-		workprefs.mem25bit.size = workprefs.cpuboardmem1.size;
-	}
-	if (workprefs.cpuboard_type == 0) {
-		workprefs.mem25bit.size = 0;
-	}
-
-	if (cpuboard_memorytype(&workprefs) == BOARD_MEMORY_HIGHMEM)
-		workprefs.mbresmem_high.size = workprefs.cpuboardmem1.size;
+	copycpuboardmem(false);
 
 	int maxmem = cpuboard_maxmemory(&workprefs);
-	if (workprefs.cpuboardmem1.size > maxmem) {
-		workprefs.cpuboardmem1.size = maxmem;
-	}
 	if (maxmem <= 8 * 1024 * 1024)
 		xSendDlgItemMessage (hDlg, IDC_CPUBOARDMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_CB_MEM, MAX_CB_MEM_Z2));
 	else if (maxmem <= 16 * 1024 * 1024)
@@ -10152,6 +10514,7 @@ static void values_to_memorydlg (HWND hDlg)
 
 	xSendDlgItemMessage (hDlg, IDC_Z3CHIPMEM, TBM_SETPOS, TRUE, mem_size);
 	SetDlgItemText (hDlg, IDC_Z3CHIPRAM, memsize_names[msi_z3chip[mem_size]]);
+
 #if 0
 	mem_size = 0;
 	switch (workprefs.mbresmem_low_size) {
@@ -10166,9 +10529,10 @@ static void values_to_memorydlg (HWND hDlg)
 	}
 	xSendDlgItemMessage (hDlg, IDC_MBMEM1, TBM_SETPOS, TRUE, mem_size);
 	SetDlgItemText (hDlg, IDC_MBRAM1, memsize_names[msi_gfx[mem_size]]);
+#endif
 
 	mem_size = 0;
-	switch (workprefs.mbresmem_high_size) {
+	switch (workprefs.mbresmem_high.size) {
 	case 0x00000000: mem_size = 0; break;
 	case 0x00100000: mem_size = 1; break;
 	case 0x00200000: mem_size = 2; break;
@@ -10179,11 +10543,11 @@ static void values_to_memorydlg (HWND hDlg)
 	case 0x04000000: mem_size = 7; break;
 	case 0x08000000: mem_size = 8; break;
 	}
-	xSendDlgItemMessage (hDlg, IDC_MBMEM2, TBM_SETPOS, TRUE, mem_size);
-	SetDlgItemText (hDlg, IDC_MBRAM2, memsize_names[msi_gfx[mem_size]]);
-#endif
-	setmax32bitram (hDlg);
+	xSendDlgItemMessage (hDlg, IDC_CPUSLOTMEM, TBM_SETPOS, TRUE, mem_size);
+	SetDlgItemText (hDlg, IDC_CPUSLOTRAM, memsize_names[msi_cpuboard[mem_size]]);
 
+	setmax32bitram (hDlg);
+	copycpuboardmem(true);
 }
 
 static void fix_values_memorydlg (void)
@@ -10204,64 +10568,111 @@ static void fix_values_memorydlg (void)
 struct romdataentry
 {
 	TCHAR *name;
+	TCHAR *ident;
 	int priority;
+	int id;
 };
 
-static void addromfiles(UAEREG *fkey, HWND hDlg, DWORD d, const TCHAR *path, int type1, int type2)
+static struct romdata *addromfiles(UAEREG *fkey, HWND hDlg, DWORD d, DWORD dtxt, const TCHAR *path, const TCHAR *ident, int type1, int type2, bool all)
 {
 	int idx;
 	TCHAR tmp[MAX_DPATH];
 	TCHAR tmp2[MAX_DPATH];
-	TCHAR seltmp[MAX_DPATH];
+	int seltmp = -1;
 	struct romdata *rdx = NULL;
 	struct romdataentry *rde = xcalloc(struct romdataentry, MAX_ROMMGR_ROMS);
 	int ridx = 0;
+	bool matched = false;
+	struct romdata *foundrd = NULL;
 	
-	if (path)
+	if (path) {
 		rdx = scan_single_rom(path);
+	}
 	idx = 0;
-	seltmp[0] = 0;
-	for (; fkey;) {
-		int size = sizeof(tmp) / sizeof(TCHAR);
-		int size2 = sizeof(tmp2) / sizeof(TCHAR);
-		if (!regenumstr(fkey, idx, tmp, &size, tmp2, &size2))
-			break;
-		if (_tcslen(tmp) == 7 || _tcslen(tmp) == 13) {
-			int group = 0;
-			int subitem = 0;
-			int idx2 = _tstol(tmp + 4);
-			if (_tcslen(tmp) == 13) {
-				group = _tstol(tmp + 8);
-				subitem = _tstol(tmp + 11);
+	if (all) {
+		int ids[3] = { type1, type2 >= 0 ? type2 : -1, -1 };
+		struct romdata **rl = getromdatalistbyids(ids);
+		for (int i = 0; rl[i]; i++) {
+			rde[ridx].name = my_strdup(rl[i]->name);
+			rde[ridx].ident = my_strdup(rl[i]->configname);
+			rde[ridx].id = rl[i]->id;
+			rde[ridx].priority = rl[i]->sortpriority;
+			ridx++;
+		}
+	} else {
+		for (; fkey;) {
+			int size = sizeof(tmp) / sizeof(TCHAR);
+			int size2 = sizeof(tmp2) / sizeof(TCHAR);
+			if (!regenumstr(fkey, idx, tmp, &size, tmp2, &size2)) {
+				break;
 			}
-			if (idx2 >= 0) {
-				struct romdata *rd = getromdatabyidgroup(idx2, group, subitem);
-				for (int i = 0; i < 2; i++) {
-					int type = i ? type2 : type1;
-					if (type) {
-						if (rd && ((((rd->type & ROMTYPE_GROUP_MASK) & (type & ROMTYPE_GROUP_MASK)) && ((rd->type & ROMTYPE_SUB_MASK) == (type & ROMTYPE_SUB_MASK) || !(type & ROMTYPE_SUB_MASK))) ||
-								   (rd->type & type) == ROMTYPE_NONE || (rd->type & type) == ROMTYPE_NOT)) {
-							getromname(rd, tmp);
-							int j;
-							for (j = 0; j < ridx; j++) {
-								if (!_tcsicmp(rde[j].name, tmp)) {
-									break;
+			if (_tcslen(tmp) == 7 || _tcslen(tmp) == 13) {
+				int group = 0;
+				int subitem = 0;
+				int idx2 = _tstol(tmp + 4);
+				if (_tcslen(tmp) == 13) {
+					group = _tstol(tmp + 8);
+					subitem = _tstol(tmp + 11);
+				}
+				if (idx2 >= 0) {
+					struct romdata *rd = getromdatabyidgroup(idx2, group, subitem);
+					for (int i = 0; i < 2; i++) {
+						int type = i ? type2 : type1;
+						if (type) {
+							if (rd && ((((rd->type & ROMTYPE_GROUP_MASK) & (type & ROMTYPE_GROUP_MASK)) && ((rd->type & ROMTYPE_SUB_MASK) == (type & ROMTYPE_SUB_MASK) || !(type & ROMTYPE_SUB_MASK))) ||
+									   (rd->type & type) == ROMTYPE_NONE || (rd->type & type) == ROMTYPE_NOT)) {
+								getromname(rd, tmp);
+								int j;
+								for (j = 0; j < ridx; j++) {
+									if (!_tcsicmp(rde[j].name, tmp)) {
+										break;
+									}
 								}
+								if (j >= ridx) {
+									rde[ridx].name = my_strdup(tmp);
+									rde[ridx].ident = my_strdup(rd->configname);
+									rde[ridx].priority = rd->sortpriority;
+									rde[ridx].id = rd->id;
+									ridx++;
+								}
+								if (rd == rdx) {
+									seltmp = rde[j].id;
+									matched = true;
+								}
+								break;
 							}
-							if (j >= ridx) {
-								rde[ridx].name = my_strdup(tmp);
-								rde[ridx].priority = rd->sortpriority;
-								ridx++;
-							}
-							if (rd == rdx)
-								_tcscpy(seltmp, tmp);
-							break;
 						}
 					}
 				}
 			}
+			idx++;
 		}
-		idx++;
+	}
+
+
+
+	if (!matched && ident && ident[0] == ':' && ident[1]) {
+		for (int i = 0; i < ridx; i++) {
+			if (rde[i].ident && !_tcscmp(rde[i].ident, ident + 1)) {
+				seltmp = rde[i].id;
+				matched = true;
+				break;
+			}
+		}
+	}
+
+	// still not found? Must be custom rom without romscanner result.
+	if (!matched && ident && ident[0] == ':' && ident[1]) {
+		struct romdata *rd = getrombyident(ident + 1);
+		if (rd != NULL) {
+			rde[ridx].name = my_strdup(rd->name);
+			rde[ridx].ident = my_strdup(rd->configname);
+			rde[ridx].priority = rd->sortpriority;
+			rde[ridx].id = rd->id;
+			seltmp = rde[ridx].id;
+			matched = true;
+			ridx++;
+		}
 	}
 
 	for (int i = 0; i < ridx; i++) {
@@ -10279,22 +10690,49 @@ static void addromfiles(UAEREG *fkey, HWND hDlg, DWORD d, const TCHAR *path, int
 		}
 	}
 
+	struct romdataentry *selrde = NULL;
+	int selidx = -1;
+	for (int i = 0; i < ridx; i++) {
+		if (rde[i].id == seltmp) {
+			selrde = &rde[i];
+			selidx = i + 1;
+			break;
+		}
+	}
+
 	xSendDlgItemMessage(hDlg, d, CB_RESETCONTENT, 0, 0);
 	xSendDlgItemMessage(hDlg, d, CB_ADDSTRING, 0, (LPARAM)_T(""));
 	for (int i = 0; i < ridx; i++) {
 		struct romdataentry *rdep = &rde[i];
 		xSendDlgItemMessage(hDlg, d, CB_ADDSTRING, 0, (LPARAM)rdep->name);
-		xfree(rdep->name);
 	}
-	if (seltmp[0])
-		xSendDlgItemMessage(hDlg, d, CB_SELECTSTRING, (WPARAM) -1, (LPARAM) seltmp);
-	else
-		SetDlgItemText(hDlg, d, path);
 
+	if (selrde) {
+		if (d == dtxt) {
+			xSendDlgItemMessage(hDlg, d, CB_SELECTSTRING, (WPARAM)-1, (LPARAM)selrde->name);
+		} else {
+			SetDlgItemText(hDlg, dtxt, path);
+			xSendDlgItemMessage(hDlg, d, CB_SETCURSEL, selidx, 0);
+		}
+		foundrd = getromdatabyid(selrde->id);
+	} else {
+		SetDlgItemText(hDlg, dtxt, path);
+		if (d != dtxt) {
+			xSendDlgItemMessage(hDlg, d, CB_SETCURSEL, selidx, 0);
+		}
+	}
+
+	for (int i = 0; i < ridx; i++) {
+		struct romdataentry *rdep = &rde[i];
+		xfree(rdep->name);
+		xfree(rdep->ident);
+	}
 	xfree(rde);
+
+	return foundrd;
 }
 
-static void getromfile(HWND hDlg, DWORD d, TCHAR *path, int size)
+static void getromfile(HWND hDlg, DWORD d, TCHAR *path, int size, TCHAR *ident)
 {
 	LRESULT val = xSendDlgItemMessage(hDlg, d, CB_GETCURSEL, 0, 0L);
 	if (val == CB_ERR) {
@@ -10308,10 +10746,21 @@ static void getromfile(HWND hDlg, DWORD d, TCHAR *path, int size)
 		rd = getromdatabyname(tmp1);
 		if (rd) {
 			struct romlist *rl = getromlistbyromdata(rd);
-			if (rd->configname)
-				_stprintf(path, _T(":%s"), rd->configname);
-			else if (rl)
+			if (rd->configname) {
+				if (rl) {
+					_tcsncpy(path, rl->path, size);
+				} else {
+					_stprintf(path, _T(":%s"), rd->configname);
+				}
+				if (ident) {
+					_stprintf(ident, _T(":%s"), rd->configname);
+				}
+			} else if (rl) {
 				_tcsncpy(path, rl->path, size);
+				if (rl->rd && rl->rd->configname) {
+					_stprintf(ident, _T(":%s"), rl->rd->configname);
+				}
+			}
 		}
 	}
 }
@@ -10518,6 +10967,31 @@ static const int scsiromselectedmask[] = {
 	EXPANSIONTYPE_PCI_BRIDGE, EXPANSIONTYPE_X86_BRIDGE, EXPANSIONTYPE_RTG,
 	EXPANSIONTYPE_SOUND, EXPANSIONTYPE_NET, EXPANSIONTYPE_FLOPPY, EXPANSIONTYPE_X86_EXPANSION
 };
+static void init_expansion_scsi_id(HWND hDlg)
+{
+	int index;
+	struct boardromconfig *brc = get_device_rom(&workprefs, expansionroms[scsiromselected].romtype, scsiromselectednum, &index);
+	const struct expansionromtype *ert = &expansionroms[scsiromselected];
+	if (brc && ert && ert->id_jumper) {
+		if (SendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_GETCOUNT, 0, 0) < 8) {
+			xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_RESETCONTENT, 0, 0);
+			for (int i = 0; i < 8; i++) {
+				TCHAR tmp[10];
+				_stprintf(tmp, _T("%d"), i);
+				xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_ADDSTRING, 0, (LPARAM)tmp);
+			}
+		}
+		xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_SETCURSEL, brc->roms[index].device_id, 0);
+		ew(hDlg, IDC_SCSIROMID, 1);
+	} else {
+		if (SendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_GETCOUNT, 0, 0) != 1) {
+			xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_RESETCONTENT, 0, 0);
+			xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_ADDSTRING, 0, (LPARAM)_T("-"));
+		}
+		xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_SETCURSEL, 0, 0);
+		ew(hDlg, IDC_SCSIROMID, 0);
+	}
+}
 static void init_expansion2(HWND hDlg, bool init)
 {
 	static int first = -1;
@@ -10633,22 +11107,7 @@ static void init_expansion2(HWND hDlg, bool init)
 	if (scsiromselected > 0)
 		gui_set_string_cursor(scsiromselect_table, hDlg, IDC_SCSIROMSELECT, scsiromselected);
 	xSendDlgItemMessage(hDlg, IDC_SCSIROMSELECTCAT, CB_SETCURSEL, scsiromselectedcatnum, 0);
-
-	xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_RESETCONTENT, 0, 0);
-	int index;
-	struct boardromconfig *brc = get_device_rom(&workprefs, expansionroms[scsiromselected].romtype, scsiromselectednum, &index);
-	const struct expansionromtype *ert = &expansionroms[scsiromselected];
-	if (brc && ert && ert->id_jumper) {
-		for (int i = 0; i < 8; i++) {
-			TCHAR tmp[10];
-			_stprintf(tmp, _T("%d"), i);
-			xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_ADDSTRING, 0, (LPARAM)tmp);
-		}
-	} else {
-		xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_ADDSTRING, 0, (LPARAM)_T("-"));
-		xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_SETCURSEL, 0, 0);
-		ew(hDlg, IDC_SCSIROMID, 0);
-	}
+	init_expansion_scsi_id(hDlg);
 }
 
 
@@ -10668,14 +11127,18 @@ static void values_to_expansion2dlg_sub(HWND hDlg)
 	}
 	int index;
 	struct boardromconfig *brc = get_device_rom(&workprefs, expansionroms[scsiromselected].romtype, scsiromselectednum, &index);
-	if (brc && er->subtypes) {
-		xSendDlgItemMessage(hDlg, IDC_SCSIROMSUBSELECT, CB_SETCURSEL, brc->roms[index].subtype, 0);
-		xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_SETCURSEL, brc->roms[index].device_id, 0);
-		deviceflags |= er->subtypes[brc->roms[index].subtype].deviceflags;
+	if (brc) {
+		if (er->subtypes) {
+			xSendDlgItemMessage(hDlg, IDC_SCSIROMSUBSELECT, CB_SETCURSEL, brc->roms[index].subtype, 0);
+			deviceflags |= er->subtypes[brc->roms[index].subtype].deviceflags;
+		}
 	} else if (srt) {
 		xSendDlgItemMessage(hDlg, IDC_SCSIROMSUBSELECT, CB_SETCURSEL, 0, 0);
-		xSendDlgItemMessage(hDlg, IDC_SCSIROMID, CB_SETCURSEL, 0, 0);
+	} else {
+		ew(hDlg, IDC_SCSIROMID, FALSE);
 	}
+	init_expansion_scsi_id(hDlg);
+
 	xSendDlgItemMessage(hDlg, IDC_SCSIROMSELECTNUM, CB_RESETCONTENT, 0, 0);
 	if (deviceflags & EXPANSIONTYPE_CLOCKPORT) {
 		xSendDlgItemMessage(hDlg, IDC_SCSIROMSELECTNUM, CB_ADDSTRING, 0, (LPARAM)_T("-"));
@@ -10704,7 +11167,7 @@ static void values_from_expansion2dlg(HWND hDlg)
 	bool isnew = false;
 
 	int checked = ischecked(hDlg, IDC_SCSIROMSELECTED);
-	getromfile(hDlg, IDC_SCSIROMFILE, tmp, MAX_DPATH / sizeof(TCHAR));
+	getromfile(hDlg, IDC_SCSIROMFILE, tmp, MAX_DPATH / sizeof(TCHAR), NULL);
 	if (tmp[0] || checked) {
 		const struct expansionromtype *ert = &expansionroms[scsiromselected];
 		if (!get_device_rom(&workprefs, expansionroms[scsiromselected].romtype, scsiromselectednum, &index))
@@ -10716,7 +11179,7 @@ static void values_from_expansion2dlg(HWND hDlg)
 			_tcscpy(brc->roms[index].romfile, _T(":ENABLED"));
 		} else {
 			changed = _tcscmp(tmp, brc->roms[index].romfile) != 0;
-			getromfile(hDlg, IDC_SCSIROMFILE, brc->roms[index].romfile, MAX_DPATH / sizeof(TCHAR));
+			getromfile(hDlg, IDC_SCSIROMFILE, brc->roms[index].romfile, MAX_DPATH / sizeof(TCHAR), NULL);
 		}
 		brc->roms[index].autoboot_disabled = ischecked(hDlg, IDC_SCSIROMFILEAUTOBOOT);
 		brc->roms[index].inserted = ischecked(hDlg, IDC_SCSIROMFILEPCMCIA);
@@ -10768,10 +11231,10 @@ static void values_from_expansion2dlg(HWND hDlg)
 	}
 
 	workprefs.cpuboard_settings = accelerator_gui_item.expansionrom_gui_settings;
-	getromfile(hDlg, IDC_CPUBOARDROMFILE, tmp, sizeof(brc->roms[index].romfile) / sizeof(TCHAR));
+	getromfile(hDlg, IDC_CPUBOARDROMFILE, tmp, sizeof(brc->roms[index].romfile) / sizeof(TCHAR), NULL);
 	if (tmp[0]) {
 		brc = get_device_rom_new(&workprefs, ROMTYPE_CPUBOARD, 0, &index);
-		getromfile(hDlg, IDC_CPUBOARDROMFILE, brc->roms[index].romfile, sizeof(brc->roms[index].romfile) / sizeof(TCHAR));
+		getromfile(hDlg, IDC_CPUBOARDROMFILE, brc->roms[index].romfile, sizeof(brc->roms[index].romfile) / sizeof(TCHAR), NULL);
 	} else {
 		clear_device_rom(&workprefs, ROMTYPE_CPUBOARD, 0, true);
 	}
@@ -10804,7 +11267,7 @@ static void values_to_expansion2_expansion_roms(HWND hDlg, UAEREG *fkey)
 		}
 		ew(hDlg, IDC_SCSIROMFILE, true);
 		ew(hDlg, IDC_SCSIROMCHOOSER, true);
-		hide(hDlg, IDC_SCSIROMFILEAUTOBOOT, 0);
+		hide(hDlg, IDC_SCSIROMFILEAUTOBOOT, !ert->autoboot_jumper);
 		if (romtype & ROMTYPE_NOT) {
 			hide(hDlg, IDC_SCSIROMCHOOSER, 1);
 			hide(hDlg, IDC_SCSIROMFILE, 1);
@@ -10815,7 +11278,7 @@ static void values_to_expansion2_expansion_roms(HWND hDlg, UAEREG *fkey)
 			hide(hDlg, IDC_SCSIROMFILE, 0);
 			hide(hDlg, IDC_SCSIROMSELECTED, 1);
 			setchecked(hDlg, IDC_SCSIROMSELECTED, false);
-			addromfiles(fkey, hDlg, IDC_SCSIROMFILE, brc ? brc->roms[index].romfile : NULL, romtype, romtype_extra);
+			addromfiles(fkey, hDlg, IDC_SCSIROMFILE, IDC_SCSIROMFILE, brc ? brc->roms[index].romfile : NULL, NULL, romtype, romtype_extra, false);
 			setchecked(hDlg, IDC_SCSIROMFILEAUTOBOOT, brc && brc->roms[index].autoboot_disabled);
 		}
 		if (deviceflags & EXPANSIONTYPE_PCMCIA) {
@@ -10937,8 +11400,6 @@ static void enable_for_expansion2dlg (HWND hDlg)
 	ew(hDlg, IDC_CATWEASEL, en);
 	ew(hDlg, IDC_SANA2, en);
 
-	ew(hDlg, IDC_CS_CD32FMV, en);
-
 	ew(hDlg, IDC_CPUBOARDROMFILE, workprefs.cpuboard_type != 0);
 	ew(hDlg, IDC_CPUBOARDROMCHOOSER, workprefs.cpuboard_type != 0);
 	ew(hDlg, IDC_CPUBOARDMEM, workprefs.cpuboard_type > 0);
@@ -10973,7 +11434,6 @@ static void values_to_expansion2dlg (HWND hDlg, int mode)
 	CheckDlgButton(hDlg, IDC_CATWEASEL, workprefs.catweasel);
 	CheckDlgButton(hDlg, IDC_SCSIDEVICE, workprefs.scsi == 1);
 	CheckDlgButton(hDlg, IDC_SANA2, workprefs.sana2);
-	CheckDlgButton(hDlg, IDC_CS_CD32FMV, workprefs.cs_cd32fmv);
 	cw = catweasel_detect ();
 	ew (hDlg, IDC_CATWEASEL, cw);
 	if (!cw && workprefs.catweasel < 100)
@@ -10988,8 +11448,8 @@ static void values_to_expansion2dlg (HWND hDlg, int mode)
 	if (workprefs.cpuboard_type) {
 		const struct cpuboardsubtype *cst = &cpuboards[workprefs.cpuboard_type].subtypes[workprefs.cpuboard_subtype];
 		brc = get_device_rom(&workprefs, ROMTYPE_CPUBOARD, 0, &index);
-		addromfiles(fkey, hDlg, IDC_CPUBOARDROMFILE, brc ? brc->roms[index].romfile : NULL,
-			cst->romtype, cst->romtype_extra);
+		addromfiles(fkey, hDlg, IDC_CPUBOARDROMFILE, IDC_CPUBOARDROMFILE, brc ? brc->roms[index].romfile : NULL, NULL,
+			cst->romtype, cst->romtype_extra, false);
 	} else {
 		xSendDlgItemMessage(hDlg, IDC_CPUBOARDROMFILE, CB_RESETCONTENT, 0, 0);
 	}
@@ -11054,8 +11514,11 @@ static INT_PTR CALLBACK Expansion2DlgProc(HWND hDlg, UINT msg, WPARAM wParam, LP
 	TCHAR tmp[MAX_DPATH];
 	static int recursive = 0;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -11161,9 +11624,6 @@ static INT_PTR CALLBACK Expansion2DlgProc(HWND hDlg, UINT msg, WPARAM wParam, LP
 				workprefs.catweasel = ischecked(hDlg, IDC_CATWEASEL) ? -1 : 0;
 				cfgfile_compatibility_romtype(&workprefs);
 				break;
-				case IDC_CS_CD32FMV:
-				workprefs.cs_cd32fmv = ischecked(hDlg, IDC_CS_CD32FMV) ? 1 : 0;
-				cfgfile_compatibility_romtype(&workprefs);
 				break;
 				case IDC_SCSIROMSELECTED:
 				values_from_expansion2dlg(hDlg);
@@ -11284,8 +11744,10 @@ static INT_PTR CALLBACK Expansion2DlgProc(HWND hDlg, UINT msg, WPARAM wParam, LP
 
 static void enable_for_expansiondlg(HWND hDlg)
 {
+	struct rtgboardconfig *rbc = &workprefs.rtgboards[gui_rtg_index];
 	int z3 = true;
 	int en;
+	bool monitors = false;
 
 	en = !!full_property_sheet;
 
@@ -11294,6 +11756,11 @@ static void enable_for_expansiondlg(HWND hDlg)
 	int rtg3 = workprefs.rtgboards[gui_rtg_index].rtgmem_size && workprefs.rtgboards[gui_rtg_index].rtgmem_type < GFXBOARD_HARDWARE;
 	int rtg4 = workprefs.rtgboards[gui_rtg_index].rtgmem_type < GFXBOARD_HARDWARE;
 	int rtg5 = workprefs.rtgboards[gui_rtg_index].rtgmem_size && full_property_sheet;
+	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
+		if (workprefs.rtgboards[i].rtgmem_size && workprefs.rtgboards[i].monitor_id > 0) {
+			monitors = true;
+		}
+	}
 
 	int rtg0 = rtg2;
 	if (gui_rtg_index > 0) {
@@ -11306,14 +11773,19 @@ static void enable_for_expansiondlg(HWND hDlg)
 	ew(hDlg, IDC_P96MEM, rtg0);
 	ew(hDlg, IDC_RTG_Z2Z3, z3);
 	ew(hDlg, IDC_MONITOREMU_MON, rtg5);
+	//ew(hDlg, IDC_MONITOREMU_ACTIVEMON, TRUE);
+	hide(hDlg, IDC_ACTIVATEMONITOR, full_property_sheet || workprefs.rtgboards[gui_rtg_index].rtgmem_size == 0);
+	setchecked(hDlg, IDC_ACTIVATEMONITOR, gfxboard_monitor_visible(&workprefs.rtgboards[gui_rtg_index]) >= 0);
+	ew(hDlg, IDC_ACTIVATEMONITOR, !full_property_sheet && workprefs.rtgboards[gui_rtg_index].rtgmem_size);
 	ew(hDlg, IDC_RTG_8BIT, rtg);
 	ew(hDlg, IDC_RTG_16BIT, rtg);
 	ew(hDlg, IDC_RTG_24BIT, rtg);
 	ew(hDlg, IDC_RTG_32BIT, rtg);
-	ew(hDlg, IDC_RTG_MATCH_DEPTH, rtg3);
 	ew(hDlg, IDC_RTG_SCALE, rtg2);
 	ew(hDlg, IDC_RTG_CENTER, rtg2);
 	ew(hDlg, IDC_RTG_INTEGERSCALE, rtg2);
+	ew(hDlg, IDC_RTG_NONSQUAREPIXELS, rtg2);
+	hide(hDlg, IDC_RTG_NONSQUAREPIXELS, TRUE); // not implemented yet
 	ew(hDlg, IDC_RTG_SCALE_ALLOW, rtg2);
 	ew(hDlg, IDC_RTG_SCALE_ASPECTRATIO, rtg2);
 	ew(hDlg, IDC_RTG_VBLANKRATE, rtg2);
@@ -11322,6 +11794,13 @@ static void enable_for_expansiondlg(HWND hDlg)
 	ew(hDlg, IDC_RTG_VBINTERRUPT, rtg3);
 	ew(hDlg, IDC_RTG_THREAD, rtg3 && en);
 	ew(hDlg, IDC_RTG_HWSPRITE, rtg3);
+	ew(hDlg, IDC_RTG_INITIAL_MONITOR, rtg5);
+	if (!rtg5) {
+		CheckDlgButton(hDlg, IDC_RTG_INITIAL_MONITOR, FALSE);
+		rbc->initial_active = false;
+	}
+
+	ew(hDlg, IDC_RTG_SWITCHER, rbc->rtgmem_size > 0 && !gfxboard_get_switcher(rbc));
 }
 
 static void values_to_expansiondlg(HWND hDlg)
@@ -11388,6 +11867,7 @@ static void values_to_expansiondlg(HWND hDlg)
 
 	xSendDlgItemMessage(hDlg, IDC_RTG_Z2Z3, CB_SETCURSEL, rbc->rtgmem_size == 0 ? 0 : gfxboard_get_index_from_id(rbc->rtgmem_type) + 1, 0);
 	xSendDlgItemMessage(hDlg, IDC_MONITOREMU_MON, CB_SETCURSEL, rbc->monitor_id, 0);
+	//xSendDlgItemMessage(hDlg, IDC_MONITOREMU_ACTIVEMON, CB_SETCURSEL, 0, 0);
 	xSendDlgItemMessage(hDlg, IDC_RTG_NUM, CB_SETCURSEL, gui_rtg_index, 0);
 	xSendDlgItemMessage(hDlg, IDC_RTG_8BIT, CB_SETCURSEL, (workprefs.picasso96_modeflags & RGBFF_CLUT) ? 1 : 0, 0);
 	xSendDlgItemMessage(hDlg, IDC_RTG_16BIT, CB_SETCURSEL,
@@ -11408,38 +11888,40 @@ static void values_to_expansiondlg(HWND hDlg)
 					   (workprefs.picasso96_modeflags & RGBFF_A8B8G8R8) ? 3 :
 					   (workprefs.picasso96_modeflags & RGBFF_R8G8B8A8) ? 4 :
 					   (workprefs.picasso96_modeflags & RGBFF_B8G8R8A8) ? 5 : 0, 0);
-	if (workprefs.win32_rtgvblankrate <= 0 ||
-		workprefs.win32_rtgvblankrate == 50 ||
-		workprefs.win32_rtgvblankrate == 60 ||
-		workprefs.win32_rtgvblankrate == 70 ||
-		workprefs.win32_rtgvblankrate == 75) {
+	if (workprefs.host_rtgvblankrate <= 0 ||
+		workprefs.host_rtgvblankrate == 50 ||
+		workprefs.host_rtgvblankrate == 60 ||
+		workprefs.host_rtgvblankrate == 70 ||
+		workprefs.host_rtgvblankrate == 75) {
 		xSendDlgItemMessage(hDlg, IDC_RTG_VBLANKRATE, CB_SETCURSEL,
-						   (workprefs.win32_rtgvblankrate == 0) ? 0 :
-						   (workprefs.win32_rtgvblankrate == -1) ? 1 :
-						   (workprefs.win32_rtgvblankrate == -2) ? 0 :
-						   (workprefs.win32_rtgvblankrate == 50) ? 2 :
-						   (workprefs.win32_rtgvblankrate == 60) ? 3 :
-						   (workprefs.win32_rtgvblankrate == 70) ? 4 :
-						   (workprefs.win32_rtgvblankrate == 75) ? 5 : 0, 0);
+						   (workprefs.host_rtgvblankrate == 0) ? 0 :
+						   (workprefs.host_rtgvblankrate == -1) ? 1 :
+						   (workprefs.host_rtgvblankrate == -2) ? 0 :
+						   (workprefs.host_rtgvblankrate == 50) ? 2 :
+						   (workprefs.host_rtgvblankrate == 60) ? 3 :
+						   (workprefs.host_rtgvblankrate == 70) ? 4 :
+						   (workprefs.host_rtgvblankrate == 75) ? 5 : 0, 0);
 	} else {
 		TCHAR tmp[10];
-		_stprintf(tmp, _T("%d"), workprefs.win32_rtgvblankrate);
+		_stprintf(tmp, _T("%d"), workprefs.host_rtgvblankrate);
 		xSendDlgItemMessage(hDlg, IDC_RTG_VBLANKRATE, WM_SETTEXT, 0, (LPARAM) tmp);
 	}
 
 	CheckDlgButton(hDlg, IDC_RTG_SCALE, workprefs.gf[1].gfx_filter_autoscale == RTG_MODE_SCALE);
 	CheckDlgButton(hDlg, IDC_RTG_CENTER, workprefs.gf[1].gfx_filter_autoscale == RTG_MODE_CENTER);
 	CheckDlgButton(hDlg, IDC_RTG_INTEGERSCALE, workprefs.gf[1].gfx_filter_autoscale == RTG_MODE_INTEGER_SCALE);
-	CheckDlgButton(hDlg, IDC_RTG_SCALE_ALLOW, workprefs.win32_rtgallowscaling);
-	CheckDlgButton(hDlg, IDC_RTG_MATCH_DEPTH, workprefs.win32_rtgmatchdepth);
+	CheckDlgButton(hDlg, IDC_RTG_NONSQUAREPIXELS, workprefs.host_rtgnonsquarepixels);
+	CheckDlgButton(hDlg, IDC_RTG_SCALE_ALLOW, workprefs.host_rtgallowscaling);
 	CheckDlgButton(hDlg, IDC_RTG_VBINTERRUPT, workprefs.rtg_hardwareinterrupt);
 	CheckDlgButton(hDlg, IDC_RTG_HWSPRITE, workprefs.rtg_hardwaresprite);
 	CheckDlgButton(hDlg, IDC_RTG_THREAD, workprefs.rtg_multithread);
+	CheckDlgButton(hDlg, IDC_RTG_SWITCHER, rbc->rtgmem_size > 0 && (rbc->autoswitch || gfxboard_get_switcher(rbc) || rbc->rtgmem_type < GFXBOARD_HARDWARE));
+	CheckDlgButton(hDlg, IDC_RTG_INITIAL_MONITOR, rbc->rtgmem_size > 0 && rbc->initial_active);
 
 	xSendDlgItemMessage(hDlg, IDC_RTG_SCALE_ASPECTRATIO, CB_SETCURSEL,
-					   (workprefs.win32_rtgscaleaspectratio == 0) ? 0 :
-					   (workprefs.win32_rtgscaleaspectratio < 0) ? 1 :
-					   getaspectratioindex(workprefs.win32_rtgscaleaspectratio) + 2, 0);
+					   (workprefs.host_rtgscaleaspectratio == 0) ? 0 :
+					   (workprefs.host_rtgscaleaspectratio < 0) ? 1 :
+					   getaspectratioindex(workprefs.host_rtgscaleaspectratio) + 2, 0);
 }
 
 static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -11449,8 +11931,11 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 	static int recursive = 0;
 	static int enumerated;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -11471,6 +11956,13 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 			_stprintf(tmp, _T("%d"), i + 1);
 			xSendDlgItemMessage(hDlg, IDC_MONITOREMU_MON, CB_ADDSTRING, 0, (LPARAM)tmp);
 		}
+#if 0
+		xSendDlgItemMessage(hDlg, IDC_MONITOREMU_ACTIVEMON, CB_RESETCONTENT, 0, 0);
+		xSendDlgItemMessage(hDlg, IDC_MONITOREMU_ACTIVEMON, CB_ADDSTRING, 0, _T("Chipset"));
+		xSendDlgItemMessage(hDlg, IDC_MONITOREMU_ACTIVEMON, CB_ADDSTRING, 0, _T("RTG #1"));
+		xSendDlgItemMessage(hDlg, IDC_MONITOREMU_ACTIVEMON, CB_ADDSTRING, 0, _T("RTG #2"));
+		xSendDlgItemMessage(hDlg, IDC_MONITOREMU_ACTIVEMON, CB_ADDSTRING, 0, _T("RTG #3"));
+#endif
 
 		xSendDlgItemMessage (hDlg, IDC_RTG_Z2Z3, CB_RESETCONTENT, 0, 0);
 		xSendDlgItemMessage (hDlg, IDC_RTG_Z2Z3, CB_ADDSTRING, 0, (LPARAM)_T("-"));
@@ -11556,8 +12048,12 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 			recursive++;
 			switch (LOWORD (wParam))
 			{
-			case IDC_RTG_MATCH_DEPTH:
-				workprefs.win32_rtgmatchdepth = ischecked(hDlg, IDC_RTG_MATCH_DEPTH);
+			case IDC_ACTIVATEMONITOR:
+				if (gfxboard_monitor_visible(&workprefs.rtgboards[gui_rtg_index]) >= 0) {
+					toggle_rtg(workprefs.rtgboards[gui_rtg_index].monitor_id, 0);
+				} else {
+					toggle_rtg(workprefs.rtgboards[gui_rtg_index].monitor_id, gui_rtg_index + 1);
+				}
 				break;
 			case IDC_RTG_SCALE:
 				workprefs.gf[1].gfx_filter_autoscale = ischecked(hDlg, IDC_RTG_SCALE) ? RTG_MODE_SCALE : 0;
@@ -11573,9 +12069,16 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 				workprefs.gf[1].gfx_filter_autoscale = ischecked(hDlg, IDC_RTG_INTEGERSCALE) ? RTG_MODE_INTEGER_SCALE : 0;
 				setchecked(hDlg, IDC_RTG_SCALE, false);
 				setchecked(hDlg, IDC_RTG_CENTER, false);
+				setchecked(hDlg, IDC_RTG_NONSQUAREPIXELS, false);
+				break;
+			case IDC_RTG_NONSQUAREPIXELS:
+				workprefs.host_rtgnonsquarepixels = ischecked(hDlg, IDC_RTG_NONSQUAREPIXELS);
+				if (workprefs.host_rtgnonsquarepixels) {
+					setchecked(hDlg, IDC_RTG_INTEGERSCALE, false);
+				}
 				break;
 			case IDC_RTG_SCALE_ALLOW:
-				workprefs.win32_rtgallowscaling = ischecked(hDlg, IDC_RTG_SCALE_ALLOW);
+				workprefs.host_rtgallowscaling = ischecked(hDlg, IDC_RTG_SCALE_ALLOW);
 				break;
 			case IDC_RTG_VBINTERRUPT:
 				workprefs.rtg_hardwareinterrupt = ischecked(hDlg, IDC_RTG_VBINTERRUPT);
@@ -11586,6 +12089,24 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 			case IDC_RTG_THREAD:
 				workprefs.rtg_multithread = ischecked(hDlg, IDC_RTG_THREAD);
 				break;
+			case IDC_RTG_SWITCHER:
+				{
+					struct rtgboardconfig *rbc = &workprefs.rtgboards[gui_rtg_index];
+					rbc->autoswitch = ischecked(hDlg, IDC_RTG_SWITCHER);
+					break;
+				}
+			case IDC_RTG_INITIAL_MONITOR:
+				{
+					struct rtgboardconfig *rbc = &workprefs.rtgboards[gui_rtg_index];
+					bool checked = ischecked(hDlg, IDC_RTG_INITIAL_MONITOR);
+					if (checked) {
+						for (int i = 0; i < MAX_RTG_BOARDS; i++) {
+							workprefs.rtgboards[i].initial_active = false;
+						}
+					}
+					rbc->initial_active = checked;
+					break;
+				}
 			}
 			if (HIWORD (wParam) == CBN_SELENDOK || HIWORD (wParam) == CBN_KILLFOCUS || HIWORD (wParam) == CBN_EDITCHANGE)  {
 				uae_u32 mask = workprefs.picasso96_modeflags;
@@ -11604,12 +12125,14 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 				case IDC_RTG_SCALE_ASPECTRATIO:
 					v = xSendDlgItemMessage (hDlg, IDC_RTG_SCALE_ASPECTRATIO, CB_GETCURSEL, 0, 0L);
 					if (v != CB_ERR) {
-						if (v == 0)
-							workprefs.win32_rtgscaleaspectratio = 0;
-						else if (v == 1)
-							workprefs.win32_rtgscaleaspectratio = -1;
-						else if (v >= 2)
-							workprefs.win32_rtgscaleaspectratio = getaspectratio (v - 2);
+						if (v == 0) {
+							workprefs.host_rtgscaleaspectratio = 0;
+						} else if (v == 1) {
+							workprefs.host_rtgscaleaspectratio = -1;
+						} else if (v >= 2) {
+							workprefs.host_rtgscaleaspectratio = getaspectratio (v - 2);
+						}
+						workprefs.gf[GF_RTG].gfx_filter_aspect = workprefs.host_rtgscaleaspectratio;
 					}
 					break;
 				case IDC_RTG_NUM:
@@ -11625,6 +12148,7 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 					if (v != CB_ERR) {
 						workprefs.rtgboards[gui_rtg_index].monitor_id = v;
 						values_to_expansiondlg(hDlg);
+						enable_for_expansiondlg(hDlg);
 					}
 					break;
 				case IDC_RTG_Z2Z3:
@@ -11635,8 +12159,10 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 							workprefs.rtgboards[gui_rtg_index].rtgmem_size = 0;
 						} else {
 							workprefs.rtgboards[gui_rtg_index].rtgmem_type = gfxboard_get_id_from_index(v - 1);
-							if (workprefs.rtgboards[gui_rtg_index].rtgmem_size == 0)
+							if (workprefs.rtgboards[gui_rtg_index].rtgmem_size == 0) {
 								workprefs.rtgboards[gui_rtg_index].rtgmem_size = 4096 * 1024;
+							}
+							workprefs.rtgboards[gui_rtg_index].autoswitch = true;
 						}
 						cfgfile_compatibility_rtg(&workprefs);
 						enable_for_expansiondlg (hDlg);
@@ -11703,9 +12229,9 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 					v = xSendDlgItemMessage (hDlg, IDC_RTG_VBLANKRATE, CB_GETCURSEL, 0, 0L);
 					if (v != CB_ERR) {
 						if (v == 0) {
-							workprefs.win32_rtgvblankrate = 0;
+							workprefs.host_rtgvblankrate = 0;
 						} else if (v == 1) {
-							workprefs.win32_rtgvblankrate = -1;
+							workprefs.host_rtgvblankrate = -1;
 						} else {
 							v = xSendDlgItemMessage (hDlg, IDC_RTG_VBLANKRATE, CB_GETLBTEXT, (WPARAM)v, (LPARAM)tmp);
 						}
@@ -11713,7 +12239,7 @@ static INT_PTR CALLBACK ExpansionDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 						v = xSendDlgItemMessage (hDlg, IDC_RTG_VBLANKRATE, WM_GETTEXT, (WPARAM)sizeof tmp / sizeof (TCHAR), (LPARAM)tmp);
 					}
 					if (tmp[0])
-						workprefs.win32_rtgvblankrate = _tstol (tmp);
+						workprefs.host_rtgvblankrate = _tstol (tmp);
 					break;
 				}
 				workprefs.picasso96_modeflags = mask;
@@ -11752,8 +12278,11 @@ static INT_PTR CALLBACK BoardsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 	static int recursive = 0;
 	static int selected = -1;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -11762,7 +12291,9 @@ static INT_PTR CALLBACK BoardsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 		pages[BOARD_ID] = hDlg;
 		currentpage = BOARD_ID;
 		setchecked(hDlg, IDC_AUTOCONFIGCUSTOMSORT, workprefs.autoconfig_custom_sort);
-		ew(hDlg, IDC_BOARDLIST, workprefs.autoconfig_custom_sort != 0 && full_property_sheet);
+		if (!g_darkModeEnabled) { // dark mode makes disabled list bright..
+			ew(hDlg, IDC_BOARDLIST, workprefs.autoconfig_custom_sort != 0 && full_property_sheet);
+		}
 		ew(hDlg, IDC_BOARDS_UP, FALSE);
 		ew(hDlg, IDC_BOARDS_DOWN, FALSE);
 		ew(hDlg, IDC_AUTOCONFIGCUSTOMSORT, full_property_sheet);
@@ -11778,7 +12309,9 @@ static INT_PTR CALLBACK BoardsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 				case IDC_AUTOCONFIGCUSTOMSORT:
 				workprefs.autoconfig_custom_sort = ischecked(hDlg, IDC_AUTOCONFIGCUSTOMSORT);
 				expansion_set_autoconfig_sort(&workprefs);
-				ew(hDlg, IDC_BOARDLIST, workprefs.autoconfig_custom_sort != 0);
+				if (!g_darkModeEnabled) { // dark mode makes disabled list bright..
+					ew(hDlg, IDC_BOARDLIST, workprefs.autoconfig_custom_sort != 0);
+				}
 				InitializeListView(hDlg);
 				break;
 				case IDC_BOARDS_UP:
@@ -11857,7 +12390,7 @@ static INT_PTR CALLBACK BoardsDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 	return FALSE;
 }
 
-static const struct memoryboardtype* getmemoryboardselect(HWND hDlg)
+static const struct memoryboardtype *getmemoryboardselect(HWND hDlg)
 {
 	int v = xSendDlgItemMessage(hDlg, IDC_MEMORYBOARDSELECT, CB_GETCURSEL, 0, 0L);
 	if (v == CB_ERR)
@@ -11889,8 +12422,11 @@ static INT_PTR CALLBACK MemoryDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARA
 	static int recursive = 0;
 	int v;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -11898,12 +12434,13 @@ static INT_PTR CALLBACK MemoryDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARA
 		recursive++;
 		pages[MEMORY_ID] = hDlg;
 		currentpage = MEMORY_ID;
-		xSendDlgItemMessage (hDlg, IDC_CHIPMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_CHIP_MEM, MAX_CHIP_MEM));
-		xSendDlgItemMessage (hDlg, IDC_FASTMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_FAST_MEM, MAX_FAST_MEM));
-		xSendDlgItemMessage (hDlg, IDC_SLOWMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_SLOW_MEM, MAX_SLOW_MEM));
-		xSendDlgItemMessage (hDlg, IDC_Z3FASTMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_Z3_MEM, MAX_Z3_MEM));
-		xSendDlgItemMessage (hDlg, IDC_Z3CHIPMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_Z3_MEM, MAX_Z3_CHIPMEM));
-		xSendDlgItemMessage (hDlg, IDC_Z3MAPPING, CB_RESETCONTENT, 0, 0);
+		xSendDlgItemMessage(hDlg, IDC_CHIPMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_CHIP_MEM, MAX_CHIP_MEM));
+		xSendDlgItemMessage(hDlg, IDC_FASTMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_FAST_MEM, MAX_FAST_MEM));
+		xSendDlgItemMessage(hDlg, IDC_SLOWMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_SLOW_MEM, MAX_SLOW_MEM));
+		xSendDlgItemMessage(hDlg, IDC_Z3FASTMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_Z3_MEM, MAX_Z3_MEM));
+		xSendDlgItemMessage(hDlg, IDC_Z3CHIPMEM, TBM_SETRANGE, TRUE, MAKELONG (MIN_Z3_MEM, MAX_Z3_CHIPMEM));
+		xSendDlgItemMessage(hDlg, IDC_CPUSLOTMEM, TBM_SETRANGE, TRUE, MAKELONG(MIN_MB_MEM, MAX_MBH_MEM));
+		xSendDlgItemMessage(hDlg, IDC_Z3MAPPING, CB_RESETCONTENT, 0, 0);
 		WIN32GUI_LoadUIString (IDS_AUTOMATIC, tmp, sizeof tmp / sizeof (TCHAR));
 		_tcscat(tmp, _T(" (*)"));
 		xSendDlgItemMessage (hDlg, IDC_Z3MAPPING, CB_ADDSTRING, 0, (LPARAM)tmp);
@@ -12080,6 +12617,9 @@ static INT_PTR CALLBACK MemoryDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARA
 		if (v != workprefs.chipmem.size) {
 			change1 = true;
 			workprefs.chipmem.size = v;
+			if (full_property_sheet && !(workprefs.chipset_mask & CSMASK_ECS_AGNUS) && v > 512 * 1024) {
+				workprefs.chipset_mask |= CSMASK_ECS_AGNUS;
+			}
 		}
 		v = memsizes[msi_bogo[SendMessage (GetDlgItem (hDlg, IDC_SLOWMEM), TBM_GETPOS, 0, 0)]];
 		if (v != workprefs.bogomem.size) {
@@ -12105,6 +12645,11 @@ static INT_PTR CALLBACK MemoryDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARA
 			change1 = true;
 			workprefs.z3chipmem.size = v;
 		}
+		v = memsizes[msi_cpuboard[SendMessage(GetDlgItem(hDlg, IDC_CPUSLOTMEM), TBM_GETPOS, 0, 0)]];
+		if (v != workprefs.mbresmem_high.size) {
+			change1 = true;
+			workprefs.mbresmem_high.size = v;
+		}
 		if (!change1 && fastram_select_pointer) {
 			v = memsizes[fastram_select_msi[SendMessage(GetDlgItem(hDlg, IDC_MEMORYMEM), TBM_GETPOS, 0, 0)]];
 			if (*fastram_select_pointer != v) {
@@ -12127,6 +12672,31 @@ static INT_PTR CALLBACK MemoryDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARA
 	return FALSE;
 }
 
+static void initcartfilecustom(HWND hDlg)
+{
+	int allowed = ROMTYPE_FREEZER | ROMTYPE_CD32CART;
+	struct romdata *rd = getromdatabypath(workprefs.cartfile);
+	// rom path set but no romscanner rom found?
+	if (!rd && workprefs.cartfile[0]) {
+		setchecked(hDlg, IDC_CUSTOMCARTFILE, true);
+	}
+	if (!ischecked(hDlg, IDC_CUSTOMCARTFILE) || (rd && !(rd->type & allowed))) {
+		ew(hDlg, IDC_CARTFILECUSTOM, FALSE);
+		ew(hDlg, IDC_CARTCHOOSER, FALSE);
+		SendMessage(GetDlgItem(hDlg, IDC_CARTFILECUSTOM), WM_SETTEXT, 0, (LPARAM)_T(""));
+		if ((rd && !(rd->type & allowed))) {
+			hide(hDlg, IDC_CUSTOMCARTFILE, true);
+		} else {
+			hide(hDlg, IDC_CUSTOMCARTFILE, false);
+		}
+	} else {
+		SendMessage(GetDlgItem(hDlg, IDC_CARTFILECUSTOM), WM_SETTEXT, 0, (LPARAM)workprefs.cartfile);
+		ew(hDlg, IDC_CARTFILECUSTOM, TRUE);
+		ew(hDlg, IDC_CARTCHOOSER, TRUE);
+		hide(hDlg, IDC_CUSTOMCARTFILE, false);
+	}
+}
+
 static int customromselectnum;
 static void values_to_kickstartdlg(HWND hDlg)
 {
@@ -12136,12 +12706,19 @@ static void values_to_kickstartdlg(HWND hDlg)
 
 	load_keyring(&workprefs, NULL);
 
-	addromfiles(fkey, hDlg, IDC_ROMFILE, workprefs.romfile,
-		ROMTYPE_KICK | ROMTYPE_KICKCD32, 0);
-	addromfiles(fkey, hDlg, IDC_ROMFILE2, workprefs.romextfile,
-		ROMTYPE_EXTCD32 | ROMTYPE_EXTCDTV | ROMTYPE_ARCADIABIOS | ROMTYPE_ALG, 0);
-	addromfiles(fkey, hDlg, IDC_CARTFILE, workprefs.cartfile,
-		ROMTYPE_FREEZER | ROMTYPE_ARCADIAGAME | ROMTYPE_CD32CART, 0);
+	addromfiles(fkey, hDlg, IDC_ROMFILE, IDC_ROMFILE, workprefs.romfile, NULL,
+		ROMTYPE_KICK | ROMTYPE_KICKCD32, 0, false);
+	addromfiles(fkey, hDlg, IDC_ROMFILE2, IDC_ROMFILE2, workprefs.romextfile, NULL,
+		ROMTYPE_EXTCD32 | ROMTYPE_EXTCDTV | ROMTYPE_ARCADIABIOS | ROMTYPE_ALG, 0, false);
+
+	struct romdata *cartrd = addromfiles(fkey, hDlg, IDC_CARTFILE, IDC_CARTFILECUSTOM, workprefs.cartfile, workprefs.cartident,
+		ROMTYPE_FREEZER | ROMTYPE_ARCADIAGAME | ROMTYPE_CD32CART, 0, ischecked(hDlg, IDC_CUSTOMCARTFILE));
+	if (!cartrd || cartrd->crc32 == 0xffffffff) {
+		if (workprefs.cartfile[0] || (cartrd && cartrd->crc32 == 0xffffffff)) {
+			setchecked(hDlg, IDC_CUSTOMCARTFILE, true);
+		}
+	}
+	initcartfilecustom(hDlg);
 
 	regclosetree(fkey);
 
@@ -12193,9 +12770,10 @@ static void values_to_kickstartdlg2(HWND hDlg)
 
 static void values_from_kickstartdlg(HWND hDlg)
 {
-	getromfile(hDlg, IDC_ROMFILE, workprefs.romfile, sizeof(workprefs.romfile) / sizeof(TCHAR));
-	getromfile(hDlg, IDC_ROMFILE2, workprefs.romextfile, sizeof(workprefs.romextfile) / sizeof(TCHAR));
-	getromfile(hDlg, IDC_CARTFILE, workprefs.cartfile, sizeof(workprefs.cartfile) / sizeof(TCHAR));
+	getromfile(hDlg, IDC_ROMFILE, workprefs.romfile, sizeof(workprefs.romfile) / sizeof(TCHAR), NULL);
+	getromfile(hDlg, IDC_ROMFILE2, workprefs.romextfile, sizeof(workprefs.romextfile) / sizeof(TCHAR), NULL);
+	getromfile(hDlg, IDC_CARTFILE, workprefs.cartfile, sizeof(workprefs.cartfile) / sizeof(TCHAR), workprefs.cartident);
+	initcartfilecustom(hDlg);
 
 	read_kickstart_version(&workprefs);
 	int v = xSendDlgItemMessage(hDlg, IDC_UAEBOARD_TYPE, CB_GETCURSEL, 0, 0);
@@ -12213,17 +12791,23 @@ static void values_from_kickstartdlg2(HWND hDlg)
 	int v = xSendDlgItemMessage(hDlg, IDC_CUSTOMROMSELECT, CB_GETCURSEL, 0, 0);
 	if (v >= 0 && v < MAX_ROM_BOARDS) {
 		struct romboard *rb = &workprefs.romboards[v];
-		TCHAR tmp[100];
+		TCHAR tmp1[100], tmp2[100];
 		TCHAR *endptr;
-		GetDlgItemText(hDlg, IDC_ROM_ADDRESS, tmp, sizeof tmp / sizeof(TCHAR));
-		rb->start_address =_tcstoul(tmp, &endptr, 16);
-		rb->start_address &= ~65535;
-		GetDlgItemText(hDlg, IDC_ROM_ADDRESS2, tmp, sizeof tmp / sizeof(TCHAR));
-		rb->end_address = _tcstoul(tmp, &endptr, 16);
-		rb->end_address = ((rb->end_address - 1) & ~65535) | 0xffff;
-		rb->size = 0;
-		if (rb->end_address > rb->start_address) {
-			rb->size = (rb->end_address - rb->start_address + 65535) & ~65535;
+		GetDlgItemText(hDlg, IDC_ROM_ADDRESS, tmp1, sizeof tmp1 / sizeof(TCHAR));
+		GetDlgItemText(hDlg, IDC_ROM_ADDRESS2, tmp2, sizeof tmp2 / sizeof(TCHAR));
+		if (tmp1[0] && tmp2[0]) {
+			rb->start_address =_tcstoul(tmp1, &endptr, 16);
+			rb->start_address &= ~65535;
+			rb->end_address = _tcstoul(tmp2, &endptr, 16);
+			rb->end_address = ((rb->end_address - 1) & ~65535) | 0xffff;
+			rb->size = 0;
+			if (rb->end_address > rb->start_address) {
+				rb->size = (rb->end_address - rb->start_address + 65535) & ~65535;
+			}
+		} else {
+			rb->start_address = 0;
+			rb->end_address = 0;
+			rb->size = 0;
 		}
 	}
 }
@@ -12256,8 +12840,6 @@ static void init_kickstart (HWND hDlg)
 
 	if (!regexiststree(NULL, _T("DetectedROMs")))
 		scan_roms (NULL, rp_isactive () ? 0 : 1);
-
-
 }
 
 static void kickstartfilebuttons (HWND hDlg, WPARAM wParam, TCHAR *path)
@@ -12285,7 +12867,7 @@ static void kickstartfilebuttons (HWND hDlg, WPARAM wParam, TCHAR *path)
 		values_to_kickstartdlg(hDlg);
 		break;
 	case IDC_CARTCHOOSER:
-		DiskSelection(hDlg, IDC_CARTFILE, 6, &workprefs, NULL, path);
+		DiskSelection(hDlg, IDC_CUSTOMCARTFILE, 6, &workprefs, NULL, path);
 		values_to_kickstartdlg(hDlg);
 		break;
 	}
@@ -12296,14 +12878,17 @@ static INT_PTR CALLBACK KickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 	static int recursive;
 	TCHAR tmp[MAX_DPATH];
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
 	case WM_INITDIALOG:
 		{
-			int ids[] = { IDC_ROMFILE, IDC_ROMFILE2, IDC_CARTFILE, -1 };
+			int ids[] = { IDC_ROMFILE, IDC_ROMFILE2, IDC_CUSTOMCARTFILE, -1 };
 			pages[KICKSTART_ID] = hDlg;
 			currentpage = KICKSTART_ID;
 			init_kickstart (hDlg);
@@ -12312,6 +12897,7 @@ static INT_PTR CALLBACK KickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 			setmultiautocomplete (hDlg, ids);
 			setac (hDlg, IDC_FLASHFILE);
 			setac (hDlg, IDC_RTCFILE);
+			initcartfilecustom(hDlg);
 			return TRUE;
 		}
 
@@ -12340,8 +12926,13 @@ static INT_PTR CALLBACK KickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 			{
 			case IDC_ROMFILE:
 			case IDC_ROMFILE2:
-			case IDC_CARTFILE:
 			case IDC_UAEBOARD_TYPE:
+				values_from_kickstartdlg(hDlg);
+				break;
+			case IDC_CARTFILE:
+				if (ischecked(hDlg, IDC_CUSTOMCARTFILE) && xSendDlgItemMessage(hDlg, IDC_CARTFILE, CB_GETCURSEL, 0, 0L) < 1) {
+					values_to_kickstartdlg(hDlg);
+				}
 				values_from_kickstartdlg(hDlg);
 				break;
 			case IDC_CUSTOMROMSELECT:
@@ -12376,7 +12967,15 @@ static INT_PTR CALLBACK KickstartDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 		case IDC_MAPROM:
 			workprefs.maprom = ischecked (hDlg, IDC_MAPROM) ? 0x0f000000 : 0;
 			break;
+
+		case IDC_CUSTOMCARTFILE:
+			if (ischecked(hDlg, IDC_CUSTOMCARTFILE) && xSendDlgItemMessage(hDlg, IDC_CARTFILE, CB_GETCURSEL, 0, 0L) < 1) {
+				values_to_kickstartdlg(hDlg);
+			}
+			initcartfilecustom(hDlg);
+			break;
 		}
+
 		recursive--;
 		break;
 	}
@@ -12405,42 +13004,51 @@ static void enable_for_miscdlg (HWND hDlg)
 
 	bool paused = false;
 	bool nosound = false;
-	bool nojoy = (workprefs.win32_inactive_input & 4) == 0;
-	ew (hDlg, IDC_ACTIVE_PAUSE, paused == false);
-	ew (hDlg, IDC_ACTIVE_NOSOUND, nosound == false && paused == false);
+	bool activenojoy = (workprefs.host_active_input & 4) == 0;
+	bool activenokeyboard = (workprefs.host_active_input & 1) == 0;
+	bool nojoy = (workprefs.host_inactive_input & 4) == 0;
+	ew(hDlg, IDC_ACTIVE_PAUSE, paused == false);
+	ew(hDlg, IDC_ACTIVE_NOSOUND, nosound == false && paused == false);
 	if (!paused) {
-		paused = workprefs.win32_active_nocapture_pause;
+		paused = workprefs.host_active_nocapture_pause;
 		if (!nosound)
-			nosound = workprefs.win32_active_nocapture_nosound;
+			nosound = workprefs.host_active_nocapture_nosound;
 		else
-			workprefs.win32_active_nocapture_nosound = true;
+			workprefs.host_active_nocapture_nosound = true;
 	} else {
-		workprefs.win32_active_nocapture_pause = workprefs.win32_active_nocapture_nosound = true;
+		workprefs.host_active_nocapture_pause = workprefs.host_active_nocapture_nosound = true;
 		nosound = true;
 		nojoy = true;
+		workprefs.host_active_input = 0;
 	}
+	ew(hDlg, IDC_ACTIVE_NOJOY, paused == false);
+	ew(hDlg, IDC_ACTIVE_NOKEYBOARD, paused == false);
 	if (paused)
 		CheckDlgButton (hDlg, IDC_INACTIVE_PAUSE, TRUE);
 	if (nosound || paused)
 		CheckDlgButton(hDlg, IDC_INACTIVE_NOSOUND, TRUE);
 	if (paused || nojoy)
 		CheckDlgButton(hDlg, IDC_INACTIVE_NOJOY, TRUE);
+	if (paused || activenojoy)
+		CheckDlgButton(hDlg, IDC_ACTIVE_NOJOY, TRUE);
+	if (paused || activenokeyboard)
+		CheckDlgButton(hDlg, IDC_ACTIVE_NOKEYBOARD, TRUE);
 	ew(hDlg, IDC_INACTIVE_PAUSE, paused == false);
 	ew(hDlg, IDC_INACTIVE_NOSOUND, nosound == false && paused == false);
 	ew(hDlg, IDC_INACTIVE_NOJOY, paused == false);
 	if (!paused) {
-		paused = workprefs.win32_inactive_pause;
+		paused = workprefs.host_inactive_pause;
 		if (!nosound)
-			nosound = workprefs.win32_inactive_nosound;
+			nosound = workprefs.host_inactive_nosound;
 		else
-			workprefs.win32_inactive_nosound = true;
+			workprefs.host_inactive_nosound = true;
 		if (!nojoy)
-			nojoy = (workprefs.win32_inactive_input & 4) == 0;
+			nojoy = (workprefs.host_inactive_input & 4) == 0;
 		else
-			workprefs.win32_inactive_input = 0;
+			workprefs.host_inactive_input = 0;
 	} else {
-		workprefs.win32_inactive_pause = workprefs.win32_inactive_nosound = true;
-		workprefs.win32_inactive_input = workprefs.win32_inactive_input = 0;
+		workprefs.host_inactive_pause = workprefs.host_inactive_nosound = true;
+		workprefs.host_inactive_input = workprefs.host_inactive_input = 0;
 		nosound = true;
 		nojoy = true;
 	}
@@ -12454,14 +13062,14 @@ static void enable_for_miscdlg (HWND hDlg)
 	ew(hDlg, IDC_MINIMIZED_NOSOUND, nosound == false && paused == false);
 	ew(hDlg, IDC_MINIMIZED_NOJOY, nojoy == false && paused == false);
 	if (!paused) {
-		paused = workprefs.win32_iconified_pause;
+		paused = workprefs.host_iconified_pause;
 		if (!nosound)
-			nosound = workprefs.win32_iconified_nosound;
+			nosound = workprefs.host_iconified_nosound;
 		else
-			workprefs.win32_iconified_nosound = true;
+			workprefs.host_iconified_nosound = true;
 	} else {
-		workprefs.win32_iconified_pause = workprefs.win32_iconified_nosound = true;
-		workprefs.win32_iconified_input = workprefs.win32_iconified_input = 0;
+		workprefs.host_iconified_pause = workprefs.host_iconified_nosound = true;
+		workprefs.host_iconified_input = workprefs.host_iconified_input = 0;
 		nosound = true;
 		nojoy = true;
 	}
@@ -12524,7 +13132,7 @@ static void misc_scsi (HWND hDlg)
 	xSendDlgItemMessage (hDlg, IDC_SCSIMODE, CB_ADDSTRING, 0, (LPARAM)tmp);
 	xSendDlgItemMessage (hDlg, IDC_SCSIMODE, CB_ADDSTRING, 0, (LPARAM)_T("SPTI"));
 	xSendDlgItemMessage (hDlg, IDC_SCSIMODE, CB_ADDSTRING, 0, (LPARAM)_T("SPTI + SCSI SCAN"));
-	xSendDlgItemMessage (hDlg, IDC_SCSIMODE, CB_SETCURSEL, workprefs.win32_uaescsimode, 0);
+	xSendDlgItemMessage (hDlg, IDC_SCSIMODE, CB_SETCURSEL, workprefs.host_uaescsimode, 0);
 }
 
 static void misc_lang (HWND hDlg)
@@ -12604,10 +13212,19 @@ static void misc_setlang (int v)
 	exit_gui(0);
 }
 
-static void misc_gui_font (HWND hDlg, int fonttype)
+static void misc_gui_font(HWND hDlg, int fonttype)
 {
-	if (scaleresource_choosefont (hDlg, fonttype))
-		gui_size_changed = 10;
+	if (scaleresource_choosefont(hDlg, fonttype)) {
+		if (fonttype == 0) {
+			gui_size_changed = 10;
+		} else if (fonttype == 2) {
+			if (!full_property_sheet && AMonitors[0].hAmigaWnd) {
+				createstatusline(AMonitors[0].hAmigaWnd, 0);
+				target_graphics_buffer_update(0, true);
+
+			}
+		}
+	}
 }
 
 static void values_to_miscdlg_dx(HWND hDlg)
@@ -12626,13 +13243,24 @@ static void values_to_miscdlg (HWND hDlg)
 
 	if (currentpage == MISC1_ID) {
 
-		misc_kbled (hDlg, IDC_KBLED1, workprefs.keyboard_leds[0]);
-		misc_kbled (hDlg, IDC_KBLED2, workprefs.keyboard_leds[1]);
-		misc_kbled (hDlg, IDC_KBLED3, workprefs.keyboard_leds[2]);
-		CheckDlgButton (hDlg, IDC_KBLED_USB, workprefs.win32_kbledmode);
-		CheckDlgButton (hDlg, IDC_GUI_RESIZE, gui_resize_enabled);
-		CheckDlgButton (hDlg, IDC_GUI_FULLSCREEN, gui_fullscreen > 0);
-		ew (hDlg, IDC_GUI_RESIZE, gui_resize_allowed);
+		misc_kbled(hDlg, IDC_KBLED1, workprefs.keyboard_leds[0]);
+		misc_kbled(hDlg, IDC_KBLED2, workprefs.keyboard_leds[1]);
+		misc_kbled(hDlg, IDC_KBLED3, workprefs.keyboard_leds[2]);
+		CheckDlgButton(hDlg, IDC_KBLED_USB, workprefs.win32_kbledmode);
+		CheckDlgButton(hDlg, IDC_GUI_RESIZE, gui_resize_enabled);
+		CheckDlgButton(hDlg, IDC_GUI_FULLSCREEN, gui_fullscreen > 0);
+		ew(hDlg, IDC_GUI_DARKMODE, os_win10 && !rp_isactive() && !darkModeForced);
+		if (!os_win10) {
+			gui_darkmode = 0;
+		}
+		if (darkModeForced > 0 || gui_darkmode > 0) {
+			CheckDlgButton(hDlg, IDC_GUI_DARKMODE, 1);
+		} else if (darkModeForced < 0 || gui_darkmode == 0) {
+			CheckDlgButton(hDlg, IDC_GUI_DARKMODE, 0);
+		} else {
+			CheckDlgButton(hDlg, IDC_GUI_DARKMODE, BST_INDETERMINATE);
+		}
+		ew(hDlg, IDC_GUI_RESIZE, gui_resize_allowed);
 
 		misc_scsi (hDlg);
 		misc_lang (hDlg);
@@ -12661,44 +13289,41 @@ static void values_to_miscdlg (HWND hDlg)
 
 	} else if (currentpage == MISC2_ID) {
 
-		CheckDlgButton(hDlg, IDC_ACTIVE_PAUSE, workprefs.win32_active_nocapture_pause);
-		CheckDlgButton(hDlg, IDC_ACTIVE_NOSOUND, workprefs.win32_active_nocapture_nosound || workprefs.win32_active_nocapture_pause);
-		CheckDlgButton(hDlg, IDC_INACTIVE_PAUSE, workprefs.win32_inactive_pause);
-		CheckDlgButton(hDlg, IDC_INACTIVE_NOSOUND, workprefs.win32_inactive_nosound || workprefs.win32_inactive_pause);
-		CheckDlgButton(hDlg, IDC_INACTIVE_NOJOY, (workprefs.win32_inactive_input & 4) == 0 || workprefs.win32_inactive_pause);
-		CheckDlgButton(hDlg, IDC_MINIMIZED_PAUSE, workprefs.win32_iconified_pause);
-		CheckDlgButton(hDlg, IDC_MINIMIZED_NOSOUND, workprefs.win32_iconified_nosound || workprefs.win32_iconified_pause);
-		CheckDlgButton(hDlg, IDC_MINIMIZED_NOJOY, (workprefs.win32_iconified_input & 4) == 0 || workprefs.win32_iconified_pause);
-		misc_addpri(hDlg, IDC_ACTIVE_PRIORITY, workprefs.win32_active_capture_priority);
-		misc_addpri(hDlg, IDC_INACTIVE_PRIORITY, workprefs.win32_inactive_priority);
-		misc_addpri(hDlg, IDC_MINIMIZED_PRIORITY, workprefs.win32_iconified_priority);
+		CheckDlgButton(hDlg, IDC_ACTIVE_PAUSE, workprefs.host_active_nocapture_pause);
+		CheckDlgButton(hDlg, IDC_ACTIVE_NOSOUND, workprefs.host_active_nocapture_nosound || workprefs.host_active_nocapture_pause);
+		CheckDlgButton(hDlg, IDC_ACTIVE_NOJOY, (workprefs.host_active_input & 4) == 0 || workprefs.host_active_nocapture_pause);
+		CheckDlgButton(hDlg, IDC_ACTIVE_NOKEYBOARD, (workprefs.host_active_input & 1) == 0 || workprefs.host_active_nocapture_pause);
+		CheckDlgButton(hDlg, IDC_INACTIVE_PAUSE, workprefs.host_inactive_pause);
+		CheckDlgButton(hDlg, IDC_INACTIVE_NOSOUND, workprefs.host_inactive_nosound || workprefs.host_inactive_pause);
+		CheckDlgButton(hDlg, IDC_INACTIVE_NOJOY, (workprefs.host_inactive_input & 4) == 0 || workprefs.host_inactive_pause);
+		CheckDlgButton(hDlg, IDC_MINIMIZED_PAUSE, workprefs.host_iconified_pause);
+		CheckDlgButton(hDlg, IDC_MINIMIZED_NOSOUND, workprefs.host_iconified_nosound || workprefs.host_iconified_pause);
+		CheckDlgButton(hDlg, IDC_MINIMIZED_NOJOY, (workprefs.host_iconified_input & 4) == 0 || workprefs.host_iconified_pause);
+		misc_addpri(hDlg, IDC_ACTIVE_PRIORITY, workprefs.host_active_capture_priority);
+		misc_addpri(hDlg, IDC_INACTIVE_PRIORITY, workprefs.host_inactive_priority);
+		misc_addpri(hDlg, IDC_MINIMIZED_PRIORITY, workprefs.host_iconified_priority);
 
 	}
 }
 
-static void setstatefilename (HWND hDlg)
+static void addstatefilename(HWND hDlg)
 {
-	TCHAR *s = _tcsrchr (workprefs.statefile, '\\');
-	if (s) {
-		s++;
-	} else {
-		s = _tcsrchr (workprefs.statefile, '/');
-		if (s)
-			s++;
-	}
-	if (!s)
-		s = workprefs.statefile;
-	SetDlgItemText (hDlg, IDC_STATENAME, s);
-	ew (hDlg, IDC_STATECLEAR, workprefs.statefile[0] != 0);
-	setchecked (hDlg, IDC_STATECLEAR, workprefs.statefile[0] != 0);
+	DISK_history_add(workprefs.statefile, -1, HISTORY_STATEFILE, 0);
+	addhistorymenu(hDlg, workprefs.statefile, IDC_STATENAME, HISTORY_STATEFILE, true, -1);
+	ew(hDlg, IDC_STATECLEAR, workprefs.statefile[0] != 0);
+	setchecked(hDlg, IDC_STATECLEAR, workprefs.statefile[0] != 0);
 }
 
 static void getguidefaultsize(int *wp, int *hp)
 {
 	int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
 	int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+	int dpi = getdpiformonitor(NULL);
 
-	if (w >= 1600 && h >= 1024) {
+	int ww = MulDiv(1600, dpi, 96);
+	int wh = MulDiv(1024, dpi, 96);
+
+	if (w >= ww && h >= wh) {
 		*wp = GUI_INTERNAL_WIDTH_NEW;
 		*hp = GUI_INTERNAL_HEIGHT_NEW;
 	} else {
@@ -12765,6 +13390,12 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 	static int recursive;
 	TCHAR tmp[MAX_DPATH];
 
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
+
 	if (recursive)
 		return FALSE;
 	recursive++;
@@ -12776,8 +13407,7 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 		InitializeListView (hDlg);
 		values_to_miscdlg (hDlg);
 		enable_for_miscdlg (hDlg);
-		addhistorymenu(hDlg, NULL, IDC_STATENAME, HISTORY_STATEFILE, true, -1);
-		setstatefilename(hDlg);
+		addstatefilename(hDlg);
 		recursive--;
 		return TRUE;
 
@@ -12871,7 +13501,7 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 									}
 								}
 								_tcscpy(workprefs.statefile, savestate_fname);
-								setstatefilename(hDlg);
+								addstatefilename(hDlg);
 							}
 						}
 					}
@@ -12924,14 +13554,14 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 				case IDC_SCSIMODE:
 					v = xSendDlgItemMessage (hDlg, IDC_SCSIMODE, CB_GETCURSEL, 0, 0L);
 					if (v != CB_ERR)
-						workprefs.win32_uaescsimode = v;
+						workprefs.host_uaescsimode = v;
 					break;
 				}
 			}
 		} else if (currentpage == MISC2_ID) {
-			misc_getpri (hDlg, IDC_ACTIVE_PRIORITY, &workprefs.win32_active_capture_priority);
-			misc_getpri (hDlg, IDC_INACTIVE_PRIORITY, &workprefs.win32_inactive_priority);
-			misc_getpri (hDlg, IDC_MINIMIZED_PRIORITY, &workprefs.win32_iconified_priority);
+			misc_getpri (hDlg, IDC_ACTIVE_PRIORITY, &workprefs.host_active_capture_priority);
+			misc_getpri (hDlg, IDC_INACTIVE_PRIORITY, &workprefs.host_inactive_priority);
+			misc_getpri (hDlg, IDC_MINIMIZED_PRIORITY, &workprefs.host_iconified_priority);
 		}
 
 		switch(wParam)
@@ -12965,7 +13595,10 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 			}
 			break;
 		case IDC_GUI_FONT:
-			misc_gui_font (hDlg, 0);
+			misc_gui_font(hDlg, 0);
+			break;
+		case IDC_OSD_FONT:
+			misc_gui_font(hDlg, 2);
 			break;
 		case IDC_GUI_RESIZE:
 			gui_resize_enabled = ischecked (hDlg, IDC_GUI_RESIZE);
@@ -12973,13 +13606,32 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 			gui_size_changed = 10;
 		break;
 		case IDC_GUI_FULLSCREEN:
-			gui_fullscreen = ischecked (hDlg, IDC_GUI_FULLSCREEN);
+			gui_fullscreen = ischecked(hDlg, IDC_GUI_FULLSCREEN);
 			if (!gui_fullscreen) {
 				gui_fullscreen = -1;
 				getstoredguisize();
 			}
 			gui_size_changed = 10;
-		break;
+			break;
+		case IDC_GUI_DARKMODE:
+			{
+				int v = IsDlgButtonChecked(hDlg, IDC_GUI_DARKMODE);
+				if (!rp_isactive() && !darkModeForced) {
+					if (v == BST_INDETERMINATE) {
+						gui_darkmode = -1;
+					} else if (v) {
+						gui_darkmode = 1;
+					} else {
+						gui_darkmode = 0;
+					}
+					regsetint(NULL, _T("GUIDarkMode"), gui_darkmode);
+					gui_size_changed = 10;
+					if (!full_property_sheet) {
+						WIN32GFX_DisplayChangeRequested(4);
+					}
+				}
+			}
+			break;
 		case IDC_ASSOCIATE_ON:
 			for (i = 0; exts[i].ext; i++)
 				exts[i].enabled = 1;
@@ -12995,7 +13647,7 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 		case IDC_STATECLEAR:
 			savestate_initsave (NULL, 0, 0, false);
 			_tcscpy (workprefs.statefile, savestate_fname);
-			setstatefilename (hDlg);
+			addstatefilename (hDlg);
 			break;
 		case IDC_DOSAVESTATE:
 			workprefs.statefile[0] = 0;
@@ -13003,13 +13655,15 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 				save_state (savestate_fname, _T("Description!"));
 				_tcscpy (workprefs.statefile, savestate_fname);
 			}
-			setstatefilename (hDlg);
+			addstatefilename (hDlg);
 			break;
 		case IDC_DOLOADSTATE:
-			if (DiskSelection(hDlg, wParam, 10, &workprefs, NULL, NULL))
+			if (DiskSelection(hDlg, wParam, 10, &workprefs, NULL, NULL)) {
 				savestate_state = STATE_DORESTORE;
-			_tcscpy (workprefs.statefile, savestate_fname);
-			setstatefilename (hDlg);
+				fullpath(savestate_fname, sizeof(savestate_fname) / sizeof(TCHAR));
+				_tcscpy (workprefs.statefile, savestate_fname);
+				addstatefilename (hDlg);
+			}
 			break;
 		case IDC_INACTIVE_NOJOY:
 			if (!ischecked(hDlg, IDC_INACTIVE_NOJOY))
@@ -13018,23 +13672,31 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 			if (!ischecked(hDlg, IDC_INACTIVE_NOSOUND))
 				CheckDlgButton(hDlg, IDC_INACTIVE_PAUSE, BST_UNCHECKED);
 		case IDC_INACTIVE_PAUSE:
-			workprefs.win32_inactive_pause = ischecked (hDlg, IDC_INACTIVE_PAUSE);
-			if (workprefs.win32_inactive_pause) {
+			workprefs.host_inactive_pause = ischecked (hDlg, IDC_INACTIVE_PAUSE);
+			if (workprefs.host_inactive_pause) {
 				CheckDlgButton(hDlg, IDC_INACTIVE_NOSOUND, BST_CHECKED);
 				CheckDlgButton(hDlg, IDC_INACTIVE_NOJOY, BST_CHECKED);
 			}
-			workprefs.win32_inactive_nosound = ischecked(hDlg, IDC_INACTIVE_NOSOUND);
-			workprefs.win32_inactive_input = ischecked(hDlg, IDC_INACTIVE_NOJOY) ? 0 : 4;
+			workprefs.host_inactive_nosound = ischecked(hDlg, IDC_INACTIVE_NOSOUND);
+			workprefs.host_inactive_input = ischecked(hDlg, IDC_INACTIVE_NOJOY) ? 0 : 4;
 			enable_for_miscdlg(hDlg);
 			break;
+		case IDC_ACTIVE_NOJOY:
+			if (!ischecked(hDlg, IDC_ACTIVE_NOJOY))
+				CheckDlgButton(hDlg, IDC_ACTIVE_NOJOY, BST_UNCHECKED);
+		case IDC_ACTIVE_NOKEYBOARD:
+			if (!ischecked(hDlg, IDC_ACTIVE_NOKEYBOARD))
+				CheckDlgButton(hDlg, IDC_ACTIVE_NOKEYBOARD, BST_UNCHECKED);
 		case IDC_ACTIVE_NOSOUND:
 			if (!ischecked (hDlg, IDC_ACTIVE_NOSOUND))
 				CheckDlgButton (hDlg, IDC_ACTIVE_PAUSE, BST_UNCHECKED);
 		case IDC_ACTIVE_PAUSE:
-			workprefs.win32_active_nocapture_pause = ischecked (hDlg, IDC_ACTIVE_PAUSE);
-			if (workprefs.win32_active_nocapture_pause)
+			workprefs.host_active_nocapture_pause = ischecked (hDlg, IDC_ACTIVE_PAUSE);
+			if (workprefs.host_active_nocapture_pause)
 				CheckDlgButton (hDlg, IDC_ACTIVE_NOSOUND, BST_CHECKED);
-			workprefs.win32_active_nocapture_nosound = ischecked (hDlg, IDC_ACTIVE_NOSOUND);
+			workprefs.host_active_nocapture_nosound = ischecked (hDlg, IDC_ACTIVE_NOSOUND);
+			workprefs.host_active_input = ischecked(hDlg, IDC_ACTIVE_NOJOY) ? 0 : 4;
+			workprefs.host_active_input |= ischecked(hDlg, IDC_ACTIVE_NOKEYBOARD) ? 0 : 1;
 			enable_for_miscdlg (hDlg);
 			break;
 		case IDC_MINIMIZED_NOJOY:
@@ -13044,13 +13706,13 @@ static INT_PTR MiscDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 			if (!ischecked(hDlg, IDC_MINIMIZED_NOSOUND))
 				CheckDlgButton(hDlg, IDC_MINIMIZED_PAUSE, BST_UNCHECKED);
 		case IDC_MINIMIZED_PAUSE:
-			workprefs.win32_iconified_pause = ischecked (hDlg, IDC_MINIMIZED_PAUSE);
-			if (workprefs.win32_iconified_pause) {
+			workprefs.host_iconified_pause = ischecked (hDlg, IDC_MINIMIZED_PAUSE);
+			if (workprefs.host_iconified_pause) {
 				CheckDlgButton(hDlg, IDC_MINIMIZED_NOSOUND, BST_CHECKED);
 				CheckDlgButton(hDlg, IDC_MINIMIZED_NOJOY, BST_CHECKED);
 			}
-			workprefs.win32_iconified_nosound = ischecked(hDlg, IDC_MINIMIZED_NOSOUND);
-			workprefs.win32_iconified_input = ischecked(hDlg, IDC_MINIMIZED_NOJOY) ? 0 : 4;
+			workprefs.host_iconified_nosound = ischecked(hDlg, IDC_MINIMIZED_NOSOUND);
+			workprefs.host_iconified_input = ischecked(hDlg, IDC_MINIMIZED_NOJOY) ? 0 : 4;
 			enable_for_miscdlg(hDlg);
 			break;
 		case IDC_KBLED_USB:
@@ -13080,10 +13742,17 @@ static const int cpu_ids[]   = { IDC_CPU0, IDC_CPU1, IDC_CPU2, IDC_CPU3, IDC_CPU
 static const int fpu_ids[]   = { IDC_FPU0, IDC_FPU1, IDC_FPU2, IDC_FPU3 };
 static const int trust_ids[] = { IDC_TRUST0, IDC_TRUST1, IDC_TRUST1, IDC_TRUST1 };
 
+static void cpudlg_slider_setup(HWND hDlg)
+{
+	xSendDlgItemMessage(hDlg, IDC_SPEED, TBM_SETRANGE, TRUE, workprefs.m68k_speed < 0 || (workprefs.cpu_memory_cycle_exact && !workprefs.cpu_cycle_exact) ? MAKELONG(-9, 0) : MAKELONG(-9, 50));
+	xSendDlgItemMessage(hDlg, IDC_SPEED, TBM_SETPAGESIZE, 0, 1);
+	xSendDlgItemMessage(hDlg, IDC_SPEED_x86, TBM_SETRANGE, TRUE, MAKELONG(0, 1000));
+	xSendDlgItemMessage(hDlg, IDC_SPEED_x86, TBM_SETPAGESIZE, 0, 10);
+}
+
 static void enable_for_cpudlg (HWND hDlg)
 {
 	BOOL enable = FALSE, jitenable = FALSE;
-	BOOL cpu_based_enable = FALSE;
 
 	ew(hDlg, IDC_SPEED, !workprefs.cpu_cycle_exact);
 	ew(hDlg, IDC_COMPATIBLE24, workprefs.cpu_model <= 68030);
@@ -13099,9 +13768,7 @@ static void enable_for_cpudlg (HWND hDlg)
 	ew(hDlg, IDC_CPU5, FALSE);
 #endif
 
-	cpu_based_enable = workprefs.cpu_model >= 68020 && workprefs.address_space_24 == 0;
-
-	jitenable = cpu_based_enable && !workprefs.mmu_model;
+	jitenable = cpu_selection_jit(workprefs.cpu_model, workprefs.address_space_24, workprefs.mmu_model != 0);
 #ifndef JIT
 	jitenable = FALSE;
 #endif
@@ -13118,7 +13785,7 @@ static void enable_for_cpudlg (HWND hDlg)
 	ew(hDlg, IDC_CS_CACHE_TEXT, enable);
 	ew(hDlg, IDC_CACHE, enable);
 	ew(hDlg, IDC_JITENABLE, jitenable);
-	ew(hDlg, IDC_COMPATIBLE, !workprefs.cpu_memory_cycle_exact && !(workprefs.cachesize && workprefs.cpu_model >= 68040));
+	ew(hDlg, IDC_COMPATIBLE, cpu_selection_compatible(workprefs.cpu_model, workprefs.cpu_memory_cycle_exact, workprefs.cachesize != 0));
 	ew(hDlg, IDC_COMPATIBLE_FPU, workprefs.fpu_model > 0);
 	ew(hDlg, IDC_FPU_UNIMPLEMENTED, workprefs.fpu_model && !workprefs.cachesize);
 	ew(hDlg, IDC_CPU_UNIMPLEMENTED, workprefs.cpu_model == 68060 && !workprefs.cachesize);
@@ -13128,18 +13795,13 @@ static void enable_for_cpudlg (HWND hDlg)
 	ew(hDlg, IDC_CPU_FREQUENCY, (workprefs.cpu_cycle_exact || workprefs.cpu_compatible) && workprefs.m68k_speed >= 0);
 	ew(hDlg, IDC_CPU_FREQUENCY2, workprefs.cpu_cycle_exact && !workprefs.cpu_clock_multiplier && workprefs.m68k_speed >= 0);
 
-	ew(hDlg, IDC_FPU1, workprefs.cpu_model < 68040 && (workprefs.cpu_model >= 68020 || !workprefs.cpu_compatible));
-	ew(hDlg, IDC_FPU2, workprefs.cpu_model < 68040 && (workprefs.cpu_model >= 68020 || !workprefs.cpu_compatible));
+	ew(hDlg, IDC_FPU1, cpu_selection_external_fpu(workprefs.cpu_model, workprefs.cpu_compatible));
+	ew(hDlg, IDC_FPU2, cpu_selection_external_fpu(workprefs.cpu_model, workprefs.cpu_compatible));
 	ew(hDlg, IDC_FPU3, workprefs.cpu_model >= 68040);
-	ew(hDlg, IDC_MMUENABLEEC, workprefs.cpu_model >= 68030 && workprefs.cachesize == 0);
-	ew(hDlg, IDC_MMUENABLE, workprefs.cpu_model >= 68030 && workprefs.cachesize == 0);
-	ew(hDlg, IDC_CPUDATACACHE, workprefs.cpu_model >= 68030 && workprefs.cachesize == 0 && workprefs.cpu_compatible);
+	ew(hDlg, IDC_MMUENABLEEC, cpu_selection_mmu(workprefs.cpu_model, workprefs.cachesize != 0));
+	ew(hDlg, IDC_MMUENABLE, cpu_selection_mmu(workprefs.cpu_model, workprefs.cachesize != 0));
+	ew(hDlg, IDC_CPUDATACACHE, cpu_selection_data_cache(workprefs.cpu_model, workprefs.cpu_compatible, workprefs.cachesize != 0));
 	ew(hDlg, IDC_CPU_PPC, workprefs.cpu_model >= 68040 && (workprefs.ppc_mode == 1 || (workprefs.ppc_mode == 0 && !is_ppc_cpu(&workprefs))));
-
-	xSendDlgItemMessage(hDlg, IDC_SPEED, TBM_SETRANGE, TRUE, workprefs.m68k_speed < 0 || (workprefs.cpu_memory_cycle_exact && !workprefs.cpu_cycle_exact) ? MAKELONG(-9, 0) : MAKELONG(-9, 50));
-	xSendDlgItemMessage(hDlg, IDC_SPEED, TBM_SETPAGESIZE, 0, 1);
-	xSendDlgItemMessage(hDlg, IDC_SPEED_x86, TBM_SETRANGE, TRUE, MAKELONG(0, 1000));
-	xSendDlgItemMessage(hDlg, IDC_SPEED_x86, TBM_SETPAGESIZE, 0, 10);
 }
 
 static float getcpufreq (int m)
@@ -13150,18 +13812,27 @@ static float getcpufreq (int m)
 	return f * (m >> 8) / 8.0f;
 }
 
+static void values_to_cpudlg_sliders(HWND hDlg)
+{
+	TCHAR buffer[8] = _T("");
+	_stprintf(buffer, _T("%+d%%"), (int)(workprefs.x86_speed_throttle / 10));
+	SetDlgItemText(hDlg, IDC_CPUTEXT_x86, buffer);
+	_stprintf(buffer, _T("%+d%%"), (int)(workprefs.m68k_speed_throttle / 10));
+	SetDlgItemText(hDlg, IDC_CPUTEXT, buffer);
+	_stprintf(buffer, _T("%d%%"), (workprefs.cpu_idle == 0 ? 0 : 12 - workprefs.cpu_idle / 15) * 10);
+	SetDlgItemText(hDlg, IDC_CPUIDLETEXT, buffer);
+	_stprintf (buffer, _T("%d MB"), workprefs.cachesize / 1024 );
+	SetDlgItemText (hDlg, IDC_CACHETEXT, buffer);
+}
+
 static void values_to_cpudlg(HWND hDlg, WPARAM wParam)
 {
 	TCHAR buffer[8] = _T("");
 	int cpu;
 
 	xSendDlgItemMessage(hDlg, IDC_SPEED_x86, TBM_SETPOS, TRUE, (int)(workprefs.x86_speed_throttle / 100));
-	_stprintf(buffer, _T("%+d%%"), (int)(workprefs.x86_speed_throttle / 10));
-	SetDlgItemText(hDlg, IDC_CPUTEXT_x86, buffer);
-
 	xSendDlgItemMessage (hDlg, IDC_SPEED, TBM_SETPOS, TRUE, (int)(workprefs.m68k_speed_throttle / 100));
-	_stprintf (buffer, _T("%+d%%"), (int)(workprefs.m68k_speed_throttle / 10));
-	SetDlgItemText (hDlg, IDC_CPUTEXT, buffer);
+	values_to_cpudlg_sliders(hDlg);
 
 	CheckDlgButton (hDlg, IDC_COMPATIBLE, workprefs.cpu_compatible);
 	CheckDlgButton (hDlg, IDC_COMPATIBLE24, workprefs.address_space_24);
@@ -13170,8 +13841,6 @@ static void values_to_cpudlg(HWND hDlg, WPARAM wParam)
 	CheckDlgButton (hDlg, IDC_FPU_UNIMPLEMENTED, !workprefs.fpu_no_unimplemented || workprefs.cachesize);
 	CheckDlgButton (hDlg, IDC_CPU_UNIMPLEMENTED, !workprefs.int_no_unimplemented || workprefs.cachesize);
 	xSendDlgItemMessage (hDlg, IDC_CPUIDLE, TBM_SETPOS, TRUE, workprefs.cpu_idle == 0 ? 0 : 12 - workprefs.cpu_idle / 15);
-	_stprintf(buffer, _T("%d%%"), (workprefs.cpu_idle == 0 ? 0 : 12 - workprefs.cpu_idle / 15) * 10);
-	SetDlgItemText(hDlg, IDC_CPUIDLETEXT, buffer);
 	xSendDlgItemMessage (hDlg, IDC_PPC_CPUIDLE, TBM_SETPOS, TRUE, workprefs.ppc_cpu_idle);
 	cpu = (workprefs.cpu_model - 68000) / 10;
 	if (cpu >= 5)
@@ -13194,8 +13863,6 @@ static void values_to_cpudlg(HWND hDlg, WPARAM wParam)
 		}
 	}
 	xSendDlgItemMessage (hDlg, IDC_CACHE, TBM_SETPOS, TRUE, idx);
-	_stprintf (buffer, _T("%d MB"), workprefs.cachesize / 1024 );
-	SetDlgItemText (hDlg, IDC_CACHETEXT, buffer);
 
 	CheckDlgButton(hDlg, IDC_JITCRASH, workprefs.comp_catchfault);
 	CheckDlgButton(hDlg, IDC_NOFLAGS, workprefs.compnf);
@@ -13209,6 +13876,37 @@ static void values_to_cpudlg(HWND hDlg, WPARAM wParam)
 		workprefs.cachesize == 0;
 	CheckRadioButton (hDlg, IDC_MMUENABLEOFF, IDC_MMUENABLE, mmu == 0 ? IDC_MMUENABLEOFF : (mmu && workprefs.mmu_ec) ? IDC_MMUENABLEEC : IDC_MMUENABLE);
 	CheckDlgButton(hDlg, IDC_CPU_PPC, workprefs.ppc_mode || is_ppc_cpu(&workprefs));
+
+	idx = xSendDlgItemMessage(hDlg, IDC_CPU_FREQUENCY, CB_GETCURSEL, 0, 0);
+	if (idx != CB_ERR) {
+		int m = workprefs.cpu_clock_multiplier;
+		workprefs.cpu_frequency = 0;
+		workprefs.cpu_clock_multiplier = 0;
+		if (idx < 5) {
+			workprefs.cpu_clock_multiplier = (1 << 8) << idx;
+			if (workprefs.cpu_cycle_exact || workprefs.cpu_compatible) {
+				TCHAR txt[20];
+				double f = getcpufreq(workprefs.cpu_clock_multiplier);
+				_stprintf(txt, _T("%.6f"), f / 1000000.0);
+				xSendDlgItemMessage(hDlg, IDC_CPU_FREQUENCY2, WM_SETTEXT, 0, (LPARAM)txt);
+			} else {
+				xSendDlgItemMessage(hDlg, IDC_CPU_FREQUENCY2, WM_SETTEXT, 0, (LPARAM)_T(""));
+			}
+		} else if (workprefs.cpu_cycle_exact) {
+			TCHAR txt[20];
+			txt[0] = 0;
+			xSendDlgItemMessage(hDlg, IDC_CPU_FREQUENCY2, WM_GETTEXT, (WPARAM)sizeof(txt) / sizeof(TCHAR), (LPARAM)txt);
+			workprefs.cpu_clock_multiplier = 0;
+			workprefs.cpu_frequency = (int)(_tstof(txt) * 1000000.0);
+			if (workprefs.cpu_frequency < 1 * 1000000)
+				workprefs.cpu_frequency = 0;
+			if (workprefs.cpu_frequency >= 99 * 1000000)
+				workprefs.cpu_frequency = 0;
+			if (!workprefs.cpu_frequency) {
+				workprefs.cpu_frequency = (int)(getcpufreq(m) * 1000000.0);
+			}
+		}
+	}
 }
 
 static void values_from_cpudlg(HWND hDlg, WPARAM wParam)
@@ -13253,49 +13951,21 @@ static void values_from_cpudlg(HWND hDlg, WPARAM wParam)
 	if (workprefs.cpu_model != newcpu && newcpu <= 68010)
 		newfpu = 0;
 	workprefs.cpu_model = newcpu;
+	workprefs.fpu_model = cpu_selection_fpu(newcpu,
+		newfpu == 0 ? 0 : (newfpu == 2 ? 68882 : 68881),
+		workprefs.cpu_compatible, workprefs.cpu_memory_cycle_exact);
+	workprefs.address_space_24 = cpu_selection_address24(newcpu, oldcpu, workprefs.address_space_24);
 	workprefs.mmu_model = 0;
 	workprefs.mmu_ec = false;
 	workprefs.cpu_data_cache = false;
-	switch(newcpu)
-	{
-	case 68000:
-	case 68010:
-		workprefs.fpu_model = newfpu == 0 ? 0 : (newfpu == 2 ? 68882 : 68881);
-		if (workprefs.cpu_compatible || workprefs.cpu_memory_cycle_exact)
-			workprefs.fpu_model = 0;
-		if (newcpu != oldcpu)
-			workprefs.address_space_24 = 1;
-		break;
-	case 68020:
-		workprefs.fpu_model = newfpu == 0 ? 0 : (newfpu == 2 ? 68882 : 68881);
-		break;
-	case 68030:
-		if (newcpu != oldcpu)
-			workprefs.address_space_24 = 0;
-		workprefs.fpu_model = newfpu == 0 ? 0 : (newfpu == 2 ? 68882 : 68881);
+	if (cpu_selection_mmu(newcpu, false)) {
 		workprefs.mmu_ec = ischecked(hDlg, IDC_MMUENABLEEC);
-		workprefs.mmu_model = workprefs.mmu_ec || ischecked (hDlg, IDC_MMUENABLE) ? 68030 : 0;
-		if (workprefs.cpu_compatible)
-			workprefs.cpu_data_cache = ischecked (hDlg, IDC_CPUDATACACHE);
-		break;
-	case 68040:
-		workprefs.fpu_model = newfpu ? 68040 : 0;
-		workprefs.address_space_24 = 0;
-		if (workprefs.fpu_model)
-			workprefs.fpu_model = 68040;
-		workprefs.mmu_ec = ischecked(hDlg, IDC_MMUENABLEEC);
-		workprefs.mmu_model = workprefs.mmu_ec || ischecked (hDlg, IDC_MMUENABLE) ? 68040 : 0;
-		if (workprefs.cpu_compatible)
-			workprefs.cpu_data_cache = ischecked (hDlg, IDC_CPUDATACACHE);
-		break;
-	case 68060:
-		workprefs.fpu_model = newfpu ? 68060 : 0;
-		workprefs.address_space_24 = 0;
-		workprefs.mmu_ec = ischecked(hDlg, IDC_MMUENABLEEC);
-		workprefs.mmu_model = workprefs.mmu_ec || ischecked (hDlg, IDC_MMUENABLE) ? 68060 : 0;
-		if (workprefs.cpu_compatible)
-			workprefs.cpu_data_cache = ischecked (hDlg, IDC_CPUDATACACHE);
-		break;
+		if (workprefs.mmu_ec || ischecked(hDlg, IDC_MMUENABLE)) {
+			workprefs.mmu_model = newcpu;
+		}
+		if (cpu_selection_data_cache(newcpu, workprefs.cpu_compatible, false)) {
+			workprefs.cpu_data_cache = ischecked(hDlg, IDC_CPUDATACACHE);
+		}
 	}
 
 	if (newcpu != oldcpu && workprefs.cpu_compatible) {
@@ -13327,7 +13997,7 @@ static void values_from_cpudlg(HWND hDlg, WPARAM wParam)
 
 #ifdef JIT
 	oldcache = workprefs.cachesize;
-	jitena = (ischecked (hDlg, IDC_JITENABLE) ? 1 : 0) && !workprefs.address_space_24 && workprefs.cpu_model >= 68020;
+	jitena = (ischecked (hDlg, IDC_JITENABLE) ? 1 : 0) && cpu_selection_jit(workprefs.cpu_model, workprefs.address_space_24, false);
 	idx = (int)SendMessage (GetDlgItem (hDlg, IDC_CACHE), TBM_GETPOS, 0, 0);
 	workprefs.cachesize = 1024 << idx;
 	if (workprefs.cachesize <= 1024)
@@ -13341,6 +14011,7 @@ static void values_from_cpudlg(HWND hDlg, WPARAM wParam)
 	} else if (jitena && !oldcache) {
 		workprefs.cachesize = MAX_JIT_CACHE;
 		workprefs.cpu_cycle_exact = false;
+		workprefs.blitter_cycle_exact = false;
 		workprefs.cpu_memory_cycle_exact = false;
 		if (!cachesize_prev)
 			trust_prev = 0;
@@ -13351,13 +14022,18 @@ static void values_from_cpudlg(HWND hDlg, WPARAM wParam)
 		workprefs.comptrustword = trust_prev;
 		workprefs.comptrustlong = trust_prev;
 		workprefs.comptrustnaddr = trust_prev;
-		if (workprefs.fpu_mode > 0) {
+		if (workprefs.fpu_mode > 0 || workprefs.fpu_model == 0) {
 			workprefs.compfpu = false;
 			setchecked(hDlg, IDC_JITFPU, false);
+		} else if (workprefs.fpu_model > 0) {
+			workprefs.compfpu = true;
+			setchecked(hDlg, IDC_JITFPU, true);
 		}
 	}
 	if (!workprefs.cachesize) {
 		setchecked (hDlg, IDC_JITENABLE, false);
+		workprefs.compfpu = false;
+		setchecked(hDlg, IDC_JITFPU, false);
 	}
 	if (workprefs.cachesize && workprefs.compfpu && workprefs.fpu_mode > 0) {
 		workprefs.fpu_mode = 0;
@@ -13390,37 +14066,6 @@ static void values_from_cpudlg(HWND hDlg, WPARAM wParam)
 		SendMessage (pages[DISPLAY_ID], WM_USER, 0, 0);
 	if (pages[MEMORY_ID])
 		SendMessage (pages[MEMORY_ID], WM_USER, 0, 0);
-
-	idx = xSendDlgItemMessage(hDlg, IDC_CPU_FREQUENCY, CB_GETCURSEL, 0, 0);
-	if (idx != CB_ERR) {
-		int m = workprefs.cpu_clock_multiplier;
-		workprefs.cpu_frequency = 0;
-		workprefs.cpu_clock_multiplier = 0;
-		if (idx < 5) {
-			workprefs.cpu_clock_multiplier = (1 << 8) << idx;
-			if (workprefs.cpu_cycle_exact || workprefs.cpu_compatible) {
-				TCHAR txt[20];
-				double f = getcpufreq(workprefs.cpu_clock_multiplier);
-				_stprintf(txt, _T("%.6f"), f / 1000000.0);
-				xSendDlgItemMessage(hDlg, IDC_CPU_FREQUENCY2, WM_SETTEXT, 0, (LPARAM)txt);
-			} else {
-				xSendDlgItemMessage(hDlg, IDC_CPU_FREQUENCY2, WM_SETTEXT, 0, (LPARAM)_T(""));
-			}
-		} else if (workprefs.cpu_cycle_exact) {
-			TCHAR txt[20];
-			txt[0] = 0;
-			xSendDlgItemMessage(hDlg, IDC_CPU_FREQUENCY2, WM_GETTEXT, (WPARAM)sizeof(txt) / sizeof(TCHAR), (LPARAM)txt);
-			workprefs.cpu_clock_multiplier = 0;
-			workprefs.cpu_frequency = (int)(_tstof(txt) * 1000000.0);
-			if (workprefs.cpu_frequency < 1 * 1000000)
-				workprefs.cpu_frequency = 0;
-			if (workprefs.cpu_frequency >= 99 * 1000000)
-				workprefs.cpu_frequency = 0;
-			if (!workprefs.cpu_frequency) {
-				workprefs.cpu_frequency = (int)(getcpufreq(m) * 1000000.0);
-			}
-		}
-	}
 }
 
 static INT_PTR CALLBACK CPUDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -13428,8 +14073,11 @@ static INT_PTR CALLBACK CPUDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 	static int recursive = 0;
 	int idx;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg) {
 	case WM_INITDIALOG:
@@ -13494,6 +14142,8 @@ static INT_PTR CALLBACK CPUDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 			_stprintf(txt, _T("%.6f"), f / 1000000.0);
 			xSendDlgItemMessage(hDlg, IDC_CPU_FREQUENCY2, WM_SETTEXT, 0, (LPARAM)txt);
 		}
+
+		cpudlg_slider_setup(hDlg);
 		recursive--;
 
 	case WM_USER:
@@ -13511,6 +14161,7 @@ static INT_PTR CALLBACK CPUDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 			values_from_cpudlg(hDlg, wParam);
 			enable_for_cpudlg(hDlg);
 			values_to_cpudlg(hDlg, wParam);
+			cpudlg_slider_setup(hDlg);
 			recursive--;
 		}
 		break;
@@ -13519,8 +14170,8 @@ static INT_PTR CALLBACK CPUDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 		if (currentpage == CPU_ID) {
 			recursive++;
 			values_from_cpudlg(hDlg, wParam);
+			values_to_cpudlg_sliders(hDlg);
 			enable_for_cpudlg(hDlg);
-			values_to_cpudlg(hDlg, wParam);
 			recursive--;
 		}
 		break;
@@ -13687,8 +14338,10 @@ static void values_to_sounddlg (HWND hDlg)
 	xSendDlgItemMessage (hDlg, IDC_SOUNDFILTER, CB_ADDSTRING, 0, (LPARAM)txt);
 	WIN32GUI_LoadUIString (IDS_SOUND_FILTER_ON_AGA, txt, sizeof (txt) / sizeof (TCHAR));
 	xSendDlgItemMessage (hDlg, IDC_SOUNDFILTER, CB_ADDSTRING, 0, (LPARAM)txt);
-	WIN32GUI_LoadUIString (IDS_SOUND_FILTER_ON_A500, txt, sizeof (txt) / sizeof (TCHAR));
-	xSendDlgItemMessage (hDlg, IDC_SOUNDFILTER, CB_ADDSTRING, 0, (LPARAM)txt);
+	WIN32GUI_LoadUIString(IDS_SOUND_FILTER_ON_A500, txt, sizeof(txt) / sizeof(TCHAR));
+	xSendDlgItemMessage(hDlg, IDC_SOUNDFILTER, CB_ADDSTRING, 0, (LPARAM)txt);
+	WIN32GUI_LoadUIString(IDS_SOUND_FILTER_ON_FIXEDONLY, txt, sizeof(txt) / sizeof(TCHAR));
+	xSendDlgItemMessage(hDlg, IDC_SOUNDFILTER, CB_ADDSTRING, 0, (LPARAM)txt);
 	i = 0;
 	switch (workprefs.sound_filter)
 	{
@@ -13699,7 +14352,7 @@ static void values_to_sounddlg (HWND hDlg)
 		i = workprefs.sound_filter_type ? 2 : 1;
 		break;
 	case 2:
-		i = workprefs.sound_filter_type ? 4 : 3;
+		i = workprefs.sound_filter_type == 2 ? 5 : (workprefs.sound_filter_type == 1 ? 4 : 3);
 		break;
 	}
 	xSendDlgItemMessage (hDlg, IDC_SOUNDFILTER, CB_SETCURSEL, i, 0);
@@ -13715,9 +14368,13 @@ static void values_to_sounddlg (HWND hDlg)
 	xSendDlgItemMessage (hDlg, IDC_SOUNDSTEREO, CB_ADDSTRING, 0, (LPARAM)txt);
 	WIN32GUI_LoadUIString (IDS_SOUND_CLONED51, txt, sizeof (txt) / sizeof (TCHAR));
 	xSendDlgItemMessage (hDlg, IDC_SOUNDSTEREO, CB_ADDSTRING, 0, (LPARAM)txt);
-	WIN32GUI_LoadUIString (IDS_SOUND_51, txt, sizeof (txt) / sizeof (TCHAR));
-	xSendDlgItemMessage (hDlg, IDC_SOUNDSTEREO, CB_ADDSTRING, 0, (LPARAM)txt);
-	xSendDlgItemMessage (hDlg, IDC_SOUNDSTEREO, CB_SETCURSEL, workprefs.sound_stereo, 0);
+	WIN32GUI_LoadUIString(IDS_SOUND_51, txt, sizeof(txt) / sizeof(TCHAR));
+	xSendDlgItemMessage(hDlg, IDC_SOUNDSTEREO, CB_ADDSTRING, 0, (LPARAM)txt);
+	WIN32GUI_LoadUIString(IDS_SOUND_CLONED71, txt, sizeof(txt) / sizeof(TCHAR));
+	xSendDlgItemMessage(hDlg, IDC_SOUNDSTEREO, CB_ADDSTRING, 0, (LPARAM)txt);
+	WIN32GUI_LoadUIString(IDS_SOUND_71, txt, sizeof(txt) / sizeof(TCHAR));
+	xSendDlgItemMessage(hDlg, IDC_SOUNDSTEREO, CB_ADDSTRING, 0, (LPARAM)txt);
+	xSendDlgItemMessage(hDlg, IDC_SOUNDSTEREO, CB_SETCURSEL, workprefs.sound_stereo, 0);
 
 	xSendDlgItemMessage (hDlg, IDC_SOUNDSWAP, CB_RESETCONTENT, 0, 0);
 	xSendDlgItemMessage (hDlg, IDC_SOUNDSWAP, CB_ADDSTRING, 0, (LPARAM)_T("-"));
@@ -13775,16 +14432,13 @@ static void values_to_sounddlg (HWND hDlg)
 	CheckRadioButton (hDlg, IDC_SOUND0, IDC_SOUND2, which_button);
 
 	CheckDlgButton (hDlg, IDC_SOUND_AUTO, workprefs.sound_auto);
-	CheckDlgButton(hDlg, IDC_SOUND_VOLCNT, workprefs.sound_volcnt);
+	//CheckDlgButton(hDlg, IDC_SOUND_VOLCNT, workprefs.sound_volcnt);
 
 	if (workprefs.sound_maxbsiz < SOUND_BUFFER_MULTIPLIER)
 		workprefs.sound_maxbsiz = 0;
 	xSendDlgItemMessage (hDlg, IDC_SOUNDBUFFERRAM, TBM_SETPOS, TRUE, getsoundbufsizeindex (workprefs.sound_maxbsiz));
 
-	xSendDlgItemMessage (hDlg, IDC_SOUNDVOLUME, TBM_SETPOS, TRUE, 0);
-	xSendDlgItemMessage (hDlg, IDC_SOUNDVOLUMEEXT, TBM_SETPOS, TRUE, 0);
-
-	xSendDlgItemMessage (hDlg, IDC_SOUNDCARDLIST, CB_SETCURSEL, workprefs.win32_soundcard, 0);
+	xSendDlgItemMessage (hDlg, IDC_SOUNDCARDLIST, CB_SETCURSEL, workprefs.host_soundcard, 0);
 
 	sounddrivesel = xSendDlgItemMessage (hDlg, IDC_SOUNDDRIVE, CB_GETCURSEL, 0, 0);
 	if (sounddrivesel < 0)
@@ -13839,7 +14493,7 @@ static void values_from_sounddlg (HWND hDlg)
 {
 	TCHAR txt[10];
 	int idx;
-	int soundcard, i;
+	int soundcard;
 
 	idx = xSendDlgItemMessage (hDlg, IDC_SOUNDFREQ, CB_GETCURSEL, 0, 0);
 	if (idx >= 0) {
@@ -13858,7 +14512,7 @@ static void values_from_sounddlg (HWND hDlg)
 		: ischecked (hDlg, IDC_SOUND1) ? 1 : 3);
 
 	workprefs.sound_auto = ischecked (hDlg, IDC_SOUND_AUTO);
-	workprefs.sound_volcnt = ischecked(hDlg, IDC_SOUND_VOLCNT);
+	//workprefs.sound_volcnt = ischecked(hDlg, IDC_SOUND_VOLCNT);
 
 	idx = xSendDlgItemMessage (hDlg, IDC_SOUNDSTEREO, CB_GETCURSEL, 0, 0);
 	if (idx != CB_ERR)
@@ -13879,8 +14533,8 @@ static void values_from_sounddlg (HWND hDlg)
 
 	workprefs.sound_interpol = xSendDlgItemMessage (hDlg, IDC_SOUNDINTERPOLATION, CB_GETCURSEL, 0, 0);
 	soundcard = xSendDlgItemMessage (hDlg, IDC_SOUNDCARDLIST, CB_GETCURSEL, 0, 0L);
-	if (soundcard != workprefs.win32_soundcard && soundcard != CB_ERR) {
-		workprefs.win32_soundcard = soundcard;
+	if (soundcard != workprefs.host_soundcard && soundcard != CB_ERR) {
+		workprefs.host_soundcard = soundcard;
 		update_soundgui (hDlg);
 	}
 
@@ -13905,6 +14559,10 @@ static void values_from_sounddlg (HWND hDlg)
 		workprefs.sound_filter = FILTER_SOUND_ON;
 		workprefs.sound_filter_type = 1;
 		break;
+	case 5:
+		workprefs.sound_filter = FILTER_SOUND_ON;
+		workprefs.sound_filter_type = 2;
+		break;
 	}
 
 	workprefs.sound_stereo_swap_paula = (xSendDlgItemMessage (hDlg, IDC_SOUNDSWAP, CB_GETCURSEL, 0, 0) & 1) ? 1 : 0;
@@ -13928,13 +14586,23 @@ static void values_from_sounddlg (HWND hDlg)
 		update_soundgui (hDlg);
 	}
 
-	for (i = 0; sounddrivers[i]; i++) {
+	for (int i = 0; sounddrivers[i]; i++) {
 		int old = sounddrivermask;
 		sounddrivermask &= ~(1 << i);
-		if (ischecked (hDlg, sounddrivers[i]))
+		if (ischecked (hDlg, sounddrivers[i])) {
 			sounddrivermask |= 1 << i;
-		if (old != sounddrivermask)
+		}
+		if (!sounddrivermask) {
+			sounddrivermask = SOUNDDRIVER_WASAPI;
+			for (int j = 0; sounddrivers[j]; j++) {
+				if ((1 << j) == SOUNDDRIVER_WASAPI) {
+					setchecked(hDlg, sounddrivers[j], true);
+				}
+			}
+		}
+		if (old != sounddrivermask) {
 			regsetint (NULL, _T("SoundDriverMask"), sounddrivermask);
+		}
 	}
 
 	idx = xSendDlgItemMessage (hDlg, IDC_SOUNDDRIVE, CB_GETCURSEL, 0, 0);
@@ -13963,8 +14631,11 @@ static INT_PTR CALLBACK SoundDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 	int numdevs;
 	int card, i;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg) {
 	case WM_INITDIALOG:
@@ -14020,7 +14691,10 @@ static INT_PTR CALLBACK SoundDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 			pages[SOUND_ID] = hDlg;
 			currentpage = SOUND_ID;
 			update_soundgui (hDlg);
+			values_to_sounddlg(hDlg);
+			enable_for_sounddlg(hDlg);
 			recursive--;
+			return TRUE;
 		}
 	case WM_USER:
 		recursive++;
@@ -14033,11 +14707,14 @@ static INT_PTR CALLBACK SoundDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 		if (recursive > 0)
 			break;
 		recursive++;
-		if(LOWORD (wParam) == IDC_SOUNDDRIVE) {
-			values_to_sounddlg (hDlg);
+		if (LOWORD(wParam) == IDC_SOUNDDRIVE) {
+			if (HIWORD(wParam) == CBN_SELCHANGE || HIWORD(wParam) == CBN_KILLFOCUS) {
+				values_to_sounddlg(hDlg);
+			}
+		} else {
+			values_from_sounddlg (hDlg);
 		}
-		values_from_sounddlg (hDlg);
-		enable_for_sounddlg (hDlg);
+		enable_for_sounddlg(hDlg);
 		recursive--;
 		break;
 
@@ -14094,44 +14771,9 @@ static int archivehd;
 
 static void hardfile_testrdb (struct hfdlg_vals *hdf)
 {
-	uae_u8 id[512];
-	int i;
-	struct hardfiledata hfd;
-
-	memset (id, 0, sizeof id);
-	memset (&hfd, 0, sizeof hfd);
-	hfd.ci.readonly = true;
-	hfd.ci.blocksize = 512;
-	hdf->rdb = 0;
-	if (hdf_open (&hfd, current_hfdlg.ci.rootdir) > 0) {
-		for (i = 0; i < 16; i++) {
-			hdf_read_rdb (&hfd, id, i * 512, 512);
-			if (i == 0 && !memcmp (id + 2, "CIS", 3)) {
-				hdf->ci.controller_type = HD_CONTROLLER_TYPE_CUSTOM_FIRST;
-				hdf->ci.controller_type_unit = 0;
-				break;
-			}
-			bool babe = id[0] == 0xBA && id[1] == 0xBE; // A2090
-			if (!memcmp (id, "RDSK\0\0\0", 7) || !memcmp (id, "CDSK\0\0\0", 7) || !memcmp (id, "DRKS\0\0", 6) ||
-				(id[0] == 0x53 && id[1] == 0x10 && id[2] == 0x9b && id[3] == 0x13 && id[4] == 0 && id[5] == 0) || babe) {
-				// RDSK or ADIDE "encoded" RDSK
-				int blocksize = 512;
-				if (!babe)
-					blocksize = (id[16] << 24)  | (id[17] << 16) | (id[18] << 8) | (id[19] << 0);
-				hdf->ci.cyls = hdf->ci.highcyl = hdf->forcedcylinders = 0;
-				hdf->ci.sectors = 0;
-				hdf->ci.surfaces = 0;
-				hdf->ci.reserved = 0;
-				hdf->ci.filesys[0] = 0;
-				hdf->ci.bootpri = 0;
-				hdf->ci.devname[0] = 0;
-				if (blocksize >= 512)
-					hdf->ci.blocksize = blocksize;
-				hdf->rdb = 1;
-				break;
-			}
-		}
-		hdf_close (&hfd);
+	hdf->rdb = hdf_probe_rdb(&hdf->ci);
+	if (hdf->rdb) {
+		hdf->forcedcylinders = 0;
 	}
 }
 
@@ -14206,7 +14848,7 @@ static void volumeselectdir (HWND hDlg, int newdir, int setout)
 		WIN32GUI_LoadUIString (IDS_SELECTFILESYSROOT, szTitle, MAX_DPATH);
 		if (DirectorySelection (hDlg, &volumeguid, directory_path)) {
 			newdir = 1;
-			DISK_history_add (directory_path, -1, HISTORY_DIR, 1);
+			DISK_history_add (directory_path, -1, HISTORY_DIR, 0);
 			regsetstr (NULL, _T("FilesystemDirectoryPath"), directory_path);
 		}
 	}
@@ -14223,10 +14865,19 @@ static INT_PTR CALLBACK VolumeSettingsProc (HWND hDlg, UINT msg, WPARAM wParam, 
 {
 	static int recursive = 0;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	switch (msg) {
+	case WM_DESTROY:
+		PostQuitMessage(0);
+		return TRUE;
+	case WM_CLOSE:
+		CustomDialogClose(hDlg, 0);
+		return TRUE;
 	case WM_INITDIALOG:
 		{
 			archivehd = -1;
@@ -14310,11 +14961,13 @@ static INT_PTR CALLBACK VolumeSettingsProc (HWND hDlg, UINT msg, WPARAM wParam, 
 				volumeselectdir (hDlg, 0, 1);
 				break;
 			case IDOK:
-				EndDialog (hDlg, 1);
-				break;
+				CustomDialogClose(hDlg, -1);
+				recursive = 0;
+				return TRUE;
 			case IDCANCEL:
-				EndDialog (hDlg, 0);
-				break;
+				CustomDialogClose(hDlg, 0);
+				recursive = 0;
+				return TRUE;
 			}
 		}
 		current_fsvdlg.ci.readonly = !ischecked (hDlg, IDC_FS_RW);
@@ -14330,7 +14983,6 @@ static INT_PTR CALLBACK VolumeSettingsProc (HWND hDlg, UINT msg, WPARAM wParam, 
 		recursive--;
 		break;
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
@@ -14604,21 +15256,24 @@ static void inithdcontroller (HWND hDlg, int ctype, int ctype_unit, int devtype,
 	}
 }
 
-static void inithardfile (HWND hDlg, bool media)
+static void inithardfile(HWND hDlg, bool media, bool init)
 {
 	TCHAR tmp[MAX_DPATH];
 
-	ew (hDlg, IDC_HF_DOSTYPE, FALSE);
-	ew (hDlg, IDC_HF_CREATE, FALSE);
-	inithdcontroller (hDlg, current_hfdlg.ci.controller_type, current_hfdlg.ci.controller_type_unit, UAEDEV_HDF, media);
-	xSendDlgItemMessage (hDlg, IDC_HF_TYPE, CB_RESETCONTENT, 0, 0);
-	WIN32GUI_LoadUIString (IDS_HF_FS_CUSTOM, tmp, sizeof (tmp) / sizeof (TCHAR));
-	xSendDlgItemMessage (hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)_T("RDB/OFS/FFS"));
-	xSendDlgItemMessage (hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)_T("PFS3"));
-	xSendDlgItemMessage (hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)_T("PDS3"));
-	xSendDlgItemMessage (hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)_T("SFS"));
-	xSendDlgItemMessage (hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)tmp);
-	xSendDlgItemMessage (hDlg, IDC_HF_TYPE, CB_SETCURSEL, 0, 0);
+	if (init) {
+		xSendDlgItemMessage(hDlg, IDC_HF_TYPE, CB_RESETCONTENT, 0, 0);
+		WIN32GUI_LoadUIString(IDS_HF_FS_CUSTOM, tmp, sizeof (tmp) / sizeof (TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)_T("OFS/FFS"));
+		xSendDlgItemMessage(hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)_T("PFS3"));
+		xSendDlgItemMessage(hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)_T("PDS3"));
+		xSendDlgItemMessage(hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)_T("SFS"));
+		xSendDlgItemMessage(hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)_T("RDB"));
+		xSendDlgItemMessage(hDlg, IDC_HF_TYPE, CB_ADDSTRING, 0, (LPARAM)tmp);
+		xSendDlgItemMessage(hDlg, IDC_HF_TYPE, CB_SETCURSEL, 0, 0);
+	}
+	ew(hDlg, IDC_HF_DOSTYPE, CalculateHardfileSize(hDlg) > 0 && xSendDlgItemMessage(hDlg, IDC_HF_TYPE, CB_GETCURSEL, 0, 0) == 5);
+	ew(hDlg, IDC_HF_CREATE, CalculateHardfileSize(hDlg) > 0);
+	inithdcontroller(hDlg, current_hfdlg.ci.controller_type, current_hfdlg.ci.controller_type_unit, UAEDEV_HDF, media);
 }
 
 static void sethfdostype (HWND hDlg, int idx)
@@ -14634,10 +15289,28 @@ static void sethfdostype (HWND hDlg, int idx)
 	case 3:
 		SetDlgItemText (hDlg, IDC_HF_DOSTYPE, _T("0x53465300"));
 	break;
+	case 4:
+		SetDlgItemText(hDlg, IDC_HF_DOSTYPE, _T("0x5244534b"));
+		break;
 	default:
 		SetDlgItemText (hDlg, IDC_HF_DOSTYPE, _T(""));
 	break;
 	}
+}
+
+static bool is_rdb_block(uae_u8 *id, int *blocksize)
+{
+	if (!memcmp(id, "RDSK", 4) || !memcmp(id, "CDSK", 4)) {
+		*blocksize = (id[16] << 24) | (id[17] << 16) | (id[18] << 8) | (id[19] << 0);
+		return true;
+	}
+	bool babe = id[0] == 0xBA && id[1] == 0xBE && id[2] == 0x00 && id[3] == 0x00; // A2090
+	babe |= id[0] == 0x44 && id[1] == 0x4f && id[2] == 0x53 && id[3] == 0x00 && id[4] == 0xBA && id[5] == 0xBE && id[6] == 0x00 && id[7] == 0x00; // Mast FireBall
+	if (babe) {
+		*blocksize = 512;
+		return true;
+	}
+	return false;
 }
 
 static void updatehdfinfo(HWND hDlg, bool force, bool defaults, bool realdrive)
@@ -14648,6 +15321,7 @@ static void updatehdfinfo(HWND hDlg, bool force, bool defaults, bool realdrive)
 	TCHAR tmp[200], tmp2[200];
 	TCHAR idtmp[17];
 	bool phys = is_hdf_rdb();
+	uae_u32 error = 0;
 
 	bsize = 0;
 	if (force) {
@@ -14664,17 +15338,16 @@ static void updatehdfinfo(HWND hDlg, bool force, bool defaults, bool realdrive)
 		if (hdf_open (&hfd, current_hfdlg.ci.rootdir) > 0) {
 			open = true;
 			for (i = 0; i < 16; i++) {
-				hdf_read (&hfd, id, i * 512, 512);
+				hdf_read (&hfd, id, i * 512, 512, &error);
 				bsize = hfd.virtsize;
 				current_hfdlg.size = hfd.virtsize;
-				if (!memcmp (id, "RDSK", 4) || !memcmp (id, "CDSK", 4)) {
-					blocksize = (id[16] << 24)  | (id[17] << 16) | (id[18] << 8) | (id[19] << 0);
+				if (is_rdb_block(id, &blocksize)) {
 					gotrdb = true;
 					break;
 				}
 			}
 			if (i == 16) {
-				hdf_read (&hfd, id, 0, 512);
+				hdf_read (&hfd, id, 0, 512, &error);
 				current_hfdlg.dostype = (id[0] << 24) | (id[1] << 16) | (id[2] << 8) | (id[3] << 0);
 			}
 		}
@@ -14775,7 +15448,7 @@ static void hardfileselecthdf (HWND hDlg, TCHAR *newpath, bool ask, bool newhd)
 	if (ask) {
 		DiskSelection (hDlg, IDC_PATH_NAME, 2, &workprefs, NULL, newpath);
 		GetDlgItemText (hDlg, IDC_PATH_NAME, current_hfdlg.ci.rootdir, sizeof current_hfdlg.ci.rootdir / sizeof (TCHAR));
-		DISK_history_add(current_hfdlg.ci.rootdir, -1, HISTORY_HDF, 1);
+		DISK_history_add(current_hfdlg.ci.rootdir, -1, HISTORY_HDF, 0);
 	}
 	fullpath (current_hfdlg.ci.rootdir, sizeof current_hfdlg.ci.rootdir / sizeof (TCHAR));
 	if (newhd) {
@@ -14784,7 +15457,7 @@ static void hardfileselecthdf (HWND hDlg, TCHAR *newpath, bool ask, bool newhd)
 			current_hfdlg.ci.sectors = current_hfdlg.ci.reserved = current_hfdlg.ci.surfaces = 0;
 		}
 	}
-	inithardfile (hDlg, true);
+	inithardfile(hDlg, true, false);
 	hardfile_testrdb (&current_hfdlg);
 	updatehdfinfo (hDlg, true, true, false);
 	get_hd_geometry (&current_hfdlg.ci);
@@ -14800,13 +15473,18 @@ static void hardfilecreatehdf (HWND hDlg, TCHAR *newpath)
 	TCHAR dostype[16];
 	GetDlgItemText (hDlg, IDC_HF_DOSTYPE, dostype, sizeof (dostype) / sizeof (TCHAR));
 	res = xSendDlgItemMessage (hDlg, IDC_HF_TYPE, CB_GETCURSEL, 0, 0);
-	if (res == 0)
+	if (res == 0) {
 		dostype[0] = 0;
+	}
 	if (CreateHardFile (hDlg, setting, dostype, newpath, hdfpath)) {
 		if (!current_hfdlg.ci.rootdir[0]) {
 			fullpath (hdfpath, sizeof hdfpath / sizeof (TCHAR));
 			_tcscpy (current_hfdlg.ci.rootdir, hdfpath);
 		}
+		hardfile_testrdb(&current_hfdlg);
+		updatehdfinfo(hDlg, true, true, false);
+		get_hd_geometry(&current_hfdlg.ci);
+		updatehdfinfo(hDlg, false, false, false);
 	}
 	sethardfile (hDlg);
 }
@@ -14817,11 +15495,20 @@ static INT_PTR CALLBACK TapeDriveSettingsProc (HWND hDlg, UINT msg, WPARAM wPara
 	int posn, readonly;
 	TCHAR tmp[MAX_DPATH];
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	switch (msg) {
 
+	case WM_DESTROY:
+		PostQuitMessage(0);
+		return TRUE;
+	case WM_CLOSE:
+		CustomDialogClose(hDlg, 0);
+		return TRUE;
 	case WM_INITDIALOG:
 		recursive++;
 		inithdcontroller(hDlg, current_tapedlg.ci.controller_type, current_tapedlg.ci.controller_type_unit, UAEDEV_TAPE, current_tapedlg.ci.rootdir[0] != 0);
@@ -14879,7 +15566,7 @@ static INT_PTR CALLBACK TapeDriveSettingsProc (HWND hDlg, UINT msg, WPARAM wPara
 		case IDC_TAPE_SELECT_FILE:
 			DiskSelection (hDlg, IDC_PATH_NAME, 18, &workprefs, NULL, NULL);
 			GetDlgItemText (hDlg, IDC_PATH_NAME, current_tapedlg.ci.rootdir, sizeof current_tapedlg.ci.rootdir / sizeof (TCHAR));
-			DISK_history_add(current_tapedlg.ci.rootdir, -1, HISTORY_TAPE, 1);
+			DISK_history_add(current_tapedlg.ci.rootdir, -1, HISTORY_TAPE, 0);
 			fullpath (current_tapedlg.ci.rootdir, sizeof current_tapedlg.ci.rootdir / sizeof (TCHAR));
 			readonly = !tape_can_write(current_tapedlg.ci.rootdir);
 			ew (hDlg, IDC_TAPE_RW, !readonly);
@@ -14900,7 +15587,7 @@ static INT_PTR CALLBACK TapeDriveSettingsProc (HWND hDlg, UINT msg, WPARAM wPara
 				SetDlgItemText (hDlg, IDC_PATH_NAME, directory_path);
 			}
 			_tcscpy (current_tapedlg.ci.rootdir, directory_path);
-			DISK_history_add(current_tapedlg.ci.rootdir, -1, HISTORY_TAPE, 1);
+			DISK_history_add(current_tapedlg.ci.rootdir, -1, HISTORY_TAPE, 0);
 			readonly = !tape_can_write(current_tapedlg.ci.rootdir);
 			ew (hDlg, IDC_TAPE_RW, !readonly);
 			if (readonly)
@@ -14908,17 +15595,18 @@ static INT_PTR CALLBACK TapeDriveSettingsProc (HWND hDlg, UINT msg, WPARAM wPara
 			break;
 		}
 		case IDOK:
-			EndDialog (hDlg, 1);
-			break;
+			CustomDialogClose(hDlg, -1);
+			recursive = 0;
+			return TRUE;
 		case IDCANCEL:
-			EndDialog (hDlg, 0);
-			break;
+			CustomDialogClose(hDlg, 0);
+			recursive = 0;
+			return TRUE;
 		}
 		current_tapedlg.ci.readonly = !ischecked (hDlg, IDC_TAPE_RW);
 		recursive--;
 		break;
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
@@ -14927,10 +15615,19 @@ static INT_PTR CALLBACK CDDriveSettingsProc (HWND hDlg, UINT msg, WPARAM wParam,
 	static int recursive = 0;
 	int posn;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	switch (msg) {
+	case WM_DESTROY:
+		PostQuitMessage(0);
+		return TRUE;
+	case WM_CLOSE:
+		CustomDialogClose(hDlg, 0);
+		return TRUE;
 
 	case WM_INITDIALOG:
 		recursive++;
@@ -14941,6 +15638,7 @@ static INT_PTR CALLBACK CDDriveSettingsProc (HWND hDlg, UINT msg, WPARAM wParam,
 		inithdcontroller(hDlg, current_cddlg.ci.controller_type, current_cddlg.ci.controller_type_unit, UAEDEV_CD, current_cddlg.ci.rootdir[0] != 0);
 		xSendDlgItemMessage(hDlg, IDC_HDF_CONTROLLER_UNIT, CB_SETCURSEL, current_cddlg.ci.controller_unit, 0);
 		InitializeListView (hDlg);
+		ListView_SetItemState(cachedlist, current_cddlg.ci.device_emu_unit, LVIS_SELECTED, LVIS_SELECTED);
 		recursive--;
 		customDlgType = IDD_CDDRIVE;
 		customDlg = hDlg;
@@ -14948,8 +15646,14 @@ static INT_PTR CALLBACK CDDriveSettingsProc (HWND hDlg, UINT msg, WPARAM wParam,
 	case WM_NOTIFY:
 		if (((LPNMHDR) lParam)->idFrom == IDC_CDLIST) {
 			NM_LISTVIEW *nmlistview = (NM_LISTVIEW *)lParam;
-			if (nmlistview->hdr.code == NM_DBLCLK)
-				EndDialog (hDlg, 1);
+			if (nmlistview->hdr.code == NM_CLICK) {
+				current_cddlg.ci.device_emu_unit = nmlistview->iItem;
+			}
+			if (nmlistview->hdr.code == NM_DBLCLK) {
+				current_cddlg.ci.device_emu_unit = nmlistview->iItem;
+				CustomDialogClose(hDlg, -1);
+				return TRUE;
+			}
 		}
 		break;		
 	case WM_COMMAND:
@@ -14959,11 +15663,13 @@ static INT_PTR CALLBACK CDDriveSettingsProc (HWND hDlg, UINT msg, WPARAM wParam,
 		switch (LOWORD (wParam))
 		{
 		case IDOK:
-			EndDialog (hDlg, 1);
-			break;
+			CustomDialogClose(hDlg, -1);
+			recursive = 0;
+			return TRUE;
 		case IDCANCEL:
-			EndDialog (hDlg, 0);
-			break;
+			CustomDialogClose(hDlg, 0);
+			recursive = 0;
+			return TRUE;
 		case IDC_HDF_CONTROLLER:
 			posn = gui_get_string_cursor(hdmenutable, hDlg, IDC_HDF_CONTROLLER);
 			if (posn != CB_ERR) {
@@ -14983,7 +15689,6 @@ static INT_PTR CALLBACK CDDriveSettingsProc (HWND hDlg, UINT msg, WPARAM wParam,
 		recursive--;
 		break;
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
@@ -15025,10 +15730,19 @@ static INT_PTR CALLBACK HardfileSettingsProc (HWND hDlg, UINT msg, WPARAM wParam
 	int v;
 	int *p;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg) {
+	case WM_DESTROY:
+		PostQuitMessage(0);
+		return TRUE;
+	case WM_CLOSE:
+		CustomDialogClose(hDlg, 0);
+		return TRUE;
 	case WM_DROPFILES:
 		dragdrop (hDlg, (HDROP)wParam, &changed_prefs, -2);
 		return FALSE;
@@ -15036,17 +15750,17 @@ static INT_PTR CALLBACK HardfileSettingsProc (HWND hDlg, UINT msg, WPARAM wParam
 	case WM_INITDIALOG:
 		recursive++;
 		setchecked(hDlg, IDC_HDF_PHYSGEOMETRY, current_hfdlg.ci.physical_geometry);
-		setautocomplete (hDlg, IDC_PATH_NAME);
-		setautocomplete (hDlg, IDC_PATH_FILESYS);
-		setautocomplete (hDlg, IDC_PATH_GEOMETRY);
+		setautocomplete(hDlg, IDC_PATH_NAME);
+		setautocomplete(hDlg, IDC_PATH_FILESYS);
+		setautocomplete(hDlg, IDC_PATH_GEOMETRY);
 		addhistorymenu(hDlg, current_hfdlg.ci.geometry, IDC_PATH_GEOMETRY, HISTORY_GEO, false, -1);
-		inithardfile (hDlg, current_hfdlg.ci.rootdir[0] != 0);
+		inithardfile(hDlg, current_hfdlg.ci.rootdir[0] != 0, true);
 		addhistorymenu(hDlg, current_hfdlg.ci.rootdir, IDC_PATH_NAME, HISTORY_HDF, false, -1);
 		addhistorymenu(hDlg, current_hfdlg.ci.filesys, IDC_PATH_FILESYS, HISTORY_FS, false, -1);
-		updatehdfinfo (hDlg, true, false, false);
-		sethardfile (hDlg);
-		sethfdostype (hDlg, 0);
-		setac (hDlg, IDC_PATH_NAME);
+		updatehdfinfo(hDlg, true, false, false);
+		sethardfile(hDlg);
+		sethfdostype(hDlg, 0);
+		setac(hDlg, IDC_PATH_NAME);
 		recursive--;
 		customDlgType = IDD_HARDFILE;
 		customDlg = hDlg;
@@ -15161,7 +15875,7 @@ static INT_PTR CALLBACK HardfileSettingsProc (HWND hDlg, UINT msg, WPARAM wParam
 		case IDC_HF_TYPE:
 			res = xSendDlgItemMessage (hDlg, IDC_HF_TYPE, CB_GETCURSEL, 0, 0);
 			sethfdostype (hDlg, (int)res);
-			ew (hDlg, IDC_HF_DOSTYPE, res >= 4);
+			ew (hDlg, IDC_HF_DOSTYPE, res >= 5);
 			break;
 		case IDC_HF_CREATE:
 			{
@@ -15185,14 +15899,16 @@ static INT_PTR CALLBACK HardfileSettingsProc (HWND hDlg, UINT msg, WPARAM wParam
 		case IDC_FILESYS_SELECTOR:
 			DiskSelection (hDlg, IDC_PATH_FILESYS, 12, &workprefs, NULL, NULL);
 			getcomboboxtext(hDlg, IDC_PATH_FILESYS, current_hfdlg.ci.filesys, sizeof  current_hfdlg.ci.filesys / sizeof(TCHAR));
-			DISK_history_add(current_hfdlg.ci.filesys, -1, HISTORY_FS, 1);
+			DISK_history_add(current_hfdlg.ci.filesys, -1, HISTORY_FS, 0);
 			break;
 		case IDOK:
-			EndDialog (hDlg, 1);
-			break;
+			CustomDialogClose(hDlg, -1);
+			recursive = 0;
+			return TRUE;
 		case IDCANCEL:
-			EndDialog (hDlg, 0);
-			break;
+			CustomDialogClose(hDlg, 0);
+			recursive = 0;
+			return TRUE;
 		case IDC_HDF_PHYSGEOMETRY:
 			current_hfdlg.ci.physical_geometry = ischecked(hDlg, IDC_HDF_PHYSGEOMETRY);
 			updatehdfinfo(hDlg, true, false, false);
@@ -15236,7 +15952,7 @@ static INT_PTR CALLBACK HardfileSettingsProc (HWND hDlg, UINT msg, WPARAM wParam
 			break;
 		case IDC_PATH_GEOMETRY_SELECTOR:
 			if (DiskSelection (hDlg, IDC_PATH_GEOMETRY, 23, &workprefs, NULL, current_hfdlg.ci.geometry)) {
-				DISK_history_add(current_hfdlg.ci.geometry, -1, HISTORY_GEO, 1);
+				DISK_history_add(current_hfdlg.ci.geometry, -1, HISTORY_GEO, 0);
 				sethardfile(hDlg);
 				updatehdfinfo (hDlg, true, false, false);
 			}
@@ -15294,7 +16010,6 @@ static INT_PTR CALLBACK HardfileSettingsProc (HWND hDlg, UINT msg, WPARAM wParam
 
 		break;
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
@@ -15307,10 +16022,19 @@ static INT_PTR CALLBACK HarddriveSettingsProc (HWND hDlg, UINT msg, WPARAM wPara
 	int posn;
 	static int oposn;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg) {
+	case WM_DESTROY:
+		PostQuitMessage(0);
+		return TRUE;
+	case WM_CLOSE:
+		CustomDialogClose(hDlg, 0);
+		return TRUE;
 	case WM_INITDIALOG:
 		{
 			int index;
@@ -15366,11 +16090,13 @@ static INT_PTR CALLBACK HarddriveSettingsProc (HWND hDlg, UINT msg, WPARAM wPara
 		if (HIWORD (wParam) == BN_CLICKED) {
 			switch (LOWORD (wParam)) {
 			case IDOK:
-				EndDialog (hDlg, 1);
-				break;
+				CustomDialogClose(hDlg, -1);
+				recursive = 0;
+				return TRUE;
 			case IDCANCEL:
-				EndDialog (hDlg, 0);
-				break;
+				CustomDialogClose(hDlg, 0);
+				recursive = 0;
+				return TRUE;
 			case IDC_HDF_PHYSGEOMETRY:
 				current_hfdlg.ci.physical_geometry = ischecked(hDlg, IDC_HDF_PHYSGEOMETRY);
 				updatehdfinfo(hDlg, true, false, true);
@@ -15495,7 +16221,7 @@ static INT_PTR CALLBACK HarddriveSettingsProc (HWND hDlg, UINT msg, WPARAM wPara
 			case IDC_PATH_GEOMETRY_SELECTOR:
 				if (DiskSelection (hDlg, IDC_PATH_GEOMETRY, 23, &workprefs, NULL, current_hfdlg.ci.geometry)) {
 					getcomboboxtext(hDlg, IDC_PATH_GEOMETRY, current_hfdlg.ci.geometry, sizeof  current_hfdlg.ci.geometry / sizeof(TCHAR));
-					DISK_history_add(current_hfdlg.ci.geometry, -1, HISTORY_GEO, 1);
+					DISK_history_add(current_hfdlg.ci.geometry, -1, HISTORY_GEO, 0);
 					setharddrive(hDlg);
 					updatehdfinfo (hDlg, true, false, true);
 				}
@@ -15536,7 +16262,6 @@ static INT_PTR CALLBACK HarddriveSettingsProc (HWND hDlg, UINT msg, WPARAM wPara
 		recursive--;
 		break;
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
@@ -15557,9 +16282,9 @@ static void new_filesys (HWND hDlg, int entry)
 static void new_cddrive (HWND hDlg, int entry)
 {
 	struct uaedev_config_info ci = { 0 };
-	ci.device_emu_unit = 0;
 	ci.controller_type = current_cddlg.ci.controller_type;
 	ci.controller_unit = current_cddlg.ci.controller_unit;
+	ci.device_emu_unit = current_cddlg.ci.device_emu_unit;
 	ci.type = UAEDEV_CD;
 	ci.readonly = true;
 	ci.blocksize = 2048;
@@ -15640,14 +16365,18 @@ static void harddisk_edit (HWND hDlg)
 	if (type < 0)
 		type = uci->ci.type == UAEDEV_HDF ? FILESYS_HARDFILE : FILESYS_VIRTUAL;
 
+	if (uci->ci.type == UAEDEV_NET) {
+		// no editor yet, the unit is configured in the configuration file
+		return;
+	}
 	if (uci->ci.type == UAEDEV_CD) {
 		memcpy (&current_cddlg.ci, uci, sizeof (struct uaedev_config_info));
-		if (CustomDialogBox (IDD_CDDRIVE, hDlg, CDDriveSettingsProc)) {
+		if (CustomCreateDialogBox(IDD_CDDRIVE, hDlg, CDDriveSettingsProc)) {
 			new_cddrive (hDlg, entry);
 		}
 	} else if (uci->ci.type == UAEDEV_TAPE) {
 		memcpy (&current_tapedlg.ci, uci, sizeof (struct uaedev_config_info));
-		if (CustomDialogBox (IDD_TAPEDRIVE, hDlg, TapeDriveSettingsProc)) {
+		if (CustomCreateDialogBox(IDD_TAPEDRIVE, hDlg, TapeDriveSettingsProc)) {
 			new_tapedrive (hDlg, entry);
 		}
 	}
@@ -15655,14 +16384,14 @@ static void harddisk_edit (HWND hDlg)
 	{
 		current_hfdlg.forcedcylinders = uci->ci.highcyl;
 		memcpy (&current_hfdlg.ci, uci, sizeof (struct uaedev_config_info));
-		if (CustomDialogBox (IDD_HARDFILE, hDlg, HardfileSettingsProc)) {
+		if (CustomCreateDialogBox(IDD_HARDFILE, hDlg, HardfileSettingsProc)) {
 			new_hardfile (hDlg, entry);
 		}
 	}
 	else if (type == FILESYS_HARDDRIVE) /* harddisk */
 	{
 		memcpy (&current_hfdlg.ci, uci, sizeof (struct uaedev_config_info));
-		if (CustomDialogBox (IDD_HARDDRIVE, hDlg, HarddriveSettingsProc)) {
+		if (CustomCreateDialogBox(IDD_HARDDRIVE, hDlg, HarddriveSettingsProc)) {
 			new_harddrive (hDlg, entry);
 		}
 	}
@@ -15670,7 +16399,7 @@ static void harddisk_edit (HWND hDlg)
 	{
 		memcpy (&current_fsvdlg.ci, uci, sizeof (struct uaedev_config_info));
 		archivehd = -1;
-		if (CustomDialogBox (IDD_FILESYS, hDlg, VolumeSettingsProc)) {
+		if (CustomCreateDialogBox(IDD_FILESYS, hDlg, VolumeSettingsProc)) {
 			new_filesys (hDlg, entry);
 		}
 	}
@@ -15706,45 +16435,45 @@ static int harddiskdlg_button (HWND hDlg, WPARAM wParam)
 	case IDC_CD_SELECT:
 		DiskSelection (hDlg, wParam, 17, &workprefs, NULL, NULL);
 		quickstart_cdtype = 1;
-		workprefs.cdslots[0].inuse = true;
-		addcdtype (hDlg, IDC_CD_TYPE);
+		workprefs.cdslots[harddisk_dlg_cd_num].inuse = true;
+		addcdtype (hDlg, IDC_CD_TYPE, 0);
 		InitializeListView (hDlg);
 		hilitehd (hDlg);
 		break;
 	case IDC_CD_EJECT:
 		eject_cd ();
 		SetDlgItemText (hDlg, IDC_CD_TEXT, _T(""));
-		addcdtype (hDlg, IDC_CD_TYPE);
+		addcdtype (hDlg, IDC_CD_TYPE, 0);
 		InitializeListView (hDlg);
 		hilitehd (hDlg);
 		break;
 	case IDC_NEW_FS:
 		default_fsvdlg (&current_fsvdlg);
 		archivehd = 0;
-		if (CustomDialogBox (IDD_FILESYS, hDlg, VolumeSettingsProc))
+		if (CustomCreateDialogBox(IDD_FILESYS, hDlg, VolumeSettingsProc))
 			new_filesys (hDlg, -1);
 		return 1;
 	case IDC_NEW_FSARCH:
 		archivehd = 1;
 		default_fsvdlg (&current_fsvdlg);
-		if (CustomDialogBox (IDD_FILESYS, hDlg, VolumeSettingsProc))
+		if (CustomCreateDialogBox(IDD_FILESYS, hDlg, VolumeSettingsProc))
 			new_filesys (hDlg, -1);
 		return 1;
 
 	case IDC_NEW_HF:
 		default_hfdlg (&current_hfdlg, false);
-		if (CustomDialogBox (IDD_HARDFILE, hDlg, HardfileSettingsProc))
+		if (CustomCreateDialogBox(IDD_HARDFILE, hDlg, HardfileSettingsProc))
 			new_hardfile (hDlg, -1);
 		return 1;
 
 	case IDC_NEW_CD:
-		if (CustomDialogBox (IDD_CDDRIVE, hDlg, CDDriveSettingsProc))
+		if (CustomCreateDialogBox(IDD_CDDRIVE, hDlg, CDDriveSettingsProc))
 			new_cddrive (hDlg, -1);
 		return 1;
 
 	case IDC_NEW_TAPE:
 		default_tapedlg (&current_tapedlg);
-		if (CustomDialogBox (IDD_TAPEDRIVE, hDlg, TapeDriveSettingsProc))
+		if (CustomCreateDialogBox(IDD_TAPEDRIVE, hDlg, TapeDriveSettingsProc))
 			new_tapedrive (hDlg, -1);
 		return 1;
 
@@ -15756,7 +16485,7 @@ static int harddiskdlg_button (HWND hDlg, WPARAM wParam)
 			WIN32GUI_LoadUIString (IDS_NOHARDDRIVES, tmp, sizeof (tmp) / sizeof (TCHAR));
 			gui_message (tmp);
 		} else {
-			if (CustomDialogBox (IDD_HARDDRIVE, hDlg, HarddriveSettingsProc))
+			if (CustomCreateDialogBox(IDD_HARDDRIVE, hDlg, HarddriveSettingsProc))
 				new_harddrive (hDlg, -1);
 		}
 		return 1;
@@ -15780,19 +16509,19 @@ static int harddiskdlg_button (HWND hDlg, WPARAM wParam)
 		return 1;
 
 	case IDC_MAPDRIVES_AUTO:
-		workprefs.win32_automount_removable = ischecked (hDlg, IDC_MAPDRIVES_AUTO);
+		workprefs.host_automount_removable = ischecked (hDlg, IDC_MAPDRIVES_AUTO);
 		break;
 
 	case IDC_MAPDRIVES:
-		workprefs.win32_automount_drives = ischecked (hDlg, IDC_MAPDRIVES);
+		workprefs.host_automount_drives = ischecked (hDlg, IDC_MAPDRIVES);
 		break;
 
 	case IDC_MAPDRIVES_REMOVABLE:
-		workprefs.win32_automount_removabledrives = ischecked (hDlg, IDC_MAPDRIVES_REMOVABLE);
+		workprefs.host_automount_removabledrives = ischecked (hDlg, IDC_MAPDRIVES_REMOVABLE);
 		break;
 
 	case IDC_MAPDRIVES_CD:
-		workprefs.win32_automount_cddrives = ischecked (hDlg, IDC_MAPDRIVES_CD);
+		workprefs.host_automount_cddrives = ischecked (hDlg, IDC_MAPDRIVES_CD);
 		break;
 
 	case IDC_MAPDRIVES_LIMIT:
@@ -15800,7 +16529,7 @@ static int harddiskdlg_button (HWND hDlg, WPARAM wParam)
 		break;
 
 	case IDC_MAPDRIVES_NET:
-		workprefs.win32_automount_netdrives = ischecked (hDlg, IDC_MAPDRIVES_NET);
+		workprefs.host_automount_netdrives = ischecked (hDlg, IDC_MAPDRIVES_NET);
 		break;
 
 	case IDC_NOUAEFSDB:
@@ -15852,8 +16581,13 @@ static void harddiskdlg_volume_notify (HWND hDlg, NM_LISTVIEW *nmlistview)
 /* harddisk parent view */
 static INT_PTR CALLBACK HarddiskDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	TCHAR tmp[256];
+
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg) {
 	case WM_INITDIALOG:
@@ -15863,19 +16597,25 @@ static INT_PTR CALLBACK HarddiskDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 		Button_SetElevationRequiredState (GetDlgItem (hDlg, IDC_NEW_HD), TRUE);
 
 	case WM_USER:
-		CheckDlgButton (hDlg, IDC_MAPDRIVES_AUTO, workprefs.win32_automount_removable);
-		CheckDlgButton (hDlg, IDC_MAPDRIVES, workprefs.win32_automount_drives);
-		CheckDlgButton (hDlg, IDC_MAPDRIVES_CD, workprefs.win32_automount_cddrives);
-		CheckDlgButton (hDlg, IDC_MAPDRIVES_NET, workprefs.win32_automount_netdrives);
-		CheckDlgButton (hDlg, IDC_MAPDRIVES_REMOVABLE, workprefs.win32_automount_removabledrives);
+		CheckDlgButton (hDlg, IDC_MAPDRIVES_AUTO, workprefs.host_automount_removable);
+		CheckDlgButton (hDlg, IDC_MAPDRIVES, workprefs.host_automount_drives);
+		CheckDlgButton (hDlg, IDC_MAPDRIVES_CD, workprefs.host_automount_cddrives);
+		CheckDlgButton (hDlg, IDC_MAPDRIVES_NET, workprefs.host_automount_netdrives);
+		CheckDlgButton (hDlg, IDC_MAPDRIVES_REMOVABLE, workprefs.host_automount_removabledrives);
 		CheckDlgButton (hDlg, IDC_NOUAEFSDB, workprefs.filesys_no_uaefsdb);
 		CheckDlgButton (hDlg, IDC_NORECYCLEBIN, workprefs.win32_norecyclebin);
 		CheckDlgButton (hDlg, IDC_MAPDRIVES_LIMIT, workprefs.filesys_limit != 0);
 		CheckDlgButton (hDlg, IDC_CD_SPEED, workprefs.cd_speed == 0);
 		InitializeListView (hDlg);
 		setautocomplete (hDlg, IDC_CD_TEXT);
-		addhistorymenu (hDlg, workprefs.cdslots[0].name, IDC_CD_TEXT, HISTORY_CD, true, -1);
-		addcdtype (hDlg, IDC_CD_TYPE);
+		addhistorymenu (hDlg, workprefs.cdslots[harddisk_dlg_cd_num].name, IDC_CD_TEXT, HISTORY_CD, true, -1);
+		xSendDlgItemMessage(hDlg, IDC_CD_NUMBER, CB_RESETCONTENT, 0, 0);
+		for (int i = 0; i < MAX_TOTAL_SCSI_DEVICES; i++)  {
+			_stprintf(tmp, _T("%d"), i + 1);
+			xSendDlgItemMessage(hDlg, IDC_CD_NUMBER, CB_ADDSTRING, 0, (LPARAM)tmp);
+		}
+		xSendDlgItemMessage(hDlg, IDC_CD_NUMBER, CB_SETCURSEL, harddisk_dlg_cd_num, 0);
+		addcdtype (hDlg, IDC_CD_TYPE, harddisk_dlg_cd_num);
 		hilitehd (hDlg);
 		break;
 
@@ -15897,70 +16637,85 @@ static INT_PTR CALLBACK HarddiskDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 		}
 
 	case WM_COMMAND:
+
 		if (HIWORD (wParam) == CBN_SELCHANGE || HIWORD (wParam) == CBN_KILLFOCUS)  {
 			switch (LOWORD (wParam))
 			{
-			case IDC_CD_TEXT:
-			getfloppyname (hDlg, 0, 1, IDC_CD_TEXT);
-			quickstart_cdtype = 1;
-			workprefs.cdslots[0].inuse = true;
-			if (full_property_sheet)
-				workprefs.cdslots[0].type = SCSI_UNIT_DEFAULT;
-			addcdtype (hDlg, IDC_CD_TYPE);
-			addhistorymenu (hDlg, workprefs.cdslots[0].name, IDC_CD_TEXT, HISTORY_CD, true, -1);
-			InitializeListView (hDlg);
-			hilitehd (hDlg);
+			case IDC_CD_NUMBER:
+			{
+				int val = xSendDlgItemMessage(hDlg, IDC_CD_NUMBER, CB_GETCURSEL, 0, 0);
+				if (val != CB_ERR) {
+					harddisk_dlg_cd_num = val;
+					addcdtype(hDlg, IDC_CD_TYPE, harddisk_dlg_cd_num);
+					addhistorymenu(hDlg, workprefs.cdslots[harddisk_dlg_cd_num].name, IDC_CD_TEXT, HISTORY_CD, true, -1);
+				}
+			}
 			break;
-			case IDC_CD_TYPE:
-			int val = xSendDlgItemMessage (hDlg, IDC_CD_TYPE, CB_GETCURSEL, 0, 0);
-			if (val != CB_ERR) {
-				quickstart_cdtype = val;
-				if (full_property_sheet)
-					workprefs.cdslots[0].type = SCSI_UNIT_DEFAULT;
-				if (quickstart_cdtype >= 2) {
-					int len = sizeof quickstart_cddrive / sizeof (TCHAR);
-					quickstart_cdtype = 2;
-					workprefs.cdslots[0].inuse = true;
-					xSendDlgItemMessage (hDlg, IDC_CD_TYPE, WM_GETTEXT, (WPARAM)len, (LPARAM)quickstart_cddrive);
-					_tcscpy (workprefs.cdslots[0].name, quickstart_cddrive);
-				} else {
-					eject_cd ();
-					quickstart_cdtype = val;
-					if (val > 0)
-						workprefs.cdslots[0].inuse = true;
-
-				}
+			case IDC_CD_TEXT:
+			{
+				getfloppyname (hDlg, 0, 1, IDC_CD_TEXT);
+				quickstart_cdtype = 1;
+				workprefs.cdslots[harddisk_dlg_cd_num].inuse = true;
 				if (full_property_sheet) {
-					for (int i = 1; i < MAX_TOTAL_SCSI_DEVICES; i++) {
-						if (workprefs.cdslots[i].inuse == false)
-							workprefs.cdslots[i].type = SCSI_UNIT_DISABLED;
-					}
+					workprefs.cdslots[harddisk_dlg_cd_num].type = SCSI_UNIT_DEFAULT;
 				}
-				addcdtype (hDlg, IDC_CD_TYPE);
-				addhistorymenu (hDlg, workprefs.cdslots[0].name, IDC_CD_TEXT, HISTORY_CD, true, -1);
+				addcdtype (hDlg, IDC_CD_TYPE, harddisk_dlg_cd_num);
+				addhistorymenu (hDlg, workprefs.cdslots[harddisk_dlg_cd_num].name, IDC_CD_TEXT, HISTORY_CD, true, -1);
 				InitializeListView (hDlg);
 				hilitehd (hDlg);
 			}
 			break;
-			}
-		} else {
-			switch (LOWORD(wParam))
+			case IDC_CD_TYPE:
 			{
-			case 10001:
-				clicked_entry--;
-				hilitehd (hDlg);
-				break;
-			case 10002:
-				clicked_entry++;
-				hilitehd (hDlg);
-				break;
-			default:
-				if (harddiskdlg_button (hDlg, wParam)) {
+				int val = xSendDlgItemMessage (hDlg, IDC_CD_TYPE, CB_GETCURSEL, 0, 0);
+				if (val != CB_ERR) {
+					quickstart_cdtype = val;
+					if (full_property_sheet)
+						workprefs.cdslots[harddisk_dlg_cd_num].type = SCSI_UNIT_DEFAULT;
+					if (quickstart_cdtype >= 2) {
+						int len = sizeof quickstart_cddrive / sizeof (TCHAR);
+						quickstart_cdtype = 2;
+						workprefs.cdslots[0].inuse = true;
+						xSendDlgItemMessage (hDlg, IDC_CD_TYPE, WM_GETTEXT, (WPARAM)len, (LPARAM)quickstart_cddrive);
+						_tcscpy (workprefs.cdslots[harddisk_dlg_cd_num].name, quickstart_cddrive);
+					} else {
+						eject_cd ();
+						quickstart_cdtype = val;
+						if (val > 0)
+							workprefs.cdslots[harddisk_dlg_cd_num].inuse = true;
+
+					}
+					if (full_property_sheet) {
+						for (int i = 1; i < MAX_TOTAL_SCSI_DEVICES; i++) {
+							if (workprefs.cdslots[i].inuse == false)
+								workprefs.cdslots[i].type = SCSI_UNIT_DISABLED;
+						}
+					}
+					addcdtype (hDlg, IDC_CD_TYPE, harddisk_dlg_cd_num);
+					addhistorymenu (hDlg, workprefs.cdslots[harddisk_dlg_cd_num].name, IDC_CD_TEXT, HISTORY_CD, true, -1);
 					InitializeListView (hDlg);
 					hilitehd (hDlg);
 				}
-				break;
 			}
+			break;
+			}
+		}
+		switch (LOWORD(wParam))
+		{
+		case 10001:
+			clicked_entry--;
+			hilitehd (hDlg);
+			break;
+		case 10002:
+			clicked_entry++;
+			hilitehd (hDlg);
+			break;
+		default:
+			if (harddiskdlg_button (hDlg, wParam)) {
+				InitializeListView (hDlg);
+				hilitehd (hDlg);
+			}
+			break;
 		}
 		break;
 
@@ -16060,6 +16815,7 @@ static void addhistorymenu(HWND hDlg, const TCHAR *text, int f_text, int type, b
 			break;
 		i++;
 		if (manglepath) {
+			bool path = false;
 			TCHAR tmppath[MAX_DPATH], *p, *p2;
 			_tcscpy (tmppath, s);
 			p = tmppath + _tcslen (tmppath) - 1;
@@ -16071,13 +16827,19 @@ static void addhistorymenu(HWND hDlg, const TCHAR *text, int f_text, int type, b
 				}
 			}
 			while (p > tmppath) {
-				if (*p == '\\' || *p == '/')
+				if (*p == '\\' || *p == '/') {
+					path = true;
 					break;
+				}
 				p--;
 			}
-			_tcscpy (tmpname, p + 1);
+			if (path) {
+				_tcscpy (tmpname, p + 1);
+			} else {
+				_tcscpy(tmpname, p);
+			}
 			*++p = 0;
-			if (tmppath[0]) {
+			if (tmppath[0] && path) {
 				_tcscat (tmpname, _T(" { "));
 				_tcscat (tmpname, tmppath);
 				_tcscat (tmpname, _T(" }"));
@@ -16121,13 +16883,13 @@ static void addfloppyhistory (HWND hDlg)
 		if (f_text >= 0) {
 			TCHAR *name = workprefs.floppyslots[n].df;
 			if (iscd(n))
-				name = workprefs.cdslots[0].name;
+				name = workprefs.cdslots[harddisk_dlg_cd_num].name;
 			addhistorymenu(hDlg, name, f_text, iscd(n) ? HISTORY_CD : HISTORY_FLOPPY, true, n);
 		}
 	}
 }
 
-static void addcdtype (HWND hDlg, int id)
+static void addcdtype(HWND hDlg, int id, int cdnum)
 {
 	TCHAR tmp[MAX_DPATH];
 	xSendDlgItemMessage (hDlg, id, CB_RESETCONTENT, 0, 0L);
@@ -16137,7 +16899,7 @@ static void addcdtype (HWND hDlg, int id)
 	xSendDlgItemMessage (hDlg, id, CB_ADDSTRING, 0, (LPARAM)tmp);
 	int cdtype = quickstart_cdtype;
 	if (currentpage != QUICKSTART_ID) {
-		if (full_property_sheet && !workprefs.cdslots[0].inuse && !workprefs.cdslots[0].name[0])
+		if (full_property_sheet && !workprefs.cdslots[cdnum].inuse && !workprefs.cdslots[cdnum].name[0])
 			cdtype = 0;
 	}
 	int cnt = 2;
@@ -16149,7 +16911,7 @@ static void addcdtype (HWND hDlg, int id)
 			xSendDlgItemMessage (hDlg, id, CB_ADDSTRING, 0, (LPARAM)vol);
 			if (!_tcsicmp (vol, quickstart_cddrive)) {
 				cdtype = quickstart_cdtype = cnt;
-				_tcscpy (workprefs.cdslots[0].name, vol);
+				_tcscpy (workprefs.cdslots[cdnum].name, vol);
 			}
 			cnt++;
 		}
@@ -16188,6 +16950,7 @@ static void addfloppytype (HWND hDlg, int n)
 		f_si = -1;
 		f_enable = floppybuttonsq[n][7];
 		f_info = floppybuttonsq[n][8];
+		harddisk_dlg_cd_num = 0;
 		if (iscd (n))
 			showcd = 1;
 		if (showcd) {
@@ -16199,7 +16962,7 @@ static void addfloppytype (HWND hDlg, int n)
 			ew (hDlg, f_enable, FALSE);
 			WIN32GUI_LoadUIString (IDS_QS_CD, tmp, sizeof tmp / sizeof (TCHAR));
 			SetWindowText (GetDlgItem (hDlg, f_enable), tmp);
-			addcdtype (hDlg, IDC_CD0Q_TYPE);
+			addcdtype (hDlg, IDC_CD0Q_TYPE, 0);
 			hide(hDlg, IDC_CD0Q_TYPE, 0);
 			text = workprefs.cdslots[0].name;
 			regsetstr (NULL, _T("QuickStartCDDrive"), quickstart_cdtype >= 2 ? quickstart_cddrive : _T(""));
@@ -16489,11 +17252,18 @@ static int getfloppybox (HWND hDlg, int f_text, TCHAR *out, int maxlen, int type
 	return out[0] ? 1 : 0;
 }
 
-bool gui_ask_disk(int drv, TCHAR *name)
+bool gui_ask_disk(int drv, TCHAR *name, int name_len)
 {
+	if (!name || name_len <= 0) {
+		return false;
+	}
 	struct AmigaMonitor *mon = &AMonitors[0];
 	_tcscpy(changed_prefs.floppyslots[drv].df, name);
 	DiskSelection(mon->hAmigaWnd, IDC_DF0 + drv, 22, &changed_prefs, NULL, NULL);
+	if (_tcslen(changed_prefs.floppyslots[drv].df) >= size_t(name_len)) {
+		write_log(_T("Replacement disk path is too long.\n"));
+		return false;
+	}
 	_tcscpy(name, changed_prefs.floppyslots[drv].df);
 	return true;
 }
@@ -16509,7 +17279,7 @@ static void getfloppyname (HWND hDlg, int n, int cd, int f_text)
 		} else {
 			if (quickstart_cddrive[0])
 				eject_cd ();
-			_tcscpy (workprefs.cdslots[0].name, tmp);
+			_tcscpy (workprefs.cdslots[harddisk_dlg_cd_num].name, tmp);
 		}
 	}
 }
@@ -16617,8 +17387,11 @@ static INT_PTR CALLBACK FloppyDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARA
 	static TCHAR diskname[40] = { _T("") };
 	static int dropopen;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -16881,29 +17654,25 @@ static void swapperhili (HWND hDlg, int entry)
 	SetDlgItemText (hDlg, IDC_DISKTEXT,  workprefs.dfxlist[entry]);
 }
 
-static void diskswapper_addfile2 (struct uae_prefs *prefs, const TCHAR *file)
+static void diskswapper_addfile2(struct uae_prefs *prefs, const TCHAR *file, int slot)
 {
-	int list = 0;
-	while (list < MAX_SPARE_DRIVES) {
-		if (!strcasecmp (prefs->dfxlist[list], file))
+	while (slot < MAX_SPARE_DRIVES) {
+		if (!prefs->dfxlist[slot][0]) {
+			_tcscpy (prefs->dfxlist[slot], file);
+			fullpath (prefs->dfxlist[slot], MAX_DPATH);
 			break;
-		list++;
-	}
-	if (list == MAX_SPARE_DRIVES) {
-		list = 0;
-		while (list < MAX_SPARE_DRIVES) {
-			if (!prefs->dfxlist[list][0]) {
-				_tcscpy (prefs->dfxlist[list], file);
-				fullpath (prefs->dfxlist[list], MAX_DPATH);
-				break;
-			}
-			list++;
 		}
+		slot++;
 	}
 }
 
-static void diskswapper_addfile (struct uae_prefs *prefs, const TCHAR *file)
+static int diskswapper_entry;
+
+static void diskswapper_addfile(struct uae_prefs *prefs, const TCHAR *file, int slot)
 {
+	if (slot < 0) {
+		slot = diskswapper_entry;
+	}
 	struct zdirectory *zd = zfile_opendir_archive (file, ZFD_ARCHIVE | ZFD_NORECURSE);
 	if (zd && zfile_readdir_archive (zd, NULL, true) > 1) {
 		TCHAR out[MAX_DPATH];
@@ -16911,18 +17680,19 @@ static void diskswapper_addfile (struct uae_prefs *prefs, const TCHAR *file)
 			struct zfile *zf = zfile_fopen (out, _T("rb"), ZFD_NORMAL);
 			if (zf) {
 				int type = zfile_gettype (zf);
-				if (type == ZFILE_DISKIMAGE)
-					diskswapper_addfile2 (prefs, out);
+				if (type == ZFILE_DISKIMAGE || type == ZFILE_EXECUTABLE) {
+					diskswapper_addfile2(prefs, out, slot);
+				}
 				zfile_fclose (zf);
 			}
 		}
 		zfile_closedir_archive (zd);
 	} else {
-		diskswapper_addfile2 (prefs, file);
+		diskswapper_addfile2(prefs, file, slot);
 	}
 }
 
-static void addswapperfile (HWND hDlg, int entry, TCHAR *newpath)
+static int addswapperfile (HWND hDlg, int entry, TCHAR *newpath)
 {
 	TCHAR path[MAX_DPATH];
 	int lastentry = entry;
@@ -16934,23 +17704,26 @@ static void addswapperfile (HWND hDlg, int entry, TCHAR *newpath)
 		TCHAR dpath[MAX_DPATH];
 		loopmulti (path, NULL);
 		while (loopmulti (path, dpath) && entry < MAX_SPARE_DRIVES) {
-			diskswapper_addfile (&workprefs, dpath);
+			diskswapper_addfile(&workprefs, dpath, entry);
 			lastentry = entry;
 			entry++;
 		}
 		InitializeListView (hDlg);
 		swapperhili (hDlg, lastentry);
 	}
+	return lastentry;
 }
 
 static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	static int recursive = 0;
-	static int entry;
 	TCHAR tmp[MAX_DPATH];
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -16959,8 +17732,8 @@ static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 		currentpage = DISK_ID;
 		InitializeListView (hDlg);
 		addfloppyhistory (hDlg);
-		entry = 0;
-		swapperhili (hDlg, entry);
+		diskswapper_entry = 0;
+		swapperhili (hDlg, diskswapper_entry);
 		setautocomplete (hDlg, IDC_DISKTEXT);
 		break;
 	case WM_LBUTTONUP:
@@ -16969,7 +17742,7 @@ static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 			int item = drag_end (hDlg, cachedlist, lParam, &draggeditems);
 			if (item >= 0) {
 				int i, item2;
-				entry = item;
+				diskswapper_entry = item;
 				for (i = 0; (item2 = draggeditems[i]) >= 0 && item2 < MAX_SPARE_DRIVES; i++, item++) {
 					if (item != item2) {
 						TCHAR tmp[1000];
@@ -16979,7 +17752,7 @@ static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 					}
 				}
 				InitializeListView(hDlg);
-				swapperhili (hDlg, entry);
+				swapperhili (hDlg, diskswapper_entry);
 				return TRUE;
 			}
 			xfree (draggeditems);
@@ -16990,10 +17763,10 @@ static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 			return TRUE;
 		break;
 	case WM_CONTEXTMENU:
-		if (GetDlgCtrlID ((HWND)wParam) == IDC_DISKLISTINSERT && entry >= 0) {
+		if (GetDlgCtrlID ((HWND)wParam) == IDC_DISKLISTINSERT && diskswapper_entry >= 0) {
 			TCHAR *s = favoritepopup (hDlg);
 			if (s) {
-				addswapperfile (hDlg, entry, s);
+				diskswapper_entry = addswapperfile (hDlg, diskswapper_entry, s);
 				xfree (s);
 			}
 		}
@@ -17022,26 +17795,26 @@ static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 			case 10018:
 			case 10019:
 			case 10020:
-				entry = LOWORD (wParam) - 10001;
-				swapperhili (hDlg, entry);
+				diskswapper_entry = LOWORD (wParam) - 10001;
+				swapperhili (hDlg, diskswapper_entry);
 				break;
 			case 10101:
-				if (entry > 0) {
-					entry--;
-					swapperhili (hDlg, entry);
+				if (diskswapper_entry > 0) {
+					diskswapper_entry--;
+					swapperhili (hDlg, diskswapper_entry);
 				}
 				break;
 			case 10102:
-				if (entry >= 0 && entry < MAX_SPARE_DRIVES - 1) {
-					entry++;
-					swapperhili (hDlg, entry);
+				if (diskswapper_entry >= 0 && diskswapper_entry < MAX_SPARE_DRIVES - 1) {
+					diskswapper_entry++;
+					swapperhili (hDlg, diskswapper_entry);
 				}
 				break;
 			case 10103:
 			case 10104:
-				disk_swap (entry, 1);
+				disk_swap (diskswapper_entry, 1);
 				InitializeListView (hDlg);
-				swapperhili (hDlg, entry);
+				swapperhili (hDlg, diskswapper_entry);
 				break;
 			case 10201:
 			case 10202:
@@ -17050,15 +17823,15 @@ static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 				{
 					int drv = LOWORD (wParam) - 10201;
 					int i;
-					if (workprefs.floppyslots[drv].dfxtype >= 0 && entry >= 0) {
+					if (workprefs.floppyslots[drv].dfxtype >= 0 && diskswapper_entry >= 0) {
 						for (i = 0; i < 4; i++) {
-							if (!_tcscmp (workprefs.floppyslots[i].df, workprefs.dfxlist[entry]))
+							if (!_tcscmp (workprefs.floppyslots[i].df, workprefs.dfxlist[diskswapper_entry]))
 								workprefs.floppyslots[i].df[0] = 0;
 						}
-						_tcscpy (workprefs.floppyslots[drv].df, workprefs.dfxlist[entry]);
+						_tcscpy (workprefs.floppyslots[drv].df, workprefs.dfxlist[diskswapper_entry]);
 						disk_insert (drv, workprefs.floppyslots[drv].df);
 						InitializeListView (hDlg);
-						swapperhili (hDlg, entry);
+						swapperhili (hDlg, diskswapper_entry);
 					}
 				}
 				break;
@@ -17070,32 +17843,32 @@ static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 					int drv = LOWORD (wParam) - 10201;
 					workprefs.floppyslots[drv].df[0] = 0;
 					InitializeListView (hDlg);
-					swapperhili (hDlg, entry);
+					swapperhili (hDlg, diskswapper_entry);
 				}
 				break;
 			case 10209:
 				{
-					addswapperfile (hDlg, entry, NULL);
+				diskswapper_entry = addswapperfile (hDlg, diskswapper_entry, NULL);
 				}
 				break;
 
 			case IDC_DISKLISTINSERT:
-				if (entry >= 0) {
+				if (diskswapper_entry >= 0) {
 					if (getfloppybox (hDlg, IDC_DISKTEXT, tmp, sizeof (tmp) / sizeof (TCHAR), HISTORY_FLOPPY, -1)) {
-						_tcscpy (workprefs.dfxlist[entry], tmp);
+						_tcscpy (workprefs.dfxlist[diskswapper_entry], tmp);
 						addfloppyhistory (hDlg);
 						InitializeListView (hDlg);
-						swapperhili (hDlg, entry);
+						swapperhili (hDlg, diskswapper_entry);
 					} else {
-						addswapperfile (hDlg, entry, NULL);
+						diskswapper_entry = addswapperfile (hDlg, diskswapper_entry, NULL);
 					}
 				}
 				break;
 			case IDC_DISKLISTREMOVE:
-				if (entry >= 0) {
-					workprefs.dfxlist[entry][0] = 0;
+				if (diskswapper_entry >= 0) {
+					workprefs.dfxlist[diskswapper_entry][0] = 0;
 					InitializeListView (hDlg);
-					swapperhili (hDlg, entry);
+					swapperhili (hDlg, diskswapper_entry);
 				}
 				break;
 			case IDC_DISKLISTREMOVEALL:
@@ -17104,27 +17877,27 @@ static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 					workprefs.dfxlist[i][0] = 0;
 				}
 				InitializeListView (hDlg);
-				swapperhili (hDlg, entry);
+				swapperhili (hDlg, diskswapper_entry);
 				break;
 			}
 			case IDC_UP:
-				if (entry > 0) {
-					_tcscpy (tmp, workprefs.dfxlist[entry - 1]);
-					_tcscpy (workprefs.dfxlist[entry - 1], workprefs.dfxlist[entry]);
-					_tcscpy (workprefs.dfxlist[entry], tmp);
+				if (diskswapper_entry > 0) {
+					_tcscpy (tmp, workprefs.dfxlist[diskswapper_entry - 1]);
+					_tcscpy (workprefs.dfxlist[diskswapper_entry - 1], workprefs.dfxlist[diskswapper_entry]);
+					_tcscpy (workprefs.dfxlist[diskswapper_entry], tmp);
 					InitializeListView (hDlg);
-					entry--;
-					swapperhili (hDlg, entry);
+					diskswapper_entry--;
+					swapperhili (hDlg, diskswapper_entry);
 				}
 				break;
 			case IDC_DOWN:
-				if (entry >= 0 && entry < MAX_SPARE_DRIVES - 1) {
-					_tcscpy (tmp, workprefs.dfxlist[entry + 1]);
-					_tcscpy (workprefs.dfxlist[entry + 1], workprefs.dfxlist[entry]);
-					_tcscpy (workprefs.dfxlist[entry], tmp);
+				if (diskswapper_entry >= 0 && diskswapper_entry < MAX_SPARE_DRIVES - 1) {
+					_tcscpy (tmp, workprefs.dfxlist[diskswapper_entry + 1]);
+					_tcscpy (workprefs.dfxlist[diskswapper_entry + 1], workprefs.dfxlist[diskswapper_entry]);
+					_tcscpy (workprefs.dfxlist[diskswapper_entry], tmp);
 					InitializeListView (hDlg);
-					entry++;
-					swapperhili (hDlg, entry);
+					diskswapper_entry++;
+					swapperhili (hDlg, diskswapper_entry);
 				}
 				break;
 			}
@@ -17151,33 +17924,33 @@ static INT_PTR CALLBACK SwapperDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 				if (nmlistview->hdr.code == NM_RCLICK || nmlistview->hdr.code == NM_RDBLCLK)
 					button = 2;
 			case NM_CLICK:
-				entry = listview_entry_from_click (list, &col, false);
-				if (entry >= 0) {
+				diskswapper_entry = listview_entry_from_click (list, &col, false);
+				if (diskswapper_entry >= 0) {
 					if (col == 2) {
 						if (button) {
 							if (!dblclick) {
-								if (disk_swap (entry, -1))
+								if (disk_swap (diskswapper_entry, -1))
 									InitializeListView (hDlg);
-								swapperhili (hDlg, entry);
+								swapperhili (hDlg, diskswapper_entry);
 							}
 						} else {
 							if (!dblclick) {
-								if (disk_swap (entry, 0))
+								if (disk_swap (diskswapper_entry, 0))
 									InitializeListView (hDlg);
-								swapperhili (hDlg, entry);
+								swapperhili (hDlg, diskswapper_entry);
 							}
 						}
 					} else if (col == 1) {
 						if (dblclick) {
 							if (!button) {
-								addswapperfile (hDlg, entry, NULL);
+								diskswapper_entry = addswapperfile (hDlg, diskswapper_entry, NULL);
 							} else {
-								workprefs.dfxlist[entry][0] = 0;
+								workprefs.dfxlist[diskswapper_entry][0] = 0;
 								InitializeListView (hDlg);
 							}
 						}
 					}
-					SetDlgItemText (hDlg, IDC_DISKTEXT,  workprefs.dfxlist[entry]);
+					SetDlgItemText (hDlg, IDC_DISKTEXT,  workprefs.dfxlist[diskswapper_entry]);
 				}
 				break;
 			}
@@ -17199,7 +17972,7 @@ static BOOL bNoMidiIn = FALSE;
 static void enable_for_gameportsdlg (HWND hDlg)
 {
 	int v = full_property_sheet;
-	ew (hDlg, IDC_PORT_TABLET, v && workprefs.input_tablet != TABLET_REAL);
+	ew (hDlg, IDC_PORT_TABLET, ((v) || (!v && mousehack_pending())) && workprefs.input_tablet != TABLET_REAL);
 	ew (hDlg, IDC_PORT_TABLET_MODE, v && is_tablet());
 	ew (hDlg, IDC_PORT_TABLET_LIBRARY, v && is_tablet());
 	ew (hDlg, IDC_PORT_TABLET_CURSOR, v && workprefs.input_tablet > 0);
@@ -17209,22 +17982,29 @@ static void enable_for_portsdlg (HWND hDlg)
 {
 	int v;
 	int isprinter, issampler;
+	bool fileprinter = _tcsnicmp(workprefs.prtname, _T("FILE:"), 5) == 0;
 
 	ew (hDlg, IDC_SWAP, TRUE);
 #if !defined (SERIAL_PORT)
-	ew (hDlg, IDC_MIDIOUTLIST, FALSE);
-	ew (hDlg, IDC_MIDIINLIST, FALSE);
-	ew (hDlg, IDC_SHARED, FALSE);
-	ew (hDlg, IDC_SER_CTSRTS, FALSE);
-	ew (hDlg, IDC_SERIAL_DIRECT, FALSE);
-	ew (hDlg, IDC_SERIAL, FALSE);
-	ew (hDlg, IDC_UAESERIAL, FALSE);
+	ew(hDlg, IDC_MIDIOUTLIST, FALSE);
+	ew(hDlg, IDC_MIDIINLIST, FALSE);
+	ew(hDlg, IDC_SHARED, FALSE);
+	ew(hDlg, IDC_SER_CTSRTS, FALSE);
+	ew(hDlg, IDC_SER_RTSCTSDTRDTECD, FALSE);
+	ew(hDlg, IDC_SER_RI, FALSE);
+	ew(hDlg, IDC_SER_CRLF, FALSE);
+	ew(hDlg, IDC_SERIAL_DIRECT, FALSE);
+	ew(hDlg, IDC_SERIAL, FALSE);
+	ew(hDlg, IDC_UAESERIAL, FALSE);
 #else
 	v = workprefs.use_serial ? TRUE : FALSE;
-	ew (hDlg, IDC_SER_SHARED, v);
-	ew (hDlg, IDC_SER_CTSRTS, v);
-	ew (hDlg, IDC_SER_DIRECT, v);
-	ew (hDlg, IDC_UAESERIAL, full_property_sheet);
+	ew(hDlg, IDC_SER_SHARED, v);
+	ew(hDlg, IDC_SER_CTSRTS, v);
+	ew(hDlg, IDC_SER_RTSCTSDTRDTECD, v);
+	ew(hDlg, IDC_SER_RI, v);
+	ew(hDlg, IDC_SER_CRLF, v);
+	ew(hDlg, IDC_SER_DIRECT, v);
+	ew(hDlg, IDC_UAESERIAL, full_property_sheet);
 #endif
 	isprinter = true;
 	issampler = true;
@@ -17234,15 +18014,15 @@ static void enable_for_portsdlg (HWND hDlg)
 #endif
 	if (workprefs.prtname[0]) {
 		issampler = false;
-		workprefs.win32_samplersoundcard = -1;
-	} else if (workprefs.win32_samplersoundcard >= 0) {
+		workprefs.host_samplersoundcard = -1;
+	} else if (workprefs.host_samplersoundcard >= 0) {
 		isprinter = false;
 	}
 	ew (hDlg, IDC_PRINTERLIST, isprinter);
 	ew (hDlg, IDC_SAMPLERLIST, issampler);
-	ew (hDlg, IDC_SAMPLER_STEREO, issampler && workprefs.win32_samplersoundcard >= 0);
+	ew (hDlg, IDC_SAMPLER_STEREO, issampler && workprefs.host_samplersoundcard >= 0);
 	ew (hDlg, IDC_PRINTERAUTOFLUSH, isprinter);
-	ew (hDlg, IDC_PRINTERTYPELIST, isprinter);
+	ew (hDlg, IDC_PRINTERTYPELIST, isprinter && !fileprinter);
 	ew (hDlg, IDC_FLUSHPRINTER, isprinteropen () && isprinter ? TRUE : FALSE);
 	ew (hDlg, IDC_PSPRINTER, full_property_sheet && ghostscript_available && isprinter ? TRUE : FALSE);
 	ew (hDlg, IDC_PSPRINTERDETECT, full_property_sheet && isprinter ? TRUE : FALSE);
@@ -17250,17 +18030,32 @@ static void enable_for_portsdlg (HWND hDlg)
 }
 
 static const int joys[] = { IDC_PORT0_JOYS, IDC_PORT1_JOYS, IDC_PORT2_JOYS, IDC_PORT3_JOYS };
+static const int joyssub[] = { IDC_PORT0_JOYSSUB, IDC_PORT1_JOYSSUB, IDC_PORT2_JOYSSUB, IDC_PORT3_JOYSSUB };
 static const int joysm[] = { IDC_PORT0_JOYSMODE, IDC_PORT1_JOYSMODE, -1, -1 };
 static const int joysaf[] = { IDC_PORT0_AF, IDC_PORT1_AF, -1, -1 };
 static const int joyremap[] = { IDC_PORT0_REMAP, IDC_PORT1_REMAP, IDC_PORT2_REMAP, IDC_PORT3_REMAP };
 
 #define MAX_PORTSUBMODES 16
 static int portsubmodes[MAX_PORTSUBMODES];
+static int portdevsub[MAX_JPORT_DEVS] = { -1, -1, -1, -1 };
+
+static int get_jport_sub(HWND hDlg, int idx)
+{
+	int sub = 0;
+	if (joyssub[idx] >= 0 && workprefs.input_advancedmultiinput) {
+		sub = xSendDlgItemMessage(hDlg, joyssub[idx], CB_GETCURSEL, 0, 0L);
+		if (sub < 0) {
+			sub = 0;
+		}
+		portdevsub[idx] = sub;
+	}
+	return sub;
+}
 
 static void updatejoyport (HWND hDlg, int changedport)
 {
 	int i, j;
-	TCHAR tmp[MAX_DPATH], tmp2[MAX_DPATH];
+	TCHAR tmp[MAX_DPATH], tmp2[MAX_DPATH], tmp3[MAX_DPATH];
 
 	SetDlgItemInt (hDlg, IDC_INPUTSPEEDM, workprefs.input_mouse_speed, FALSE);
 	xSendDlgItemMessage (hDlg, IDC_PORT_TABLET_CURSOR, CB_SETCURSEL, workprefs.input_magic_mouse_cursor, 0);
@@ -17281,8 +18076,9 @@ static void updatejoyport (HWND hDlg, int changedport)
 		int idx = joyxprevious[i];
 		int id = joys[i];
 		int idm = joysm[i];
-		int v = workprefs.jports[i].id;
-		int vm = workprefs.jports[i].mode + workprefs.jports[i].submode;
+		int sub = get_jport_sub(hDlg, i);
+		int v = workprefs.jports[i].jd[sub].id;
+		int vm = workprefs.jports[i].jd[sub].mode + workprefs.jports[i].jd[sub].submode;
 		TCHAR *p1, *p2;
 
 		if (idm > 0)
@@ -17312,10 +18108,11 @@ static void updatejoyport (HWND hDlg, int changedport)
 			for (j = 0; j < inputdevice_get_device_total (IDTYPE_MOUSE); j++, total++)
 				xSendDlgItemMessage (hDlg, id, CB_ADDSTRING, 0, (LPARAM)inputdevice_get_device_name (IDTYPE_MOUSE, j));
 		}
+		WIN32GUI_LoadUIString(IDS_GAMEPORTS_CUSTOM, tmp3, sizeof(tmp3) / sizeof(TCHAR));
 		for (j = 0; j < MAX_JPORTS_CUSTOM; j++, total++) {
 			_stprintf(tmp2, _T("<%s>"), szNone.c_str());
 			inputdevice_parse_jport_custom(&workprefs, j, i, tmp2);
-			_stprintf(tmp, _T("Custom %d: %s"), j + 1, tmp2);
+			_stprintf(tmp, _T("%s %d: %s"), tmp3, j + 1, tmp2);
 			xSendDlgItemMessage(hDlg, id, CB_ADDSTRING, 0, (LPARAM)tmp);
 		}
 
@@ -17328,11 +18125,11 @@ static void updatejoyport (HWND hDlg, int changedport)
 			idx = 0;
 		xSendDlgItemMessage (hDlg, id, CB_SETCURSEL, idx, 0);
 		if (joysaf[i] >= 0)
-			xSendDlgItemMessage (hDlg, joysaf[i], CB_SETCURSEL, workprefs.jports[i].autofire, 0);
+			xSendDlgItemMessage (hDlg, joysaf[i], CB_SETCURSEL, workprefs.jports[i].jd[sub].autofire, 0);
 
 		ew(hDlg, joyremap[i], idx >= 2);
 		ew(hDlg, joysm[i], idx >= 2);
-		ew(hDlg, joysaf[i], !JSEM_ISCUSTOM(i, &workprefs) && idx >= 2);
+		ew(hDlg, joysaf[i], !JSEM_ISCUSTOM(i, sub, &workprefs) && idx >= 2);
 	}
 }
 
@@ -17365,9 +18162,10 @@ static void values_from_gameportsdlg (HWND hDlg, int d, int changedport)
 
 	for (i = 0; i < MAX_JPORTS; i++) {
 		int idx = 0;
-		int *port = &workprefs.jports[i].id;
-		int *portm = &workprefs.jports[i].mode;
-		int *portsm = &workprefs.jports[i].submode;
+		int	sub = get_jport_sub(hDlg, i);
+		int *port = &workprefs.jports[i].jd[sub].id;
+		int *portm = &workprefs.jports[i].jd[sub].mode;
+		int *portsm = &workprefs.jports[i].jd[sub].submode;
 		int prevport = *port;
 		int id = joys[i];
 		int idm = joysm[i];
@@ -17415,7 +18213,7 @@ static void values_from_gameportsdlg (HWND hDlg, int d, int changedport)
 		}
 		if (joysaf[i] >= 0) {
 			int af = xSendDlgItemMessage (hDlg, joysaf[i], CB_GETCURSEL, 0, 0L);
-			workprefs.jports[i].autofire = af;
+			workprefs.jports[i].jd[sub].autofire = af;
 		}
 		if (*port != prevport)
 			changed = 1;
@@ -17441,16 +18239,17 @@ static int midi2devidx (struct midiportinfo **mid, int devid)
 	return -1;
 }
 
-static void values_from_portsdlg (HWND hDlg)
+static void values_from_portsdlg (HWND hDlg, int wParam)
 {
 	int v;
 	TCHAR tmp[256];
 	BOOL success;
 	int item;
+	static const GUID printtofileguid = { 0xdd1fbb39, 0xea59, 0x4523, { 0x82, 0xc9, 0xc4, 0x58, 0xcf, 0xe6, 0x1c, 0x8c } };
 
 	item = xSendDlgItemMessage (hDlg, IDC_SAMPLERLIST, CB_GETCURSEL, 0, 0L);
 	if(item != CB_ERR) {
-		workprefs.win32_samplersoundcard = item - 1;
+		workprefs.host_samplersoundcard = item - 1;
 		if (item > 0)
 			workprefs.prtname[0] = 0;
 	}
@@ -17462,9 +18261,26 @@ static void values_from_portsdlg (HWND hDlg)
 	if(item != CB_ERR) {
 		int got = 0;
 		_tcscpy (tmp, workprefs.prtname);
-		if (item > 0) {
-			workprefs.win32_samplersoundcard = -1;
-			item--;
+		if (item == 1) {
+			TCHAR path[MAX_DPATH] = { 0 };
+			if (!_tcsnicmp(workprefs.prtname, _T("FILE:"), 5)) {
+				got = 1;
+				_tcscpy(path, workprefs.prtname + 5);
+			}
+			if (wParam == IDC_PRINTERLIST) {
+				if (DirectorySelection(hDlg, &printtofileguid, path)) {
+					_tcscpy(workprefs.prtname, _T("FILE:"));
+					_tcscat(workprefs.prtname, path);
+					got = 1;
+					ew(hDlg, IDC_PRINTERTYPELIST, FALSE);
+				} else {
+					xSendDlgItemMessage(hDlg, IDC_PRINTERLIST, CB_SETCURSEL, 0, 0L);
+				}
+				xSendDlgItemMessage(hDlg, IDC_PRINTERTYPELIST, CB_SETCURSEL, 0, 0L);
+			}
+		} else if (item > 1) {
+			workprefs.host_samplersoundcard = -1;
+			item -= 2;
 			if (item < dwEnumeratedPrinters) {
 				_tcscpy (workprefs.prtname, pInfo[item].pName);
 				got = 1;
@@ -17489,15 +18305,15 @@ static void values_from_portsdlg (HWND hDlg)
 #endif
 	}
 
-	workprefs.win32_midioutdev = midi2dev (midioutportinfo, xSendDlgItemMessage (hDlg, IDC_MIDIOUTLIST, CB_GETCURSEL, 0, 0) - 1, -2);
-	if (bNoMidiIn || workprefs.win32_midioutdev < -1) {
-		workprefs.win32_midiindev = -1;
+	workprefs.host_midioutdev = midi2dev (midioutportinfo, xSendDlgItemMessage (hDlg, IDC_MIDIOUTLIST, CB_GETCURSEL, 0, 0) - 1, -2);
+	if (bNoMidiIn || workprefs.host_midioutdev < -1) {
+		workprefs.host_midiindev = -1;
 	} else {
-		workprefs.win32_midiindev = midi2dev (midiinportinfo, xSendDlgItemMessage (hDlg, IDC_MIDIINLIST, CB_GETCURSEL, 0, 0) - 1, -1);
+		workprefs.host_midiindev = midi2dev (midiinportinfo, xSendDlgItemMessage (hDlg, IDC_MIDIINLIST, CB_GETCURSEL, 0, 0) - 1, -1);
 	}
-	ew (hDlg, IDC_MIDIINLIST, workprefs.win32_midioutdev < -1 ? FALSE : TRUE);
+	ew (hDlg, IDC_MIDIINLIST, workprefs.host_midioutdev < -1 ? FALSE : TRUE);
 
-	workprefs.win32_midirouter = ischecked (hDlg, IDC_MIDIROUTER);
+	workprefs.host_midirouter = ischecked (hDlg, IDC_MIDIROUTER);
 
 	item = xSendDlgItemMessage (hDlg, IDC_SERIAL, CB_GETCURSEL, 0, 0L);
 	if (item != CB_ERR && item > 0) {
@@ -17507,19 +18323,14 @@ static void values_from_portsdlg (HWND hDlg)
 		workprefs.use_serial = 0;
 		workprefs.sername[0] = 0;
 	}
-	workprefs.serial_demand = 0;
-	if (ischecked (hDlg, IDC_SER_SHARED))
-		workprefs.serial_demand = 1;
-	workprefs.serial_hwctsrts = 0;
-	if (ischecked (hDlg, IDC_SER_CTSRTS))
-		workprefs.serial_hwctsrts = 1;
-	workprefs.serial_direct = 0;
-	if (ischecked (hDlg, IDC_SER_DIRECT))
-		workprefs.serial_direct = 1;
+	workprefs.serial_demand = ischecked(hDlg, IDC_SER_SHARED);
+	workprefs.serial_hwctsrts = ischecked(hDlg, IDC_SER_CTSRTS);
+	workprefs.serial_rtsctsdtrdtecd = ischecked(hDlg, IDC_SER_RTSCTSDTRDTECD);
+	workprefs.serial_ri = ischecked(hDlg, IDC_SER_RI);
+	workprefs.serial_crlf = ischecked(hDlg, IDC_SER_CRLF);
+	workprefs.serial_direct = ischecked(hDlg, IDC_SER_DIRECT);
 
-	workprefs.uaeserial = 0;
-	if (ischecked (hDlg, IDC_UAESERIAL))
-		workprefs.uaeserial = 1;
+	workprefs.uaeserial = ischecked(hDlg, IDC_UAESERIAL);
 
 	GetDlgItemText (hDlg, IDC_PS_PARAMS, workprefs.ghostscript_parameters, sizeof workprefs.ghostscript_parameters / sizeof (TCHAR));
 	v  = GetDlgItemInt (hDlg, IDC_PRINTERAUTOFLUSH, &success, FALSE);
@@ -17537,11 +18348,13 @@ static void values_to_portsdlg (HWND hDlg)
 	LRESULT result;
 	int idx;
 
-	xSendDlgItemMessage (hDlg, IDC_SAMPLERLIST, CB_SETCURSEL, workprefs.win32_samplersoundcard + 1, 0);
+	xSendDlgItemMessage (hDlg, IDC_SAMPLERLIST, CB_SETCURSEL, workprefs.host_samplersoundcard + 1, 0);
 	CheckDlgButton (hDlg, IDC_SAMPLER_STEREO, workprefs.sampler_stereo);
 
 	result = 0;
-	if(workprefs.prtname[0]) {
+	if (!_tcsnicmp(workprefs.prtname, _T("FILE:"), 5)) {
+		result = 1;
+	} else if(workprefs.prtname[0]) {
 		int i, got = 1;
 		TCHAR tmp[10];
 		result = xSendDlgItemMessage (hDlg, IDC_PRINTERLIST, CB_FINDSTRINGEXACT, -1, (LPARAM)workprefs.prtname);
@@ -17577,19 +18390,22 @@ static void values_to_portsdlg (HWND hDlg)
 	SetDlgItemText (hDlg, IDC_PS_PARAMS, workprefs.ghostscript_parameters);
 
 	xSendDlgItemMessage (hDlg, IDC_PRINTERLIST, CB_SETCURSEL, result, 0);
-	xSendDlgItemMessage (hDlg, IDC_MIDIOUTLIST, CB_SETCURSEL, midi2devidx (midioutportinfo, workprefs.win32_midioutdev) + 1, 0);
-	if (workprefs.win32_midiindev >= 0)
-		xSendDlgItemMessage (hDlg, IDC_MIDIINLIST, CB_SETCURSEL, midi2devidx (midiinportinfo, workprefs.win32_midiindev) + 1, 0);
+	xSendDlgItemMessage (hDlg, IDC_MIDIOUTLIST, CB_SETCURSEL, midi2devidx (midioutportinfo, workprefs.host_midioutdev) + 1, 0);
+	if (workprefs.host_midiindev >= 0)
+		xSendDlgItemMessage (hDlg, IDC_MIDIINLIST, CB_SETCURSEL, midi2devidx (midiinportinfo, workprefs.host_midiindev) + 1, 0);
 	else
 		xSendDlgItemMessage (hDlg, IDC_MIDIINLIST, CB_SETCURSEL, 0, 0);
-	ew (hDlg, IDC_MIDIINLIST, workprefs.win32_midioutdev < -1 ? FALSE : TRUE);
-	ew (hDlg, IDC_MIDIROUTER, workprefs.win32_midioutdev >= -1 && workprefs.win32_midiindev >= -1);
-	CheckDlgButton (hDlg, IDC_MIDIROUTER, workprefs.win32_midirouter);
+	ew (hDlg, IDC_MIDIINLIST, workprefs.host_midioutdev < -1 ? FALSE : TRUE);
+	ew (hDlg, IDC_MIDIROUTER, workprefs.host_midioutdev >= -1 && workprefs.host_midiindev >= -1);
+	CheckDlgButton (hDlg, IDC_MIDIROUTER, workprefs.host_midirouter);
 
-	CheckDlgButton (hDlg, IDC_UAESERIAL, workprefs.uaeserial);
-	CheckDlgButton (hDlg, IDC_SER_SHARED, workprefs.serial_demand);
-	CheckDlgButton (hDlg, IDC_SER_CTSRTS, workprefs.serial_hwctsrts);
-	CheckDlgButton (hDlg, IDC_SER_DIRECT, workprefs.serial_direct);
+	CheckDlgButton(hDlg, IDC_UAESERIAL, workprefs.uaeserial);
+	CheckDlgButton(hDlg, IDC_SER_SHARED, workprefs.serial_demand);
+	CheckDlgButton(hDlg, IDC_SER_CTSRTS, workprefs.serial_hwctsrts);
+	CheckDlgButton(hDlg, IDC_SER_RTSCTSDTRDTECD, workprefs.serial_rtsctsdtrdtecd);
+	CheckDlgButton(hDlg, IDC_SER_RI, workprefs.serial_ri);
+	CheckDlgButton(hDlg, IDC_SER_CRLF, workprefs.serial_crlf);
+	CheckDlgButton(hDlg, IDC_SER_DIRECT, workprefs.serial_direct);
 
 	if(!workprefs.sername[0])  {
 		xSendDlgItemMessage (hDlg, IDC_SERIAL, CB_SETCURSEL, 0, 0L);
@@ -17624,7 +18440,7 @@ static void values_to_portsdlg (HWND hDlg)
 			WIN32GUI_LoadUIString (IDS_INVALIDCOMPORT, szMessage, MAX_DPATH);
 			pre_gui_message (szMessage);
 			// Select "none" as the COM-port
-			xSendDlgItemMessage (hDlg, IDC_SERIAL, CB_SETCURSEL, 0L, 0L);
+			xSendDlgItemMessage(hDlg, IDC_SERIAL, CB_SETCURSEL, 0L, 0L);
 			// Disable the chosen serial-port selection
 			workprefs.sername[0] = 0;
 			workprefs.use_serial = 0;
@@ -17632,11 +18448,11 @@ static void values_to_portsdlg (HWND hDlg)
 			workprefs.use_serial = 1;
 		}
 	}
-	xSendDlgItemMessage (hDlg, IDC_DONGLELIST, CB_SETCURSEL, workprefs.dongle, 0L);
+	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_SETCURSEL, workprefs.dongle, 0L);
 
 }
 
-static void init_portsdlg (HWND hDlg)
+static void init_portsdlg(HWND hDlg)
 {
 	static int first;
 	int port;
@@ -17644,8 +18460,8 @@ static void init_portsdlg (HWND hDlg)
 
 	if (!first) {
 		first = 1;
-		if (load_ghostscript () > 0) {
-			unload_ghostscript ();
+		if (load_ghostscript() > 0) {
+			unload_ghostscript();
 			ghostscript_available = 1;
 		}
 	}
@@ -17659,7 +18475,7 @@ static void init_portsdlg (HWND hDlg)
 	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Leader Board"));
 	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("B.A.T. II"));
 	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Italy '90 Soccer"));
-	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Dames Grand-Maître"));
+	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Dames Grand-Maitre"));
 	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Rugby Coach"));
 	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Cricket Captain"));
 	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Leviathan"));
@@ -17667,15 +18483,18 @@ static void init_portsdlg (HWND hDlg)
 	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Logistics/SuperBase"));
 	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Scala MM (Red)"));
 	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Scala MM (Green)"));
+	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Striker Manager"));
+	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Multi-Player Soccer Manager"));
+	xSendDlgItemMessage(hDlg, IDC_DONGLELIST, CB_ADDSTRING, 0, (LPARAM)_T("Football Director 2"));
 
-	xSendDlgItemMessage (hDlg, IDC_SERIAL, CB_RESETCONTENT, 0, 0L);
-	xSendDlgItemMessage (hDlg, IDC_SERIAL, CB_ADDSTRING, 0, (LPARAM)szNone.c_str());
+	xSendDlgItemMessage(hDlg, IDC_SERIAL, CB_RESETCONTENT, 0, 0L);
+	xSendDlgItemMessage(hDlg, IDC_SERIAL, CB_ADDSTRING, 0, (LPARAM)szNone.c_str());
 	for (port = 0; port < MAX_SERPAR_PORTS && comports[port]; port++) {
 		if (!_tcsicmp(comports[port]->dev, SERIAL_INTERNAL)) {
 			_tcscpy(tmp, comports[port]->name);
 			if (!shmem_serial_state())
 				shmem_serial_create();
-			switch(shmem_serial_state())
+			switch (shmem_serial_state())
 			{
 				case 1:
 				_tcscat(tmp, _T(" [Master]"));
@@ -17684,41 +18503,48 @@ static void init_portsdlg (HWND hDlg)
 				_tcscat(tmp, _T(" [Slave]"));
 				break;
 			}
-			xSendDlgItemMessage (hDlg, IDC_SERIAL, CB_ADDSTRING, 0, (LPARAM)tmp);
+			xSendDlgItemMessage(hDlg, IDC_SERIAL, CB_ADDSTRING, 0, (LPARAM)tmp);
 		} else {
-			xSendDlgItemMessage (hDlg, IDC_SERIAL, CB_ADDSTRING, 0, (LPARAM)comports[port]->name);
+			xSendDlgItemMessage(hDlg, IDC_SERIAL, CB_ADDSTRING, 0, (LPARAM)comports[port]->name);
 		}
 	}
 
-	xSendDlgItemMessage (hDlg, IDC_PRINTERTYPELIST, CB_RESETCONTENT, 0, 0L);
-	WIN32GUI_LoadUIString (IDS_PRINTER_PASSTHROUGH, tmp, MAX_DPATH);
-	xSendDlgItemMessage (hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
-	WIN32GUI_LoadUIString (IDS_PRINTER_ASCII, tmp, MAX_DPATH);
-	xSendDlgItemMessage (hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
-	WIN32GUI_LoadUIString (IDS_PRINTER_EPSON9, tmp, MAX_DPATH);
-	xSendDlgItemMessage (hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
-	WIN32GUI_LoadUIString (IDS_PRINTER_EPSON48, tmp, MAX_DPATH);
-	xSendDlgItemMessage (hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
-	WIN32GUI_LoadUIString (IDS_PRINTER_POSTSCRIPT_DETECTION, tmp, MAX_DPATH);
-	xSendDlgItemMessage (hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
-	WIN32GUI_LoadUIString (IDS_PRINTER_POSTSCRIPT_EMULATION, tmp, MAX_DPATH);
-	xSendDlgItemMessage (hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
+	xSendDlgItemMessage(hDlg, IDC_PRINTERTYPELIST, CB_RESETCONTENT, 0, 0L);
+	WIN32GUI_LoadUIString(IDS_PRINTER_PASSTHROUGH, tmp, MAX_DPATH);
+	xSendDlgItemMessage(hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
+	WIN32GUI_LoadUIString(IDS_PRINTER_ASCII, tmp, MAX_DPATH);
+	xSendDlgItemMessage(hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
+	WIN32GUI_LoadUIString(IDS_PRINTER_EPSON9, tmp, MAX_DPATH);
+	xSendDlgItemMessage(hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
+	WIN32GUI_LoadUIString(IDS_PRINTER_EPSON48, tmp, MAX_DPATH);
+	xSendDlgItemMessage(hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
+	WIN32GUI_LoadUIString(IDS_PRINTER_POSTSCRIPT_DETECTION, tmp, MAX_DPATH);
+	xSendDlgItemMessage(hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
+	WIN32GUI_LoadUIString(IDS_PRINTER_POSTSCRIPT_EMULATION, tmp, MAX_DPATH);
+	xSendDlgItemMessage(hDlg, IDC_PRINTERTYPELIST, CB_ADDSTRING, 0, (LPARAM)tmp);
 
-	xSendDlgItemMessage (hDlg, IDC_SAMPLERLIST, CB_RESETCONTENT, 0, 0L);
-	xSendDlgItemMessage (hDlg, IDC_SAMPLERLIST, CB_ADDSTRING, 0, (LPARAM)szNone.c_str());
-	enumerate_sound_devices ();
+	xSendDlgItemMessage(hDlg, IDC_SAMPLERLIST, CB_RESETCONTENT, 0, 0L);
+	xSendDlgItemMessage(hDlg, IDC_SAMPLERLIST, CB_ADDSTRING, 0, (LPARAM)szNone.c_str());
+	enumerate_sound_devices();
 	for (int card = 0; card < MAX_SOUND_DEVICES && record_devices[card]; card++) {
 		int type = record_devices[card]->type;
 		TCHAR tmp[MAX_DPATH];
-		_stprintf (tmp, _T("%s: %s"),
+		_stprintf(tmp, _T("%s: %s"),
 			type == SOUND_DEVICE_XAUDIO2 ? _T("XAudio2") : (type == SOUND_DEVICE_DS ? _T("DSOUND") : (type == SOUND_DEVICE_AL ? _T("OpenAL") : (type == SOUND_DEVICE_PA ? _T("PortAudio") : _T("WASAPI")))),
 			record_devices[card]->name);
 		if (type == SOUND_DEVICE_DS)
-			xSendDlgItemMessage (hDlg, IDC_SAMPLERLIST, CB_ADDSTRING, 0, (LPARAM)tmp);
+			xSendDlgItemMessage(hDlg, IDC_SAMPLERLIST, CB_ADDSTRING, 0, (LPARAM)tmp);
 	}
 
-	xSendDlgItemMessage (hDlg, IDC_PRINTERLIST, CB_RESETCONTENT, 0, 0L);
-	xSendDlgItemMessage (hDlg, IDC_PRINTERLIST, CB_ADDSTRING, 0, (LPARAM)szNone.c_str());
+	xSendDlgItemMessage(hDlg, IDC_PRINTERLIST, CB_RESETCONTENT, 0, 0L);
+	xSendDlgItemMessage(hDlg, IDC_PRINTERLIST, CB_ADDSTRING, 0, (LPARAM)szNone.c_str());
+	WIN32GUI_LoadUIString(IDS_PRINTER_PRINT_TO_FILE, tmp, MAX_DPATH);
+	if (!_tcsnicmp(workprefs.prtname, _T("FILE:"), 5)) {
+		_tcscat(tmp, _T(" ("));
+		_tcscat(tmp, workprefs.prtname + 5);
+		_tcscat(tmp, _T(")"));
+	}
+	xSendDlgItemMessage(hDlg, IDC_PRINTERLIST, CB_ADDSTRING, 0, (LPARAM)tmp);
 	if(!pInfo) {
 		int flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
 		DWORD needed = 0;
@@ -17735,10 +18561,9 @@ static void init_portsdlg (HWND hDlg)
 		}
 	}
 	if (pInfo) {
-		for(port = 0; port < (int)dwEnumeratedPrinters; port++)
+		for(port = 0; port < (int)dwEnumeratedPrinters; port++) {
 			xSendDlgItemMessage (hDlg, IDC_PRINTERLIST, CB_ADDSTRING, 0, (LPARAM)pInfo[port].pName);
-	} else {
-		ew (hDlg, IDC_PRINTERLIST, FALSE);
+		}
 	}
 	if (paraport_mask) {
 		int mask = paraport_mask;
@@ -17757,14 +18582,16 @@ static void init_portsdlg (HWND hDlg)
 	xSendDlgItemMessage (hDlg, IDC_MIDIOUTLIST, CB_RESETCONTENT, 0, 0L);
 	xSendDlgItemMessage (hDlg, IDC_MIDIOUTLIST, CB_ADDSTRING, 0, (LPARAM)szNone.c_str());
 	for (port = 0; port < MAX_MIDI_PORTS && midioutportinfo[port]; port++) {
-		xSendDlgItemMessage (hDlg, IDC_MIDIOUTLIST, CB_ADDSTRING, 0, (LPARAM)midioutportinfo[port]->name);
+		TCHAR *n = midioutportinfo[port]->label ? midioutportinfo[port]->label : midioutportinfo[port]->name;
+		xSendDlgItemMessage (hDlg, IDC_MIDIOUTLIST, CB_ADDSTRING, 0, (LPARAM)n);
 	}
 	ew (hDlg, IDC_MIDIOUTLIST, port > 0);
 
 	xSendDlgItemMessage (hDlg, IDC_MIDIINLIST, CB_RESETCONTENT, 0, 0L);
 	xSendDlgItemMessage (hDlg, IDC_MIDIINLIST, CB_ADDSTRING, 0, (LPARAM)szNone.c_str());
 	for (port = 0; port < MAX_MIDI_PORTS && midiinportinfo[port]; port++) {
-		xSendDlgItemMessage (hDlg, IDC_MIDIINLIST, CB_ADDSTRING, 0, (LPARAM)midiinportinfo[port]->name);
+		TCHAR *n = midiinportinfo[port]->label ? midiinportinfo[port]->label : midiinportinfo[port]->name;
+		xSendDlgItemMessage (hDlg, IDC_MIDIINLIST, CB_ADDSTRING, 0, (LPARAM)n);
 	}
 	bNoMidiIn = port == 0;
 	ew (hDlg, IDC_MIDIINLIST, port > 0);
@@ -17772,12 +18599,12 @@ static void init_portsdlg (HWND hDlg)
 }
 
 static void input_test (HWND hDlg, int);
-static void ports_remap (HWND, int);
+static void ports_remap (HWND, int, int);
 
-static void processport (HWND hDlg, bool reset, int port)
+static void processport (HWND hDlg, bool reset, int port, int sub)
 {
 	if (reset)
-		inputdevice_compa_clear (&workprefs, port);
+		inputdevice_compa_clear (&workprefs, port, sub);
 	values_from_gameportsdlg (hDlg, 0, port);
 	enable_for_gameportsdlg (hDlg);
 	updatejoyport (hDlg, port);
@@ -17791,14 +18618,17 @@ static INT_PTR CALLBACK GamePortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 	TCHAR tmp[MAX_DPATH];
 	static int recursive = 0;
 	static int first;
-	int temp, i;
+	int temp;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
-	case WM_INITDIALOG:
+		case WM_INITDIALOG:
 		{
 			recursive++;
 			pages[GAMEPORTS_ID] = hDlg;
@@ -17812,7 +18642,7 @@ static INT_PTR CALLBACK GamePortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 				joyxprevious[3] = -1;
 			}
 
-			for (i = 0; joysaf[i] >= 0; i++) {
+			for (int i = 0; joysaf[i] >= 0; i++) {
 				int id = joysaf[i];
 				xSendDlgItemMessage (hDlg, id, CB_RESETCONTENT, 0, 0L);
 				WIN32GUI_LoadUIString (IDS_PORT_AUTOFIRE_NO, tmp, MAX_DPATH);
@@ -17831,6 +18661,10 @@ static INT_PTR CALLBACK GamePortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 				if (!remapcustoms[3].name)
 					remapcustoms[3].name = my_strdup(tmp);
 				xSendDlgItemMessage (hDlg, id, CB_ADDSTRING, 0, (LPARAM)tmp);
+				WIN32GUI_LoadUIString(IDS_PORT_AUTOFIRE_TOGGLENOAF, tmp, MAX_DPATH);
+				if (!remapcustoms[4].name)
+					remapcustoms[4].name = my_strdup(tmp);
+				xSendDlgItemMessage(hDlg, id, CB_ADDSTRING, 0, (LPARAM)tmp);
 			}
 
 			xSendDlgItemMessage (hDlg, IDC_PORT_TABLET_CURSOR, CB_RESETCONTENT, 0, 0L);
@@ -17873,7 +18707,7 @@ static INT_PTR CALLBACK GamePortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 				IDS_JOYMODE_LIGHTPEN,
 				0 };
 
-			for (i = 0; i < 2; i++) {
+			for (int i = 0; i < 2; i++) {
 				int id = i == 0 ? IDC_PORT0_JOYSMODE : IDC_PORT1_JOYSMODE;
 				xSendDlgItemMessage(hDlg, id, CB_RESETCONTENT, 0, 0L);
 				for (int j = 0; joys[j]; j++) {
@@ -17888,6 +18722,20 @@ static INT_PTR CALLBACK GamePortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 						xSendDlgItemMessage(hDlg, id, CB_ADDSTRING, 0, (LPARAM)p1);
 						p1 = p2;
 					}
+				}
+			}
+			for (int i = 0; i < MAX_JPORTS; i++) {
+				if (joyssub[i] >= 0) {
+					xSendDlgItemMessage(hDlg, joyssub[i], CB_RESETCONTENT, 0, 0L);
+					for (int j = 0; j < MAX_JPORT_DEVS; j++) {
+						_stprintf(tmp, _T("%d"), j + 1);
+						xSendDlgItemMessage(hDlg, joyssub[i], CB_ADDSTRING, 0, (LPARAM)tmp);
+					}
+					if (portdevsub[i] < 0) {
+						portdevsub[i] = 0;
+					}
+					xSendDlgItemMessage(hDlg, joyssub[i], CB_SETCURSEL, portdevsub[i], 0);
+					hide(hDlg, joyssub[i], workprefs.input_advancedmultiinput == 0);
 				}
 			}
 			for (int i = 0; i < MAX_PORTSUBMODES; i++) {
@@ -17920,32 +18768,32 @@ static INT_PTR CALLBACK GamePortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 			joyxprevious[1] = temp;
 			enable_for_gameportsdlg (hDlg);
 			updatejoyport (hDlg, -1);
-			inputdevice_forget_unplugged_device(0);
-			inputdevice_forget_unplugged_device(1);
+			inputdevice_forget_unplugged_device(0, -1);
+			inputdevice_forget_unplugged_device(1, -1);
 		} else if (LOWORD (wParam) == IDC_PORT0_REMAP) {
-			ports_remap (hDlg, 0);
+			ports_remap (hDlg, 0, portdevsub[0]);
 			enable_for_gameportsdlg (hDlg);
 			updatejoyport (hDlg, -1);
 		} else if (LOWORD (wParam) == IDC_PORT1_REMAP) {
-			ports_remap (hDlg, 1);
+			ports_remap (hDlg, 1, portdevsub[1]);
 			enable_for_gameportsdlg (hDlg);
 			updatejoyport (hDlg, -1);
 		} else if (LOWORD (wParam) == IDC_PORT2_REMAP) {
-			ports_remap (hDlg, 2);
+			ports_remap (hDlg, 2, portdevsub[2]);
 			enable_for_gameportsdlg (hDlg);
 			updatejoyport (hDlg, -1);
 		} else if (LOWORD (wParam) == IDC_PORT3_REMAP) {
-			ports_remap (hDlg, 3);
+			ports_remap (hDlg, 3, portdevsub[3]);
 			enable_for_gameportsdlg (hDlg);
 			updatejoyport (hDlg, -1);
 		} else if (HIWORD (wParam) == CBN_SELCHANGE) {
 			switch (LOWORD (wParam))
 			{
 				case IDC_PORT0_AF:
-					processport (hDlg, false, 0);
+					processport (hDlg, false, 0, portdevsub[0]);
 				break;
 				case IDC_PORT1_AF:
-					processport (hDlg, false, 1);
+					processport (hDlg, false, 1, portdevsub[1]);
 				break;
 				case IDC_PORT0_JOYS:
 				case IDC_PORT1_JOYS:
@@ -17964,11 +18812,18 @@ static INT_PTR CALLBACK GamePortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 					if (LOWORD (wParam) == IDC_PORT3_JOYS)
 						port = 3;
 					if (port >= 0) {
-						processport (hDlg, true, port);
-						inputdevice_forget_unplugged_device(port);
+						processport (hDlg, true, port, portdevsub[port]);
+						inputdevice_forget_unplugged_device(port, portdevsub[port]);
 					}
 					break;
 				}
+				case IDC_PORT0_JOYSSUB:
+				case IDC_PORT1_JOYSSUB:
+				case IDC_PORT2_JOYSSUB:
+				case IDC_PORT3_JOYSSUB:
+					enable_for_gameportsdlg(hDlg);
+					updatejoyport(hDlg, -1);
+					break;
 			}
 		} else {
 			values_from_gameportsdlg (hDlg, 1, -1);
@@ -17985,8 +18840,11 @@ static INT_PTR CALLBACK IOPortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 {
 	static int recursive = 0;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -18013,8 +18871,9 @@ static INT_PTR CALLBACK IOPortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 			if (isprinter ()) {
 				closeprinter ();
 			}
-		} else if (wParam == IDC_UAESERIAL || wParam == IDC_SER_SHARED || wParam == IDC_SER_DIRECT || wParam == IDC_SER_CTSRTS || wParam == IDC_PRINTERAUTOFLUSH || wParam == IDC_SAMPLER_STEREO || wParam == IDC_MIDIROUTER) {
-			values_from_portsdlg (hDlg);
+		} else if (wParam == IDC_UAESERIAL || wParam == IDC_SER_SHARED || wParam == IDC_SER_DIRECT || wParam == IDC_SER_CTSRTS || wParam == IDC_SER_RTSCTSDTRDTECD || wParam == IDC_SER_RI ||
+			wParam == IDC_SER_CRLF || wParam == IDC_PRINTERAUTOFLUSH || wParam == IDC_SAMPLER_STEREO || wParam == IDC_MIDIROUTER) {
+			values_from_portsdlg (hDlg, wParam);
 		} else {
 			if (HIWORD (wParam) == CBN_SELCHANGE) {
 				switch (LOWORD (wParam))
@@ -18025,7 +18884,7 @@ static INT_PTR CALLBACK IOPortsDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPAR
 				case IDC_MIDIOUTLIST:
 				case IDC_MIDIINLIST:
 				case IDC_DONGLELIST:
-					values_from_portsdlg (hDlg);
+					values_from_portsdlg (hDlg, LOWORD(wParam));
 					inputdevice_updateconfig (NULL, &workprefs);
 					inputdevice_config_change ();
 					enable_for_portsdlg (hDlg);
@@ -18074,7 +18933,13 @@ static void values_to_inputdlg (HWND hDlg)
 	SetDlgItemInt (hDlg, IDC_INPUTAUTOFIRERATE, workprefs.input_autofire_linecnt, FALSE);
 	SetDlgItemInt (hDlg, IDC_INPUTSPEEDD, workprefs.input_joymouse_speed, FALSE);
 	SetDlgItemInt (hDlg, IDC_INPUTSPEEDA, workprefs.input_joymouse_multiplier, FALSE);
-	CheckDlgButton (hDlg, IDC_INPUTDEVICEDISABLE, (!input_total_devices || inputdevice_get_device_status (input_selected_device)) ? BST_CHECKED : BST_UNCHECKED);
+	CheckDlgButton(hDlg, IDC_INPUTDEVICEDISABLE, (!input_total_devices || inputdevice_get_device_status(input_selected_device)) ? BST_CHECKED : BST_UNCHECKED);
+	CheckDlgButton(hDlg, IDC_KEYBOARD_ENDHACK, key_swap_end_pgup ? BST_CHECKED : BST_UNCHECKED);
+	if (key_swap_hack == 2) {
+		CheckDlgButton(hDlg, IDC_KEYBOARD_SWAPHACK, BST_INDETERMINATE);
+	} else {
+		setchecked(hDlg, IDC_KEYBOARD_SWAPHACK, key_swap_hack);
+	}
 }
 
 static int askinputcustom (HWND hDlg, TCHAR *custom, int maxlen, DWORD titleid)
@@ -18082,34 +18947,36 @@ static int askinputcustom (HWND hDlg, TCHAR *custom, int maxlen, DWORD titleid)
 	HWND hwnd;
 	TCHAR txt[MAX_DPATH];
 
-	stringboxdialogactive = 1;
-	hwnd = CustomCreateDialog (IDD_STRINGBOX, hDlg, StringBoxDialogProc);
-	if (hwnd == NULL)
-		return 0;
-	if (titleid != 0) {
-		LoadString (hUIDLL, titleid, txt, MAX_DPATH);
-		SetWindowText (hwnd, txt);
-	}
-	txt[0] = 0;
-	SendMessage (GetDlgItem (hwnd, IDC_STRINGBOXEDIT), WM_SETTEXT, 0, (LPARAM)custom);
-	while (stringboxdialogactive == 1) {
-		MSG msg;
-		int ret;
-		WaitMessage ();
-		while ((ret = GetMessage (&msg, NULL, 0, 0))) {
-			if (ret == -1)
-				break;
-			if (!IsWindow (hwnd) || !IsDialogMessage (hwnd, &msg)) {
-				TranslateMessage (&msg);
-				DispatchMessage (&msg);
-			}
-			SendMessage (GetDlgItem (hwnd, IDC_STRINGBOXEDIT), WM_GETTEXT, sizeof txt / sizeof (TCHAR), (LPARAM)txt);
+	SAVECDS;
+	hwnd = CustomCreateDialog(IDD_STRINGBOX, hDlg, StringBoxDialogProc, &cdstate);
+	if (hwnd != NULL) {
+		if (titleid != 0) {
+			LoadString (hUIDLL, titleid, txt, MAX_DPATH);
+			SetWindowText (hwnd, txt);
 		}
-		if (stringboxdialogactive == -1) {
-			_tcscpy (custom, txt);
+		txt[0] = 0;
+		SendMessage (GetDlgItem (hwnd, IDC_STRINGBOXEDIT), WM_SETTEXT, 0, (LPARAM)custom);
+		while (cdstate.active) {
+			MSG msg;
+			int ret;
+			WaitMessage ();
+			while ((ret = GetMessage (&msg, NULL, 0, 0))) {
+				if (ret == -1)
+					break;
+				if (!IsWindow (hwnd) || !IsDialogMessage (hwnd, &msg)) {
+					TranslateMessage (&msg);
+					DispatchMessage (&msg);
+				}
+				SendMessage (GetDlgItem (hwnd, IDC_STRINGBOXEDIT), WM_GETTEXT, sizeof txt / sizeof (TCHAR), (LPARAM)txt);
+			}
+		}
+		if (cdstate.status == 1) {
+			_tcscpy(custom, txt);
+			RESTORECDS;
 			return 1;
 		}
 	}
+	RESTORECDS;
 	return 0;
 }
 
@@ -18225,6 +19092,7 @@ static void init_inputdlg (HWND hDlg)
 	if (input_selected_device >= input_total_devices || input_selected_device < 0)
 		input_selected_device = 0;
 	InitializeListView (hDlg);
+
 	init_inputdlg_2 (hDlg);
 	values_to_inputdlg (hDlg);
 }
@@ -18317,6 +19185,7 @@ static void values_from_inputdlg (HWND hDlg, int inputchange)
 			inputdevice_updateconfig (NULL, &workprefs);
 			enable_for_inputdlg (hDlg);
 			InitializeListView (hDlg);
+			values_to_inputdlg(hDlg);
 			doselect = 1;
 		}
 	}
@@ -18393,6 +19262,10 @@ static void showextramap (HWND hDlg)
 			_tcscat (out, _T(" ; "));
 		if (evt > 0) {
 			_tcscat (out, name);
+			const struct inputevent *ev = inputdevice_get_eventinfo(evt);
+			if (ev->allow_mask == AM_K) {
+				_stprintf(out + _tcslen(out), _T(" (0x%02x)"), ev->data);
+			}
 			if (flags & IDEV_MAPPED_AUTOFIRE_SET)
 				_tcscat (out, _T(" (AF)"));
 			if (flags & IDEV_MAPPED_TOGGLE)
@@ -18424,7 +19297,7 @@ static void showextramap (HWND hDlg)
 	SetWindowText (GetDlgItem (hDlg, IDC_INPUTMAPOUTM), out);
 }
 
-static void input_find (HWND hDlg, HWND mainDlg, int mode, int set, bool oneshot);
+static void input_find(HWND hDlg, HWND mainDlg, int mode, int set, bool oneshot, bool firsteventonly);
 static int rawmode;
 static int inputmap_remap_counter, inputmap_view_offset;
 static int inputmap_remap_event;
@@ -18486,7 +19359,7 @@ static void CALLBACK timerfunc (HWND hDlg, UINT uMsg, UINT_PTR idEvent, DWORD dw
 	if (GetWindowInfo (myDlg, &pwi)) {
 		// GUI inactive = disable capturing
 		if (pwi.dwWindowStatus != WS_ACTIVECAPTION) {
-			input_find (hDlg, myDlg, 0, false, false);
+			input_find (hDlg, myDlg, 0, false, false, false);
 			return;
 		}
 	}
@@ -18495,7 +19368,7 @@ static void CALLBACK timerfunc (HWND hDlg, UINT uMsg, UINT_PTR idEvent, DWORD dw
 	int devnum, wtype, state;
 	int cnt = inputdevice_testread_count ();
 	if (cnt < 0) {
-		input_find (hDlg, myDlg, 0, FALSE, false);
+		input_find (hDlg, myDlg, 0, false, false, false);
 		return;
 	}
 	if (!cnt)
@@ -18503,7 +19376,7 @@ static void CALLBACK timerfunc (HWND hDlg, UINT uMsg, UINT_PTR idEvent, DWORD dw
 	int ret = inputdevice_testread (&devnum, &wtype, &state, true);
 	if (ret > 0) {
 		if (wtype == INPUTMAP_F12) {
-			input_find (hDlg, myDlg, 0, FALSE, false);
+			input_find (hDlg, myDlg, 0, false, false, false);
 			return;
 		}
 		if (input_selected_widget != devnum || input_selected_widget != wtype) {
@@ -18526,7 +19399,7 @@ static void CALLBACK timerfunc (HWND hDlg, UINT uMsg, UINT_PTR idEvent, DWORD dw
 				inputmap_remap_event = 0;
 				inputdevice_generate_jport_custom(&workprefs, inputmap_port);
 				InitializeListView (myDlg);
-				input_find (hDlg, myDlg, 0, FALSE, false);
+				input_find (hDlg, myDlg, 0, false, false, false);
 				return;
 
 			} else if (inputmap == 1) { // ports panel / remap
@@ -18541,6 +19414,9 @@ static void CALLBACK timerfunc (HWND hDlg, UINT uMsg, UINT_PTR idEvent, DWORD dw
 				int events[MAX_COMPA_INPUTLIST];
 				
 				int max = inputdevice_get_compatibility_input (&workprefs, inputmap_port, &mode, events, &axistable);
+				if (inputmap_remap_counter >= max) {
+					inputmap_remap_counter = 0;
+				}
 				int evtnum = events[inputmap_remap_counter];
 				int type2 = intputdevice_compa_get_eventtype (evtnum, &axistable2);
 
@@ -18622,10 +19498,10 @@ static void CALLBACK timerfunc (HWND hDlg, UINT uMsg, UINT_PTR idEvent, DWORD dw
 				//write_log (_T("%d %d %d %d %d\n"), input_selected_device, input_selected_widget, type, evtnum, type2);
 
 				// if this and previous are same axis and they match (up/down or left/right)
-				// and not oneshot mode
+				// and not oneshot mode: merge to single axis
 				if (!inputmap_oneshot && (inputmap_remap_counter & 1) == 1) {
 					if (type2 == IDEV_WIDGET_BUTTONAXIS && prevtype2 == IDEV_WIDGET_BUTTONAXIS) {
-						if (axisevent == prevaxisevent && (axisstate > 0 && prevaxisstate < 0)) {
+						if (axisevent == prevaxisevent && ((axisstate > 0 && prevaxisstate < 0) || (axisstate < 0 && prevaxisstate > 0))) {
 							if ((type == IDEV_WIDGET_BUTTONAXIS && prevtype == IDEV_WIDGET_BUTTONAXIS) ||
 								(type == IDEV_WIDGET_AXIS && prevtype == IDEV_WIDGET_AXIS)) {
 								for (int i = 0; i < wcnt; i++) {
@@ -18651,7 +19527,7 @@ static void CALLBACK timerfunc (HWND hDlg, UINT uMsg, UINT_PTR idEvent, DWORD dw
 				InitializeListView (hDlg);
 				inputmap_remap_counter++;
 				if (inputmap_remap_counter >= max || inputmap_oneshot) {
-					input_find (hDlg, myDlg, 0, FALSE, false);
+					input_find (hDlg, myDlg, 0, false, false, false);
 					return;
 				}
 				
@@ -18743,7 +19619,7 @@ static void CALLBACK timerfunc (HWND hDlg, UINT uMsg, UINT_PTR idEvent, DWORD dw
 				ListView_SetItemState (list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
 				ListView_SetItemState (list, itemindex, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
 				if (rawmode == 1) {
-					input_find (hDlg, myDlg, 0, FALSE, false);
+					input_find (hDlg, myDlg, 0, false, false, false);
 					if (IsWindowEnabled (GetDlgItem (hDlg, IDC_INPUTAMIGA))) {
 						setfocus (hDlg, IDC_INPUTAMIGA);
 						xSendDlgItemMessage (hDlg, IDC_INPUTAMIGA, CB_SHOWDROPDOWN , TRUE, 0L);
@@ -18786,14 +19662,14 @@ static void inputmap_disable (HWND hDlg, bool disable)
 	}
 }
 
-static void input_find (HWND hDlg, HWND mainDlg, int mode, int set, bool oneshot)
+static void input_find(HWND hDlg, HWND mainDlg, int mode, int set, bool oneshot, bool firsteventonly)
 {
 	static TCHAR tmp[200];
 	if (set && !rawmode) {
 		rawmode = mode ? 2 : 1;
 		inputmap_oneshot = oneshot;
 		inputmap_disable (hDlg, true);
-		inputdevice_settest (TRUE);
+		inputdevice_settest(true, firsteventonly);
 		inputdevice_acquire (mode ? -1 : -2);
 		TCHAR tmp2[MAX_DPATH];
 		GetWindowText (guiDlg, tmp, sizeof tmp / sizeof (TCHAR));
@@ -18812,8 +19688,9 @@ static void input_find (HWND hDlg, HWND mainDlg, int mode, int set, bool oneshot
 		ShowCursor (TRUE);
 		wait_keyrelease ();
 		inputdevice_unacquire ();
+		rawinput_release();
 		inputmap_disable (hDlg, false);
-		inputdevice_settest (FALSE);
+		inputdevice_settest(false, 0);
 		SetWindowText (mainDlg, tmp);
 		SetFocus (hDlg);
 		rawmode = FALSE;
@@ -18901,7 +19778,7 @@ static void handlerawinput (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	if (msg == WM_INPUT) {
 		handle_rawinput (lParam);
-		DefWindowProc (hDlg, msg, wParam, lParam);
+		DefWindowProc(hDlg, msg, wParam, lParam);
 	}
 }
 
@@ -18977,10 +19854,14 @@ static void remapspeciallistview(HWND list)
 static INT_PTR CALLBACK RemapSpecialsProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	static int recursive = 0;
-	HWND list = GetDlgItem(hDlg, IDC_LISTDIALOG_LIST);
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
+
+	HWND list = GetDlgItem(hDlg, IDC_LISTDIALOG_LIST);
 
 	switch (msg)
 	{
@@ -19027,9 +19908,10 @@ static INT_PTR CALLBACK RemapSpecialsProc(HWND hDlg, UINT msg, WPARAM wParam, LP
 			entry = listview_entry_from_click(list, &column, false);
 			if (entry >= 0 && inputmap_selected >= 0) {
 				if (inputmap_handle(NULL, -1, -1, NULL, NULL, -1, NULL, inputmap_selected,
-					remapcustoms[entry].flags, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE, NULL)) {
+					remapcustoms[entry].flags, IDEV_MAPPED_AUTOFIRE_SET | IDEV_MAPPED_TOGGLE | IDEV_MAPPED_INVERTTOGGLE | IDEV_MAPPED_INVERT, NULL)) {
 					inputdevice_generate_jport_custom(&workprefs, inputmap_port);
-					EndDialog(hDlg, 1);
+					CustomDialogClose(hDlg, -1);
+					return TRUE;
 				}
 			}
 		}
@@ -19049,11 +19931,13 @@ static INT_PTR CALLBACK RemapSpecialsProc(HWND hDlg, UINT msg, WPARAM wParam, LP
 		break;
 	}
 	case IDOK:
-	EndDialog(hDlg, 1);
-	break;
+	CustomDialogClose(hDlg, -1);
+	recursive = 0;
+	return TRUE;
 	case IDCANCEL:
-	EndDialog(hDlg, 0);
-	break;
+	CustomDialogClose(hDlg, 0);
+	recursive = 0;
+	return TRUE;
 	}
 	recursive--;
 	break;
@@ -19063,13 +19947,16 @@ static INT_PTR CALLBACK RemapSpecialsProc(HWND hDlg, UINT msg, WPARAM wParam, LP
 
 static void input_remapspecials(HWND hDlg)
 {
-	CustomDialogBox(IDD_LIST, hDlg, RemapSpecialsProc);
+	CustomCreateDialogBox(IDD_LIST, hDlg, RemapSpecialsProc);
 }
 
 static INT_PTR CALLBACK InputMapDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	static int recursive;
 	HWND h = GetDlgItem (hDlg, IDC_INPUTMAPLIST);
@@ -19080,7 +19967,7 @@ static INT_PTR CALLBACK InputMapDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 	switch (msg)
 	{
 	case WM_CLOSE:
-		DestroyWindow (hDlg);
+		CustomDialogClose(hDlg, 1);
 		return TRUE;
 	case WM_INITDIALOG:
 	{
@@ -19093,7 +19980,7 @@ static INT_PTR CALLBACK InputMapDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 		inputdevice_updateconfig (NULL, &workprefs);
 		InitializeListView (hDlg);
 		ew(hDlg, IDC_INPUTMAP_SPECIALS, inputmap_selected >= 0);
-		if (!JSEM_ISCUSTOM(inputmap_port, &workprefs)) {
+		if (!JSEM_ISCUSTOM(inputmap_port, 0, &workprefs)) {
 			ew(hDlg, IDC_INPUTMAP_CAPTURE, FALSE);
 			ew(hDlg, IDC_INPUTMAP_DELETE, FALSE);
 			ew(hDlg, IDC_INPUTMAP_DELETEALL, FALSE);
@@ -19104,7 +19991,7 @@ static INT_PTR CALLBACK InputMapDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 		break;
 	}
 	case WM_DESTROY:
-		input_find (hDlg, hDlg, 0, false, false);
+		input_find (hDlg, hDlg, 0, false, false, false);
 		pages[INPUTMAP_ID] =  NULL;
 		inputmap_port_remap = -1;
 		inputmap_remap_counter = -1;
@@ -19121,8 +20008,8 @@ static INT_PTR CALLBACK InputMapDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 					if (lv->iItem >= 0) {
 						inputmap_selected = lv->iItem;
 						inputmap_remap_counter = getremapcounter (lv->iItem);
-						if (JSEM_ISCUSTOM(inputmap_port, &workprefs)) {
-							input_find (hDlg, hDlg, 1, true, true);
+						if (JSEM_ISCUSTOM(inputmap_port, 0, &workprefs)) {
+							input_find (hDlg, hDlg, 1, true, true, true);
 						}
 						if (inputmapselected_old < 0)
 							ew(hDlg, IDC_INPUTMAP_SPECIALS, TRUE);
@@ -19151,25 +20038,26 @@ static INT_PTR CALLBACK InputMapDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 			case IDOK:
 			case IDC_INPUTMAP_EXIT:
 			pages[INPUTMAP_ID] =  NULL;
-			DestroyWindow (hDlg);
-			break;
+			CustomDialogClose(hDlg, 1);
+			recursive--;
+			return TRUE;
 			case IDC_INPUTMAP_TEST:
 			inputmap_port_remap = -1;
 			inputmap_remap_counter = -1;
 			inputmap_view_offset = 0;
-			input_find (hDlg, hDlg, 0, true, false);
+			input_find (hDlg, hDlg, 0, true, false, false);
 			break;
 			case IDC_INPUTMAP_CAPTURE:
 			if (inputmap_remap_counter < 0)
 				inputmap_remap_counter = 0;
 			inputmap_port_remap = inputmap_port;
-			inputdevice_compa_prepare_custom (&workprefs, inputmap_port, -1, false);
+			inputdevice_compa_prepare_custom (&workprefs, inputmap_port, inputmap_port_sub, -1, false);
 			inputdevice_updateconfig (NULL, &workprefs);
 			InitializeListView (hDlg);
 			ListView_EnsureVisible (h, inputmap_remap_counter, FALSE);
 			ListView_SetItemState (h, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
 			ListView_SetItemState (h, inputmap_remap_counter, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-			input_find (hDlg, hDlg, 1, true, false);
+			input_find (hDlg, hDlg, 1, true, false, false);
 			break;
 			case IDC_INPUTMAP_SPECIALS:
 			input_remapspecials(hDlg);
@@ -19187,14 +20075,14 @@ static INT_PTR CALLBACK InputMapDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 					inputmap_remap_counter = -2;
 					inputmap_remap_event = i;
 					inputmap_port_remap = inputmap_port;
-					input_find (hDlg, hDlg, 1, true, false);
+					input_find (hDlg, hDlg, 1, true, false, true);
 					break;
 				}
 				i++;
 			}
 			break;
 			case IDC_INPUTMAP_DELETE:
-			if (JSEM_ISCUSTOM(inputmap_port, &workprefs)) {
+			if (JSEM_ISCUSTOM(inputmap_port, 0, &workprefs)) {
 				update_listview_inputmap (hDlg, inputmap_selected);
 				inputdevice_generate_jport_custom(&workprefs, inputmap_port);
 				InitializeListView (hDlg);
@@ -19203,7 +20091,7 @@ static INT_PTR CALLBACK InputMapDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 			case IDC_INPUTMAP_DELETEALL:
 			inputmap_remap_counter = 0;
 			inputmap_port_remap = inputmap_port;
-			inputdevice_compa_prepare_custom (&workprefs, inputmap_port, -1, true);
+			inputdevice_compa_prepare_custom (&workprefs, inputmap_port, inputmap_port_sub, -1, true);
 			inputdevice_updateconfig (NULL, &workprefs);
 			fillinputmapadd (hDlg);
 			InitializeListView (hDlg);
@@ -19221,37 +20109,42 @@ static INT_PTR CALLBACK InputMapDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPA
 	break;
 	}
 	handlerawinput (hDlg, msg, wParam, lParam);
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
-static void ports_remap (HWND hDlg, int port)
+static void ports_remap (HWND hDlg, int port, int sub)
 {
+	SAVECDS;
 	inputmap_port = port;
-	HWND dlg = CustomCreateDialog (IDD_INPUTMAP, hDlg, InputMapDlgProc);
-	if (dlg == NULL)
-		return;
-	MSG msg;
-	for (;;) {
-		DWORD ret = GetMessage (&msg, NULL, 0, 0);
-		if (ret == -1 || ret == 0)
-			break;
-		if (rawmode) {
-			if (msg.message == WM_INPUT) {
-				handlerawinput (msg.hwnd, msg.message, msg.wParam, msg.lParam);
-				continue;
-			}
-			// eat all accelerators
-			if (msg.message == WM_KEYDOWN || msg.message == WM_MOUSEMOVE || msg.message == WM_MOUSEWHEEL
-				|| msg.message == WM_MOUSEHWHEEL || msg.message == WM_LBUTTONDOWN)
-				continue;
-		}
-		// IsDialogMessage() eats WM_INPUT messages?!?!
-		if (!rawmode && IsDialogMessage (dlg, &msg))
-			continue;
-		TranslateMessage (&msg);
-		DispatchMessage (&msg);
+	if (sub < 0) {
+		sub = 0;
 	}
+	inputmap_port_sub = sub;
+	HWND dlg = CustomCreateDialog(IDD_INPUTMAP, hDlg, InputMapDlgProc, &cdstate);
+	if (dlg != NULL) {
+		MSG msg;
+		while(cdstate.active) {
+			DWORD ret = GetMessage (&msg, NULL, 0, 0);
+			if (ret == -1 || ret == 0)
+				break;
+			if (rawmode) {
+				if (msg.message == WM_INPUT) {
+					handlerawinput (msg.hwnd, msg.message, msg.wParam, msg.lParam);
+					continue;
+				}
+				// eat all accelerators
+				if (msg.message == WM_KEYDOWN || msg.message == WM_MOUSEMOVE || msg.message == WM_MOUSEWHEEL
+					|| msg.message == WM_MOUSEHWHEEL || msg.message == WM_LBUTTONDOWN)
+					continue;
+			}
+			// IsDialogMessage() eats WM_INPUT messages?!?!
+			if (!rawmode && IsDialogMessage (dlg, &msg))
+				continue;
+			TranslateMessage (&msg);
+			DispatchMessage (&msg);
+		}
+	}
+	RESTORECDS;
 }
 
 static void input_togglesetmode (void)
@@ -19339,21 +20232,21 @@ static int genericpopupmenu (HWND hwnd, TCHAR **items, int *flags, int num)
 	return item - 1;
 }
 
-static void qualifierlistview (HWND list)
+static void qualifierlistview(HWND list)
 {
 	uae_u64 flags;
 	int evt;
 	TCHAR name[256];
 	TCHAR custom[MAX_DPATH];
 
-	evt = inputdevice_get_mapping (input_selected_device, input_selected_widget,
+	evt = inputdevice_get_mapping(input_selected_device, input_selected_widget,
 		&flags, NULL, name, custom, input_selected_sub_num);
 
-	ListView_DeleteAllItems (list);
+	ListView_DeleteAllItems(list);
 
 	for (int i = 0; i < MAX_INPUT_QUALIFIERS; i++) {
 		TCHAR tmp[MAX_DPATH];
-		getqualifiername (tmp, IDEV_MAPPED_QUALIFIER1 << (i * 2));
+		getqualifiername(tmp, IDEV_MAPPED_QUALIFIER1 << (i * 2));
 
 		LV_ITEM lvi = { 0 };
 		lvi.mask     = LVIF_TEXT | LVIF_PARAM;
@@ -19361,27 +20254,30 @@ static void qualifierlistview (HWND list)
 		lvi.lParam   = 0;
 		lvi.iItem    = i;
 		lvi.iSubItem = 0;
-		ListView_InsertItem (list, &lvi);
+		ListView_InsertItem(list, &lvi);
 
-		_tcscpy (tmp, _T("-"));
+		_tcscpy(tmp, _T("-"));
+		if ((flags & (IDEV_MAPPED_QUALIFIER1 << (i * 2))) && (flags & (IDEV_MAPPED_QUALIFIER1 << (i * 2 + 1))))
+			_tcscpy(tmp, _T("X"));
 		if (flags & (IDEV_MAPPED_QUALIFIER1 << (i * 2)))
-			_tcscpy (tmp, _T("*"));
+			_tcscpy(tmp, _T("*"));
 		else if (flags & (IDEV_MAPPED_QUALIFIER1 << (i * 2 + 1)))
-			_tcscpy (tmp, _T("R"));
+			_tcscpy(tmp, _T("R"));
 
-		ListView_SetItemText (list, i, 1, tmp);
-
+		ListView_SetItemText(list, i, 1, tmp);
 	}
 }
 
 static INT_PTR CALLBACK QualifierProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR v = commonproc(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return v;
+	}
 
 	static int recursive = 0;
 	HWND list = GetDlgItem (hDlg, IDC_LISTDIALOG_LIST);
-
 
 	switch (msg)
 	{
@@ -19473,16 +20369,17 @@ static INT_PTR CALLBACK QualifierProc (HWND hDlg, UINT msg, WPARAM wParam, LPARA
 				break;
 			}
 		case IDOK:
-			EndDialog (hDlg, 1);
-			break;
+			CustomDialogClose(hDlg, -1);
+			recursive = 0;
+			return TRUE;
 		case IDCANCEL:
-			EndDialog (hDlg, 0);
-			break;
+			CustomDialogClose(hDlg, 0);
+			recursive = 0;
+			return TRUE;
 		}
 		recursive--;
 		break;
 	}
-	commonproc(hDlg, msg, wParam, lParam);
 	return FALSE;
 }
 
@@ -19500,7 +20397,7 @@ static void input_qualifiers (HWND hDlg)
 	if (evt <= 0)
 		name[0] = 0;
 	
-	CustomDialogBox (IDD_LIST, hDlg, QualifierProc);
+	CustomCreateDialogBox(IDD_LIST, hDlg, QualifierProc);
 #if 0
 	int item = genericpopupmenu (hDlg, names, mflags, MAX_INPUT_QUALIFIERS * 2);
 	if (item >= 0)
@@ -19573,8 +20470,11 @@ static INT_PTR CALLBACK InputDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 	int items = 0, entry = 0;
 	static int recursive;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -19595,7 +20495,7 @@ static INT_PTR CALLBACK InputDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 		recursive--;
 		return TRUE;
 	case WM_DESTROY:
-		input_find (hDlg, guiDlg, 0, false, false);
+		input_find(hDlg, guiDlg, 0, false, false, false);
 		break;
 	case WM_COMMAND:
 		if (recursive)
@@ -19605,10 +20505,10 @@ static INT_PTR CALLBACK InputDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 		{
 		case IDC_INPUTREMAP:
 			input_selected_event = -1;
-			input_find (hDlg, guiDlg, 0, true, false);
+			input_find(hDlg, guiDlg, 0, true, false, false);
 			break;
 		case IDC_INPUTTEST:
-			input_find (hDlg, guiDlg, 1, true, false);
+			input_find(hDlg, guiDlg, 1, true, false, false);
 			break;
 		case IDC_INPUTCOPY:
 			input_copy (hDlg);
@@ -19618,6 +20518,25 @@ static INT_PTR CALLBACK InputDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM
 			break;
 		case IDC_INPUTDEVICEDISABLE:
 			inputdevice_set_device_status (input_selected_device, ischecked (hDlg, IDC_INPUTDEVICEDISABLE));
+			break;
+		case IDC_KEYBOARD_ENDHACK:
+			{
+				key_swap_end_pgup = IsDlgButtonChecked(hDlg, IDC_KEYBOARD_ENDHACK);
+				regsetint(NULL, _T("KeyEndPageUp"), key_swap_end_pgup);
+				values_to_inputdlg(hDlg);
+			}
+			break;
+		case IDC_KEYBOARD_SWAPHACK:
+			{
+				int v = IsDlgButtonChecked(hDlg, IDC_KEYBOARD_SWAPHACK);
+				key_swap_hack = v == BST_INDETERMINATE ? 2 : v > 0;
+				key_swap_hack++;
+				if (key_swap_hack > 2) {
+					key_swap_hack = 0;
+				}
+				regsetint(NULL, _T("KeySwapBackslashF11"), key_swap_hack);
+				values_to_inputdlg(hDlg);
+			}
 			break;
 		default:
 			switch (LOWORD (wParam))
@@ -19721,34 +20640,16 @@ static void enable_for_hw3ddlg (HWND hDlg)
 	int scalemode = workprefs.gf[filter_nativertg].gfx_filter_autoscale;
 	int vv = FALSE, vv2 = FALSE, vv3 = FALSE, vv4 = FALSE;
 	int as = FALSE;
-	struct uae_filter *uf;
-	int i, isfilter;
+	bool rtg = filter_nativertg == GF_RTG;
 
-	isfilter = 0;
-	uf = &uaefilters[0];
-	i = 0;
-	while (uaefilters[i].name) {
-		if (workprefs.gf[filter_nativertg].gfx_filter == uaefilters[i].type) {
-			uf = &uaefilters[i];
-			isfilter = 1;
-			break;
-		}
-		i++;
-	}
-	if (v && uf->intmul) {
-		vv = TRUE;
-	}
-	if (v && uf->yuv) {
-		vv2 = TRUE;
-	}
 	v = vv = vv2 = vv3 = vv4 = TRUE;
-	if (filter_nativertg == 1) {
+	if (rtg) {
 		vv4 = FALSE;
 	}
 	if (scalemode == AUTOSCALE_STATIC_AUTO || scalemode == AUTOSCALE_STATIC_NOMINAL || scalemode == AUTOSCALE_STATIC_MAX)
 		as = TRUE;
 
-	if (filter_nativertg == 2) {
+	if (filter_nativertg == GF_INTERLACE) {
 		ew(hDlg, IDC_FILTERENABLE, TRUE);
 		setchecked(hDlg, IDC_FILTERENABLE, gf->enable);
 	} else {
@@ -19769,18 +20670,34 @@ static void enable_for_hw3ddlg (HWND hDlg)
 	ew(hDlg, IDC_FILTERFILTERH, TRUE);
 	ew(hDlg, IDC_FILTERFILTERV, TRUE);
 	ew(hDlg, IDC_FILTERSTACK, workprefs.gfx_api);
-	ew(hDlg, IDC_FILTERKEEPASPECT, v && scalemode != AUTOSCALE_STATIC_AUTO);
-	ew(hDlg, IDC_FILTERASPECT, v && scalemode != AUTOSCALE_STATIC_AUTO);
-	ew(hDlg, IDC_FILTERASPECT2, v && workprefs.gf[filter_nativertg].gfx_filter_keep_aspect && scalemode != AUTOSCALE_STATIC_AUTO);
+	ew(hDlg, IDC_FILTERKEEPASPECT, v && scalemode != AUTOSCALE_STATIC_AUTO && !workprefs.gfx_ntscpixels);
+	ew(hDlg, IDC_FILTERASPECT, v && scalemode != AUTOSCALE_STATIC_AUTO && !workprefs.gfx_ntscpixels);
+	ew(hDlg, IDC_FILTERASPECT2, v && workprefs.gf[filter_nativertg].gfx_filter_aspect_type && scalemode != AUTOSCALE_STATIC_AUTO && !workprefs.gfx_ntscpixels);
 	ew(hDlg, IDC_FILTERKEEPAUTOSCALEASPECT, scalemode == AUTOSCALE_NORMAL || scalemode == AUTOSCALE_INTEGER_AUTOSCALE);
 	ew(hDlg, IDC_FILTEROVERLAY, workprefs.gfx_api);
 	ew(hDlg, IDC_FILTEROVERLAYTYPE, workprefs.gfx_api);
+
+	switch (workprefs.gf[filter_nativertg].gfx_filter_autoscale)
+	{
+		case AUTOSCALE_NORMAL:
+		case AUTOSCALE_STATIC_AUTO:
+		case AUTOSCALE_STATIC_NOMINAL:
+		case AUTOSCALE_STATIC_MAX:
+		case AUTOSCALE_INTEGER_AUTOSCALE:
+		case AUTOSCALE_MANUAL:
+		ew(hDlg, IDC_FILTERBLANKING, !rtg);
+		break;
+		default:
+		ew(hDlg, IDC_FILTERBLANKING, FALSE);
+		break;
+	}
 
 	ew(hDlg, IDC_FILTERPRESETSAVE, filterpreset_builtin < 0);
 	ew(hDlg, IDC_FILTERPRESETLOAD, filterpreset_selected > 0);
 	ew(hDlg, IDC_FILTERPRESETDELETE, filterpreset_selected > 0 && filterpreset_builtin < 0);
 
-	ew(hDlg, IDC_FILTERINTEGER, scalemode == AUTOSCALE_INTEGER || scalemode == AUTOSCALE_INTEGER_AUTOSCALE);
+	ew(hDlg, IDC_FILTERINTEGER, (!rtg && (scalemode == AUTOSCALE_INTEGER || scalemode == AUTOSCALE_INTEGER_AUTOSCALE)) ||
+		(rtg && scalemode == RTG_MODE_INTEGER_SCALE));
 }
 
 static const TCHAR *filtermultnames[] = {
@@ -19859,9 +20776,10 @@ static const int filtertypes[] = {
 	0,
 	0,
 	0, 0, 0, 0,
+	0, 0,
 	-1
 };	
-static void *filtervars[] = {
+static void *filtervars_wp[] = {
 	&workprefs.gf[0].gfx_filter, &workprefs.gf[0].gfx_filter_filtermodeh,
 	&workprefs.gf[0].gfx_filter_vert_zoom, &workprefs.gf[0].gfx_filter_horiz_zoom,
 	&workprefs.gf[0].gfx_filter_vert_zoom_mult, &workprefs.gf[0].gfx_filter_horiz_zoom_mult,
@@ -19871,14 +20789,16 @@ static void *filtervars[] = {
 	&workprefs.gfx_xcenter, &workprefs.gfx_ycenter,
 	&workprefs.gf[0].gfx_filter_luminance, &workprefs.gf[0].gfx_filter_contrast, &workprefs.gf[0].gfx_filter_saturation,
 	&workprefs.gf[0].gfx_filter_gamma, &workprefs.gf[0].gfx_filter_blur, &workprefs.gf[0].gfx_filter_noise,
-	&workprefs.gf[0].gfx_filter_keep_aspect, &workprefs.gf[0].gfx_filter_aspect,
+	&workprefs.gf[0].gfx_filter_aspect_type, &workprefs.gf[0].gfx_filter_aspect,
 	&workprefs.gf[0].gfx_filter_autoscale, &workprefs.gf[0].gfx_filter_bilinear,
 	&workprefs.gf[0].gfx_filter_keep_autoscale_aspect,
 	&workprefs.gf[0].gfx_filter_integerscalelimit,
 	&workprefs.gf[0].gfx_filter_left_border, &workprefs.gf[0].gfx_filter_right_border, &workprefs.gf[0].gfx_filter_top_border, &workprefs.gf[0].gfx_filter_bottom_border,
+	&workprefs.gf[0].gfx_filter_scanlineoffset,
+	&workprefs.gf[0].gfx_filter_rotation,
 	NULL
 };
-static void *filtervars2[] = {
+static void *filtervars_cp[] = {
 	NULL, &currprefs.gf[0].gfx_filter_filtermodeh,
 	&currprefs.gf[0].gfx_filter_vert_zoom, &currprefs.gf[0].gfx_filter_horiz_zoom,
 	&currprefs.gf[0].gfx_filter_vert_zoom_mult, &currprefs.gf[0].gfx_filter_horiz_zoom_mult,
@@ -19888,22 +20808,24 @@ static void *filtervars2[] = {
 	&currprefs.gfx_xcenter, &currprefs.gfx_ycenter,
 	&currprefs.gf[0].gfx_filter_luminance, &currprefs.gf[0].gfx_filter_contrast, &currprefs.gf[0].gfx_filter_saturation,
 	&currprefs.gf[0].gfx_filter_gamma, &currprefs.gf[0].gfx_filter_blur, &currprefs.gf[0].gfx_filter_noise,
-	&currprefs.gf[0].gfx_filter_keep_aspect, &currprefs.gf[0].gfx_filter_aspect,
+	&currprefs.gf[0].gfx_filter_aspect_type, &currprefs.gf[0].gfx_filter_aspect,
 	&currprefs.gf[0].gfx_filter_autoscale, &currprefs.gf[0].gfx_filter_bilinear,
 	&currprefs.gf[0].gfx_filter_keep_autoscale_aspect,
 	&currprefs.gf[0].gfx_filter_integerscalelimit,
 	&currprefs.gf[0].gfx_filter_left_border, &currprefs.gf[0].gfx_filter_right_border, &currprefs.gf[0].gfx_filter_top_border, &currprefs.gf[0].gfx_filter_bottom_border,
+	&currprefs.gf[0].gfx_filter_scanlineoffset,
+	&currprefs.gf[0].gfx_filter_rotation,
 	NULL
 };
 
 struct filterpreset {
 	const TCHAR *name;
-	int conf[27];
+	int conf[29];
 };
 static const struct filterpreset filterpresets[] =
 {
-	{ _T("D3D Autoscale"),		UAE_FILTER_NULL,	0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 1, 1, 0, 0, 0,  0, 0, 0, 0,   0,  0, 0, -1, 4, 0, 0 },
-	{ _T("D3D Full Scaling"),	UAE_FILTER_NULL,	0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 1, 1, 0, 0, 0,  0, 0, 0, 0,   0,  0, 0, -1, 0, 0, 0 },
+	{ _T("D3D Autoscale"),		0,	0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 1, 1, 0, 0, 0,  0, 0, 0, 0,   0,  0, 0, -1, 4, 0, 0, 0, 0 },
+	{ _T("D3D Full Scaling"),	0,	0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 1, 1, 0, 0, 0,  0, 0, 0, 0,   0,  0, 0, -1, 0, 0, 0, 0, 0 },
 	{ NULL }
 };
 
@@ -19956,9 +20878,8 @@ static void setfiltermult (HWND hDlg)
 
 static void values_to_hw3ddlg (HWND hDlg, bool initdialog)
 {
-	TCHAR txt[100], tmp[100];
+	TCHAR txt[200], tmp[200];
 	int i, j, fltnum;
-	struct uae_filter *uf;
 	int fxidx, fxcnt;
 	UAEREG *fkey;
 
@@ -19967,11 +20888,13 @@ static void values_to_hw3ddlg (HWND hDlg, bool initdialog)
 		(workprefs.gf[filter_nativertg].gfx_filter_aspect < 0) ? 1 :
 		getaspectratioindex (workprefs.gf[filter_nativertg].gfx_filter_aspect) + 2, 0);
 
-	CheckDlgButton (hDlg, IDC_FILTERKEEPASPECT, workprefs.gf[filter_nativertg].gfx_filter_keep_aspect);
-	CheckDlgButton (hDlg, IDC_FILTERKEEPAUTOSCALEASPECT, workprefs.gf[filter_nativertg].gfx_filter_keep_autoscale_aspect != 0);
+	CheckDlgButton(hDlg, IDC_FILTERKEEPASPECT, workprefs.gf[filter_nativertg].gfx_filter_aspect_type);
+	CheckDlgButton(hDlg, IDC_FILTERKEEPAUTOSCALEASPECT, workprefs.gf[filter_nativertg].gfx_filter_keep_autoscale_aspect != 0);
+	CheckDlgButton(hDlg, IDC_SCALENTSC, workprefs.gfx_ntscpixels);
+	CheckDlgButton(hDlg, IDC_SCALENTSCPAL, workprefs.gfx_ntscpixelspal);
 
 	xSendDlgItemMessage (hDlg, IDC_FILTERASPECT2, CB_SETCURSEL,
-		workprefs.gf[filter_nativertg].gfx_filter_keep_aspect, 0);
+		workprefs.gf[filter_nativertg].gfx_filter_aspect_type, 0);
 
 	xSendDlgItemMessage (hDlg, IDC_FILTERINTEGER, CB_RESETCONTENT, 0, 0L);
 	xSendDlgItemMessage (hDlg, IDC_FILTERINTEGER, CB_ADDSTRING, 0, (LPARAM)_T("1/1"));
@@ -20038,14 +20961,14 @@ static void values_to_hw3ddlg (HWND hDlg, bool initdialog)
 	int yrange1, yrange2;
 	
 	if (workprefs.gf[filter_nativertg].gfx_filter_autoscale == AUTOSCALE_MANUAL) {
-		xrange1 = -1;
-		xrange2 = 1800;
+		xrange1 = MANUAL_SCALE_MIN_RANGE - 1;
+		xrange2 = MANUAL_SCALE_MAX_RANGE;
 		yrange1 = xrange1;
 		yrange2 = xrange2;
 	} else if (workprefs.gf[filter_nativertg].gfx_filter_autoscale == AUTOSCALE_OVERSCAN_BLANK) {
-		xrange1 = 0;
-		xrange2 = 1800;
-		yrange1 = 0;
+		xrange1 = -1;
+		xrange2 = MANUAL_SCALE_MAX_RANGE - 1;
+		yrange1 = -1;
 		yrange2 = 700;
 	} else if (workprefs.gf[filter_nativertg].gfx_filter_autoscale == AUTOSCALE_INTEGER ||
 			   workprefs.gf[filter_nativertg].gfx_filter_autoscale == AUTOSCALE_INTEGER_AUTOSCALE) {
@@ -20054,8 +20977,8 @@ static void values_to_hw3ddlg (HWND hDlg, bool initdialog)
 		yrange1 = xrange1;
 		yrange2 = xrange2;
 	} else {
-		xrange1 = -9999;
-		xrange2 = 9999;
+		xrange1 = -MANUAL_FILTER_MAX_RANGE;
+		xrange2 = MANUAL_FILTER_MAX_RANGE;
 		yrange1 = xrange1;
 		yrange2 = xrange2;
 	}
@@ -20080,52 +21003,47 @@ static void values_to_hw3ddlg (HWND hDlg, bool initdialog)
 	xSendDlgItemMessage (hDlg, IDC_FILTER_NATIVERTG, CB_SETCURSEL, v, 0);
 
 	xSendDlgItemMessage (hDlg, IDC_FILTERMODE, CB_RESETCONTENT, 0, 0L);
-	WIN32GUI_LoadUIString (IDS_NONE, tmp, MAX_DPATH);
-	xSendDlgItemMessage (hDlg, IDC_FILTERMODE, CB_ADDSTRING, 0, (LPARAM)tmp);
-	uf = NULL;
+	WIN32GUI_LoadUIString (IDS_NONE, tmp, sizeof(tmp) / sizeof(TCHAR));
+
 	fltnum = 0;
-	i = 0; j = 1;
-	while (uaefilters[i].name) {
-		if (filter_nativertg >= 2 && uaefilters[i].type > 1) {
-			i++;
-			continue;
-		}
-		xSendDlgItemMessage (hDlg, IDC_FILTERMODE, CB_ADDSTRING, 0, (LPARAM)uaefilters[i].name);
-		if (uaefilters[i].type == workprefs.gf[filter_nativertg].gfx_filter) {
-			uf = &uaefilters[i];
-			fltnum = j;
-		}
-		j++;
-		i++;
-	}
+	xSendDlgItemMessage(hDlg, IDC_FILTERMODE, CB_ADDSTRING, 0, (LPARAM)tmp);
+	j = 1;
 	if (workprefs.gfx_api && D3D_canshaders ()) {
 		bool gotit = false;
 		HANDLE h;
-		WIN32_FIND_DATA wfd;
 		TCHAR tmp[MAX_DPATH];
-		get_plugin_path (tmp, sizeof tmp / sizeof (TCHAR), _T("filtershaders\\direct3d"));
-		_tcscat (tmp, _T("*.fx"));
-		h = FindFirstFile (tmp, &wfd);
-		while (h != INVALID_HANDLE_VALUE) {
-			if (wfd.cFileName[0] != '_') {
-				TCHAR tmp2[MAX_DPATH];
-				_stprintf (tmp2, _T("D3D: %s"), wfd.cFileName);
-				tmp2[_tcslen (tmp2) - 3] = 0;
-				xSendDlgItemMessage (hDlg, IDC_FILTERMODE, CB_ADDSTRING, 0, (LPARAM)tmp2);
-				if (workprefs.gfx_api && !_tcscmp (workprefs.gf[filter_nativertg].gfx_filtershader[filterstackpos], wfd.cFileName)) {
-					fltnum = j;
-					gotit = true;
+		for (int fx = 0; fx < 2; fx++) {
+			get_plugin_path (tmp, sizeof tmp / sizeof (TCHAR), _T("filtershaders\\direct3d"));
+			if (fx) {
+				_tcscat (tmp, _T("*.fx"));
+			} else {
+				_tcscat(tmp, _T("*.hlsl"));
+			}
+			WIN32_FIND_DATA wfd;
+			h = FindFirstFile (tmp, &wfd);
+			while (h != INVALID_HANDLE_VALUE) {
+				if (wfd.cFileName[0] != '_') {
+					TCHAR tmp2[MAX_DPATH];
+					_stprintf (tmp2, _T("D3D: %s"), wfd.cFileName);
+#if 0
+					if (!fx) {
+						tmp2[_tcslen(tmp2) - 5] = 0;
+					} else {
+						tmp2[_tcslen(tmp2) - 3] = 0;
+					}
+#endif
+					xSendDlgItemMessage (hDlg, IDC_FILTERMODE, CB_ADDSTRING, 0, (LPARAM)tmp2);
+					if (workprefs.gfx_api && !_tcscmp (workprefs.gf[filter_nativertg].gfx_filtershader[filterstackpos], wfd.cFileName)) {
+						fltnum = j;
+						gotit = true;
+					}
+					j++;
 				}
-				j++;
+				if (!FindNextFile (h, &wfd)) {
+					FindClose (h);
+					h = INVALID_HANDLE_VALUE;
+				}
 			}
-			if (!FindNextFile (h, &wfd)) {
-				FindClose (h);
-				h = INVALID_HANDLE_VALUE;
-			}
-		}
-		for (int i = 1; i < 2 * MAX_FILTERSHADERS; i++) {
-			if (workprefs.gf[filter_nativertg].gfx_filtershader[i][0] && !gotit)
-				fltnum = UAE_FILTER_NULL;
 		}
 	}
 	if (workprefs.gfx_api) {
@@ -20201,10 +21119,6 @@ static void values_to_hw3ddlg (HWND hDlg, bool initdialog)
 			xSendDlgItemMessage(hDlg, IDC_FILTERFILTERV, CB_ADDSTRING, 0, (LPARAM)tmp);
 			filtermodenum++;
 		}
-	}
-	if (uf && uf->yuv) {
-		filter_extra[fxidx++] = filter_pal_extra;
-		filter_extra[fxidx] = NULL;
 	}
 	xSendDlgItemMessage (hDlg, IDC_FILTERXL, TBM_SETRANGE, TRUE, MAKELONG (   0, +1000));
 	xSendDlgItemMessage (hDlg, IDC_FILTERXL, TBM_SETPAGESIZE, 0, 1);
@@ -20316,6 +21230,11 @@ static void values_to_hw3ddlg (HWND hDlg, bool initdialog)
 	SetDlgItemInt (hDlg, IDC_FILTERVZV, (int)vz, TRUE);
 	SetDlgItemInt (hDlg, IDC_FILTERHOV, (int)ho, TRUE);
 	SetDlgItemInt (hDlg, IDC_FILTERVOV, (int)vo, TRUE);
+
+	if (filter_nativertg == GF_RTG) {
+		workprefs.gf[filter_nativertg].gfx_filter_blanking = 1;
+	}
+	CheckDlgButton(hDlg, IDC_FILTERBLANKING, workprefs.gf[filter_nativertg].gfx_filter_blanking);
 }
 
 static void values_from_hw3ddlg (HWND hDlg)
@@ -20359,7 +21278,7 @@ static void filter_preset (HWND hDlg, WPARAM wParam)
 			ok = 1;
 	} else {
 		TCHAR *p = tmp2;
-		for (i = 0; filtervars[i]; i++) {
+		for (i = 0; filtervars_wp[i]; i++) {
 			if (i > 0) {
 				_tcscat (p, _T(","));
 				p++;
@@ -20372,15 +21291,15 @@ static void filter_preset (HWND hDlg, WPARAM wParam)
 
 	if (wParam == IDC_FILTERPRESETSAVE && userfilter && fkey) {
 		TCHAR *p = tmp2;
-		for (i = 0; filtervars[i]; i++) {
+		for (i = 0; filtervars_wp[i]; i++) {
 			if (i > 0) {
 				_tcscat (p, _T(","));
 				p++;
 			}
 			if (filtertypes[i])
-				_stprintf (p, _T("%f"), *((float*)filtervars[i]));
+				_stprintf (p, _T("%f"), *((float*)filtervars_wp[i]));
 			else
-				_stprintf (p, _T("%d"), *((int*)filtervars[i]));
+				_stprintf (p, _T("%d"), *((int*)filtervars_wp[i]));
 			p += _tcslen (p);
 		}
 		if (ok == 0) {
@@ -20404,16 +21323,16 @@ static void filter_preset (HWND hDlg, WPARAM wParam)
 			_tcscat (s, _T(","));
 			t = _tcschr (s, ',');
 			*t++ = 0;
-			for (i = 0; filtervars[i]; i++) {
+			for (i = 0; filtervars_wp[i]; i++) {
 				if (filtertypes[i])
-					*((float*)filtervars[i]) = (float)_tstof (s);
+					*((float*)filtervars_wp[i]) = (float)_tstof (s);
 				else
-					*((int*)filtervars[i]) = _tstol (s);
-				if (filtervars2[i]) {
+					*((int*)filtervars_wp[i]) = _tstol (s);
+				if (filtervars_cp[i]) {
 					if (filtertypes[i])
-						*((float*)filtervars2[i]) = *((float*)filtervars[i]);
+						*((float*)filtervars_cp[i]) = *((float*)filtervars_wp[i]);
 					else
-						*((int*)filtervars2[i]) = *((int*)filtervars[i]);
+						*((int*)filtervars_cp[i]) = *((int*)filtervars_wp[i]);
 				}
 				s = t;
 				t = _tcschr (s, ',');
@@ -20421,6 +21340,7 @@ static void filter_preset (HWND hDlg, WPARAM wParam)
 					break;
 				*t++ = 0;
 			}
+			set_config_changed(4);
 		}
 	}
 end:
@@ -20454,13 +21374,8 @@ static void filter_handle (HWND hDlg)
 		if (item2 != CB_ERR)
 			workprefs.gf[filter_nativertg].gfx_filter_filtermodev = (int)item2;
 		if (item > 0) {
-			if (item > UAE_FILTER_LAST) {
-				_stprintf (workprefs.gf[filter_nativertg].gfx_filtershader[filterstackpos], _T("%s.fx"), tmp + 5);
-				cfgfile_get_shader_config(&workprefs, full_property_sheet ? 0 : filter_nativertg);
-			} else {
-				item--;
-				workprefs.gf[filter_nativertg].gfx_filter = uaefilters[item].type;
-			}
+			_stprintf (workprefs.gf[filter_nativertg].gfx_filtershader[filterstackpos], _T("%s"), tmp + 5);
+			cfgfile_get_shader_config(&workprefs, full_property_sheet ? 0 : filter_nativertg);
 			if (of != workprefs.gf[filter_nativertg].gfx_filter ||
 				offh != workprefs.gf[filter_nativertg].gfx_filter_filtermodeh ||
 				offv != workprefs.gf[filter_nativertg].gfx_filter_filtermodev) {
@@ -20470,7 +21385,7 @@ static void filter_handle (HWND hDlg)
 		}
 		for (int i = 1; i < MAX_FILTERSHADERS; i++) {
 			if (workprefs.gf[filter_nativertg].gfx_filtershader[i][0])
-				workprefs.gf[filter_nativertg].gfx_filter = UAE_FILTER_NULL;
+				workprefs.gf[filter_nativertg].gfx_filter = 0;
 		}
 	}
 
@@ -20502,8 +21417,11 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 	static int filteroverlaypos = -1;
 	static bool firstinit;
 	
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -20540,11 +21458,13 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 		xSendDlgItemMessage (hDlg, IDC_FILTERASPECT, CB_ADDSTRING, 0, (LPARAM)tmp);
 		addaspectratios (hDlg, IDC_FILTERASPECT);
 
-		xSendDlgItemMessage (hDlg, IDC_FILTERASPECT2, CB_RESETCONTENT, 0, 0);
-		WIN32GUI_LoadUIString (IDS_DISABLED, tmp, sizeof tmp / sizeof (TCHAR));
-		xSendDlgItemMessage (hDlg, IDC_FILTERASPECT2, CB_ADDSTRING, 0, (LPARAM)tmp);
-		xSendDlgItemMessage (hDlg, IDC_FILTERASPECT2, CB_ADDSTRING, 0, (LPARAM)_T("VGA"));
-		xSendDlgItemMessage (hDlg, IDC_FILTERASPECT2, CB_ADDSTRING, 0, (LPARAM)_T("TV"));
+		xSendDlgItemMessage(hDlg, IDC_FILTERASPECT2, CB_RESETCONTENT, 0, 0);
+		WIN32GUI_LoadUIString(IDS_DISABLED, tmp, sizeof tmp / sizeof (TCHAR));
+		xSendDlgItemMessage(hDlg, IDC_FILTERASPECT2, CB_ADDSTRING, 0, (LPARAM)tmp);
+		xSendDlgItemMessage(hDlg, IDC_FILTERASPECT2, CB_ADDSTRING, 0, (LPARAM)_T("VGA"));
+		xSendDlgItemMessage(hDlg, IDC_FILTERASPECT2, CB_ADDSTRING, 0, (LPARAM)_T("TV (Auto)"));
+		xSendDlgItemMessage(hDlg, IDC_FILTERASPECT2, CB_ADDSTRING, 0, (LPARAM)_T("TV (PAL)"));
+		xSendDlgItemMessage(hDlg, IDC_FILTERASPECT2, CB_ADDSTRING, 0, (LPARAM)_T("TV (NTSC)"));
 
 		xSendDlgItemMessage (hDlg, IDC_FILTER_NATIVERTG, CB_RESETCONTENT, 0, 0L);
 		WIN32GUI_LoadUIString (IDS_SCREEN_NATIVE, tmp, sizeof tmp / sizeof (TCHAR));
@@ -20592,7 +21512,7 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 		if(recursive > 0)
 			break;
 		recursive++;
-		switch (wParam)
+		switch (LOWORD(wParam))
 		{
 		case IDC_FILTERDEFAULT:
 		{
@@ -20608,10 +21528,10 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 			fd->gfx_filter_top_border = fdw->gfx_filter_top_border = -1;
 			fd->gfx_filter_right_border = fdw->gfx_filter_right_border = 0;
 			fd->gfx_filter_bottom_border = fdw->gfx_filter_bottom_border = 0;
-			currprefs.gfx_xcenter_pos = -1;
-			workprefs.gfx_xcenter_pos = -1;
-			currprefs.gfx_ycenter_pos = -1;
-			workprefs.gfx_ycenter_pos = -1;
+			currprefs.gfx_xcenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
+			workprefs.gfx_xcenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
+			currprefs.gfx_ycenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
+			workprefs.gfx_ycenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
 			currprefs.gfx_xcenter_size = -1;
 			workprefs.gfx_xcenter_size = -1;
 			currprefs.gfx_ycenter_size = -1;
@@ -20623,16 +21543,26 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 		case IDC_FILTERPRESETLOAD:
 		case IDC_FILTERPRESETSAVE:
 		case IDC_FILTERPRESETDELETE:
-			recursive--;
 			filter_preset (hDlg, wParam);
-			recursive++;
 			break;
+		case IDC_SCALENTSC:
+		currprefs.gfx_ntscpixels = workprefs.gfx_ntscpixels = ischecked(hDlg, IDC_SCALENTSC);
+		enable_for_hw3ddlg(hDlg);
+		values_to_hw3ddlg(hDlg, false);
+		updatedisplayarea(-1);
+		break;
+		case IDC_SCALENTSCPAL:
+		workprefs.gfx_ntscpixelspal = ischecked(hDlg, IDC_SCALENTSCPAL);
+		enable_for_hw3ddlg(hDlg);
+		values_to_hw3ddlg(hDlg, false);
+		updatedisplayarea(-1);
+		break;
 		case IDC_FILTERKEEPASPECT:
 			{
 				if (ischecked (hDlg, IDC_FILTERKEEPASPECT))
-					currprefs.gf[filter_nativertg].gfx_filter_keep_aspect = workprefs.gf[filter_nativertg].gfx_filter_keep_aspect = 1;
+					currprefs.gf[filter_nativertg].gfx_filter_aspect_type = workprefs.gf[filter_nativertg].gfx_filter_aspect_type = 1;
 				else
-					currprefs.gf[filter_nativertg].gfx_filter_keep_aspect = workprefs.gf[filter_nativertg].gfx_filter_keep_aspect = 0;
+					currprefs.gf[filter_nativertg].gfx_filter_aspect_type = workprefs.gf[filter_nativertg].gfx_filter_aspect_type = 0;
 				enable_for_hw3ddlg (hDlg);
 				values_to_hw3ddlg (hDlg, false);
 				updatedisplayarea(-1);
@@ -20651,8 +21581,107 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 				workprefs.gf[filter_nativertg].enable = ischecked(hDlg, IDC_FILTERENABLE);
 			}
 			break;
+		case IDC_FILTERBLANKING:
+			workprefs.gf[filter_nativertg].gfx_filter_blanking = ischecked(hDlg, IDC_FILTERBLANKING);
+		break;
+
+		case IDC_FILTERHZV:
+		case IDC_FILTERVZV:
+		case IDC_FILTERHOV:
+		case IDC_FILTERVOV:
+		{
+			HWND hz = GetDlgItem(hDlg, IDC_FILTERHZV);
+			HWND vz = GetDlgItem(hDlg, IDC_FILTERVZV);
+			HWND ho = GetDlgItem(hDlg, IDC_FILTERHOV);
+			HWND vo = GetDlgItem(hDlg, IDC_FILTERVOV);
+			HWND h = (HWND)lParam;
+			struct gfx_filterdata *fdwp = &workprefs.gf[filter_nativertg];
+			struct gfx_filterdata *fd = &currprefs.gf[filter_nativertg];
+			int val;
+
+			if (fdwp->gfx_filter_autoscale == AUTOSCALE_INTEGER || fdwp->gfx_filter_autoscale == AUTOSCALE_INTEGER_AUTOSCALE) {
+				if (h == hz) {
+					if (getdlgnumber(hz, &val, -99, 99)) {
+						fd->gfx_filter_horiz_zoom = (float)val;
+						xSendDlgItemMessage(hDlg, IDC_FILTERHZ, TBM_SETPOS, TRUE, val);
+						if (fdwp->gfx_filter_aspect_type) {
+							fd->gfx_filter_vert_zoom = currprefs.gf[filter_nativertg].gfx_filter_horiz_zoom;
+							xSendDlgItemMessage(hDlg, IDC_FILTERVZ, TBM_SETPOS, TRUE, (int)fdwp->gfx_filter_vert_zoom);
+						}
+					}
+				} else if (h == vz) {
+					if (getdlgnumber(vz, &val, -99, 99)) {
+						fd->gfx_filter_vert_zoom = (float)val;
+						xSendDlgItemMessage(hDlg, IDC_FILTERVZ, TBM_SETPOS, TRUE, val);
+						if (fdwp->gfx_filter_aspect_type) {
+							fd->gfx_filter_horiz_zoom = currprefs.gf[filter_nativertg].gfx_filter_vert_zoom;
+							xSendDlgItemMessage(hDlg, IDC_FILTERHZ, TBM_SETPOS, TRUE, (int)fdwp->gfx_filter_horiz_zoom);
+						}
+					}
+				}
+				fdwp->gfx_filter_horiz_zoom = fd->gfx_filter_horiz_zoom;
+				fdwp->gfx_filter_vert_zoom = fd->gfx_filter_vert_zoom;
+				if (h == ho && getdlgnumber(ho, &val, -99, 99)) {
+					fdwp->gfx_filter_horiz_offset = (float)val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERHO, TBM_SETPOS, TRUE, val);
+				}
+				if (h == vo && getdlgnumber(vo, &val, -99, 99)) {
+					fdwp->gfx_filter_vert_offset = (float)val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERVO, TBM_SETPOS, TRUE, val);
+				}
+				fd->gfx_filter_horiz_offset = fdwp->gfx_filter_horiz_offset;
+				fd->gfx_filter_vert_offset = fdwp->gfx_filter_vert_offset;
+			} else if (fdwp->gfx_filter_autoscale == AUTOSCALE_OVERSCAN_BLANK) {
+				if (h == hz && getdlgnumber(hz, &val, -1, MANUAL_SCALE_MAX_RANGE - 1)) {
+					fd->gfx_filter_left_border = fdwp->gfx_filter_left_border = val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERHZ, TBM_SETPOS, TRUE, val);
+				}
+				if (h == vz && getdlgnumber(vz, &val, 0, MANUAL_SCALE_MAX_RANGE - 1)) {
+					fd->gfx_filter_right_border = fdwp->gfx_filter_right_border = val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERVZ, TBM_SETPOS, TRUE, val);
+				}
+				if (h == ho && getdlgnumber(ho, &val, -1, 700)) {
+					fd->gfx_filter_top_border = fdwp->gfx_filter_top_border = val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERHO, TBM_SETPOS, TRUE, val);
+				}
+				if (h == vo && getdlgnumber(vo, &val, 0, 700)) {
+					fd->gfx_filter_bottom_border = fdwp->gfx_filter_bottom_border = val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERVO, TBM_SETPOS, TRUE, val);
+				}
+			} else {
+				int maxh = MANUAL_FILTER_MAX_RANGE;
+				int minh = -MANUAL_FILTER_MAX_RANGE;
+				if (fdwp->gfx_filter_autoscale == AUTOSCALE_MANUAL) {
+					maxh = MANUAL_SCALE_MAX_RANGE;
+					minh = -MANUAL_SCALE_MAX_RANGE;
+				}
+				if (h == hz && getdlgnumber(hz, &val, minh, maxh)) {
+					currprefs.gfx_xcenter_size = workprefs.gfx_xcenter_size = val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERHZ, TBM_SETPOS, TRUE, val);
+				}
+				if (h == vz && getdlgnumber(vz, &val, minh, maxh)) {
+					currprefs.gfx_xcenter_size = workprefs.gfx_xcenter_size = val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERVZ, TBM_SETPOS, TRUE, val);
+				}
+				if (h == ho && getdlgnumber(ho, &val, minh, maxh)) {
+					currprefs.gfx_xcenter_size = workprefs.gfx_xcenter_size = val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERHO, TBM_SETPOS, TRUE, val);
+				}
+				if (h == vo && getdlgnumber(vo, &val, minh, maxh)) {
+					currprefs.gfx_xcenter_size = workprefs.gfx_xcenter_size = val;
+					xSendDlgItemMessage(hDlg, IDC_FILTERVO, TBM_SETPOS, TRUE, val);
+				}
+			}
+			if (!full_property_sheet) {
+				init_colors(0);
+				notice_new_xcolors();
+			}
+			updatedisplayarea(-1);
+		}
+		break;
+
 		default:
-			if (HIWORD (wParam) == CBN_SELCHANGE || HIWORD (wParam) == CBN_KILLFOCUS)  {
+			if (HIWORD(wParam) == CBN_SELCHANGE || HIWORD(wParam) == CBN_KILLFOCUS)  {
 				switch (LOWORD (wParam))
 				{
 				case IDC_FILTER_NATIVERTG:
@@ -20693,9 +21722,23 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 				case IDC_FILTERAUTOSCALE:
 					item = xSendDlgItemMessage (hDlg, IDC_FILTERAUTOSCALE, CB_GETCURSEL, 0, 0L);
 					if (item != CB_ERR) {
-						if (item == AUTOSCALE_SEPARATOR)
+						if (item == AUTOSCALE_SEPARATOR) {
 							item++;
+						}
 						workprefs.gf[filter_nativertg].gfx_filter_autoscale = item;
+						switch (item) {
+							case AUTOSCALE_NORMAL:
+							case AUTOSCALE_STATIC_AUTO:
+							case AUTOSCALE_STATIC_NOMINAL:
+							case AUTOSCALE_STATIC_MAX:
+							case AUTOSCALE_INTEGER_AUTOSCALE:
+							case AUTOSCALE_MANUAL:
+							workprefs.gf[filter_nativertg].gfx_filter_blanking = 1;
+							break;
+							default:
+							workprefs.gf[filter_nativertg].gfx_filter_blanking = 0;
+							break;
+						}
 						values_to_hw3ddlg (hDlg, false);
 						enable_for_hw3ddlg (hDlg);
 					}
@@ -20750,6 +21793,10 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 								v2 = getaspectratio (v - 2);
 						}
 						currprefs.gf[filter_nativertg].gfx_filter_aspect = workprefs.gf[filter_nativertg].gfx_filter_aspect = v2;
+						if (filter_nativertg == GF_RTG) {
+							currprefs.host_rtgscaleaspectratio = workprefs.host_rtgscaleaspectratio = v2;
+						}
+						workprefs.gf[filter_nativertg].changed = true;
 						updatedisplayarea(-1);
 					}
 					break;
@@ -20757,11 +21804,10 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 					{
 						int v = xSendDlgItemMessage (hDlg, IDC_FILTERASPECT2, CB_GETCURSEL, 0, 0L);
 						if (v != CB_ERR)
-							currprefs.gf[filter_nativertg].gfx_filter_keep_aspect = workprefs.gf[filter_nativertg].gfx_filter_keep_aspect = v;
+							currprefs.gf[filter_nativertg].gfx_filter_aspect_type = workprefs.gf[filter_nativertg].gfx_filter_aspect_type = v;
 						updatedisplayarea(-1);
 					}
 					break;
-
 				}
 			}
 			break;
@@ -20799,19 +21845,16 @@ static INT_PTR CALLBACK hw3dDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM 
 				SetDlgItemInt (hDlg, IDC_FILTERVZV, fdwp->gfx_filter_right_border, TRUE);
 				SetDlgItemInt (hDlg, IDC_FILTERHOV, fdwp->gfx_filter_top_border, TRUE);
 				SetDlgItemInt (hDlg, IDC_FILTERVOV, fdwp->gfx_filter_bottom_border, TRUE);
-				if (!full_property_sheet) {
-					reset_drawing();
-				}
 			} else {
 				if (h == hz) {
 					fd->gfx_filter_horiz_zoom = (float)SendMessage (hz, TBM_GETPOS, 0, 0);
-					if (fdwp->gfx_filter_keep_aspect) {
+					if (fdwp->gfx_filter_aspect_type) {
 						fd->gfx_filter_vert_zoom = currprefs.gf[filter_nativertg].gfx_filter_horiz_zoom;
 						xSendDlgItemMessage (hDlg, IDC_FILTERVZ, TBM_SETPOS, TRUE, (int)fdwp->gfx_filter_vert_zoom);
 					}
 				} else if (h == vz) {
 					fd->gfx_filter_vert_zoom = (float)SendMessage (vz, TBM_GETPOS, 0, 0);
-					if (fdwp->gfx_filter_keep_aspect) {
+					if (fdwp->gfx_filter_aspect_type) {
 						fd->gfx_filter_horiz_zoom = currprefs.gf[filter_nativertg].gfx_filter_vert_zoom;
 						xSendDlgItemMessage (hDlg, IDC_FILTERHZ, TBM_SETPOS, TRUE, (int)fdwp->gfx_filter_horiz_zoom);
 					}
@@ -20888,7 +21931,6 @@ static void enable_for_avioutputdlg (HWND hDlg)
 #endif
 
 	ew (hDlg, IDC_SCREENSHOT, full_property_sheet ? FALSE : TRUE);
-	ew (hDlg, IDC_SAMPLERIPPER_ACTIVATED, full_property_sheet ? FALSE : TRUE);
 
 	ew (hDlg, IDC_AVIOUTPUT_FILE, TRUE);
 
@@ -20910,20 +21952,22 @@ static void enable_for_avioutputdlg (HWND hDlg)
 	ew (hDlg, IDC_STATEREC_RATE, !input_record && full_property_sheet ? TRUE : FALSE);
 	ew (hDlg, IDC_STATEREC_BUFFERSIZE, !input_record && full_property_sheet ? TRUE : FALSE);
 
+	tmp[0] = 0;
 	if (avioutput_audio == AVIAUDIO_WAV) {
 		_tcscpy (tmp, _T("Wave (internal)"));
 	} else {
 		avioutput_audio = AVIOutput_GetAudioCodec (tmp, sizeof tmp / sizeof (TCHAR));
 	}
-	if(!avioutput_audio) {
+	if (!avioutput_audio) {
 		CheckDlgButton (hDlg, IDC_AVIOUTPUT_AUDIO, BST_UNCHECKED);
 		WIN32GUI_LoadUIString (IDS_AVIOUTPUT_NOCODEC, tmp, sizeof tmp / sizeof (TCHAR));
 	}
 	SetWindowText (GetDlgItem (hDlg, IDC_AVIOUTPUT_AUDIO_STATIC), tmp);
 
+	tmp[0] = 0;
 	if (avioutput_audio != AVIAUDIO_WAV)
 		avioutput_video = AVIOutput_GetVideoCodec (tmp, sizeof tmp / sizeof (TCHAR));
-	if(!avioutput_video) {
+	if (!avioutput_video) {
 		CheckDlgButton (hDlg, IDC_AVIOUTPUT_VIDEO, BST_UNCHECKED);
 		WIN32GUI_LoadUIString (IDS_AVIOUTPUT_NOCODEC, tmp, sizeof tmp / sizeof (TCHAR));
 	}
@@ -20992,8 +22036,11 @@ static INT_PTR CALLBACK AVIOutputDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 	static int recursive = 0;
 	TCHAR tmp[1000];
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch(msg)
 	{
@@ -21144,12 +22191,16 @@ static INT_PTR CALLBACK AVIOutputDlgProc (HWND hDlg, UINT msg, WPARAM wParam, LP
 			break;
 #endif
 		case IDC_SAMPLERIPPER_ACTIVATED:
-			sampleripper_enabled = !sampleripper_enabled;
-			audio_sampleripper (-1);
+			if (ischecked(hDlg, IDC_SAMPLERIPPER_ACTIVATED) != (sampleripper_enabled != 0)) {
+				sampleripper_enabled = !sampleripper_enabled;
+				audio_sampleripper (-1);
+			}
 			break;
 
 		case IDC_AVIOUTPUT_ACTIVATED:
-			AVIOutput_Toggle (!avioutput_requested, false);
+			if (ischecked(hDlg, IDC_AVIOUTPUT_ACTIVATED) != (avioutput_requested != 0)) {
+				AVIOutput_Toggle (!avioutput_requested, false);
+			}
 			break;
 		case IDC_SCREENSHOT:
 			screenshot(-1, 1, 0);
@@ -21312,7 +22363,7 @@ static const int ignorewindows[] = {
 	-1,
 	IDD_INPUT, IDC_INPUTDEVICE, IDC_INPUTLIST, IDC_INPUTAMIGA,
 	-1,
-	IDD_KICKSTART, IDC_ROMFILE, IDC_ROMFILE2, IDC_CARTFILE, IDC_FLASHFILE, IDC_RTCFILE, IDC_SCSIROMSELECT, IDC_SCSIROMFILE, IDC_CPUBOARDROMFILE,
+	IDD_KICKSTART, IDC_ROMFILE, IDC_ROMFILE2, IDC_CARTFILE, IDC_CUSTOMCARTFILE, IDC_FLASHFILE, IDC_RTCFILE, IDC_SCSIROMSELECT, IDC_SCSIROMFILE, IDC_CPUBOARDROMFILE,
 	-1,
 	IDD_LOADSAVE, IDC_CONFIGTREE, IDC_EDITNAME, IDC_EDITDESCRIPTION, IDC_CONFIGLINK, IDC_EDITPATH,
 	-1,
@@ -21436,11 +22487,15 @@ static BOOL CALLBACK childenumproc (HWND hwnd, LPARAM lParam)
 	return 1;
 }
 
-static void getguisize (HWND hDlg, int *width, int *height)
+static void getguisize (HWND hwnd, int *width, int *height)
 {
 	RECT r;
 
-	GetWindowRect (hDlg, &r);
+	if (!GetWindowRect(hwnd, &r)) {
+		write_log("getguisize failed! %d\n", GetLastError());
+		return;
+	}
+	write_log("getguisize got %dx%d - %dx%d = %dx%d\n", r.left, r.top, r.right, r.bottom, r.right - r.left, r.bottom - r.top);
 	*width = (r.right - r.left);
 	*height = (r.bottom - r.top);
 }
@@ -21451,6 +22506,7 @@ static HWND updatePanel (int id, UINT action)
 	static HWND hwndTT;
 	static bool first = true;
 	int fullpanel;
+	HWND focus = GetFocus();
 
 	SaveListView(panelDlg, false);
 	listview_id = 0;
@@ -21490,21 +22546,19 @@ static HWND updatePanel (int id, UINT action)
 	hAccelTable = NULL;
 	if (id < 0) {
 		RECT r;
-		if (GetWindowRect (hDlg, &r)) {
-			LONG left, top;
+		if (!gui_fullscreen && IsWindowVisible(hDlg) && !IsIconic(hDlg) && GetWindowRect(hDlg, &r)) {
+			int left, top;
 			left = r.left;
 			top = r.top;
-			if (!gui_fullscreen) {
-				if (isfullscreen () == 0) {
-					regsetint (NULL, _T("GUIPosX"), left);
-					regsetint (NULL, _T("GUIPosY"), top);
-				} else if (isfullscreen () < 0) {
-					regsetint (NULL, _T("GUIPosFWX"), left);
-					regsetint (NULL, _T("GUIPosFWY"), top);
-				} else if (isfullscreen () > 0) {
-					regsetint (NULL, _T("GUIPosFSX"), left);
-					regsetint (NULL, _T("GUIPosFSY"), top);
-				}
+			if (full_property_sheet || isfullscreen () == 0) {
+				regsetint (NULL, _T("GUIPosX"), left);
+				regsetint (NULL, _T("GUIPosY"), top);
+			} else if (isfullscreen () < 0) {
+				regsetint (NULL, _T("GUIPosFWX"), left);
+				regsetint (NULL, _T("GUIPosFWY"), top);
+			} else if (isfullscreen () > 0) {
+				regsetint (NULL, _T("GUIPosFSX"), left);
+				regsetint (NULL, _T("GUIPosFSY"), top);
 			}
 		}
 		ew (hDlg, IDHELP, FALSE);
@@ -21548,8 +22602,14 @@ static HWND updatePanel (int id, UINT action)
 
 	hAccelTable = ppage[currentpage].accel;
 
+#if 0
 	if (ppage[id].focusid > 0 && action != TVC_BYKEYBOARD) {
 		setfocus (panelDlg, ppage[id].focusid);
+	}
+#endif
+
+	if (focus) {
+		SetFocus(focus);
 	}
 
 	return panelDlg;
@@ -21642,6 +22702,7 @@ static void createTreeView (HWND hDlg)
 	}
 
 	TVhDlg = GetDlgItem (hDlg, IDC_PANELTREE);
+	SubclassTreeViewControl(TVhDlg);
 	SetWindowRedraw(TVhDlg, FALSE);
 	TreeView_SetImageList (TVhDlg, himl, TVSIL_NORMAL);
 
@@ -21717,7 +22778,7 @@ void getguipos(int *xp, int *yp)
 		x = gui_fullscreen_rect.left;
 		y = gui_fullscreen_rect.top;
 	} else {
-		if (isfullscreen() == 0) {
+		if (full_property_sheet || isfullscreen() == 0) {
 			regqueryint(NULL, _T("GUIPosX"), &x);
 			regqueryint(NULL, _T("GUIPosY"), &y);
 		} else if (isfullscreen() < 0) {
@@ -21795,25 +22856,29 @@ static int floppyslot_addfile2 (struct uae_prefs *prefs, const TCHAR *file, int 
 		return -1;
 	return drv;
 }
-static int floppyslot_addfile (struct uae_prefs *prefs, const TCHAR *file, int drv, int firstdrv, int maxdrv)
+static int floppyslot_addfile (struct uae_prefs *prefs, const TCHAR *filepath, const TCHAR *file, int drv, int firstdrv, int maxdrv)
 {
-	struct zdirectory *zd = zfile_opendir_archive (file, ZFD_ARCHIVE | ZFD_NORECURSE);
-	if (zd && zfile_readdir_archive (zd, NULL, true) > 1) {
-		TCHAR out[MAX_DPATH];
-		while (zfile_readdir_archive (zd, out, true)) {
-			struct zfile *zf = zfile_fopen (out, _T("rb"), ZFD_NORMAL);
-			if (zf) {
-				int type = zfile_gettype (zf);
-				if (type == ZFILE_DISKIMAGE) {
-					drv = floppyslot_addfile2 (prefs, out, drv, firstdrv, maxdrv);
-					if (drv < 0)
-						break;
+	if (!filepath[0]) {
+		struct zdirectory *zd = zfile_opendir_archive (file, ZFD_ARCHIVE | ZFD_NORECURSE);
+		if (zd && zfile_readdir_archive (zd, NULL, true) > 1) {
+			TCHAR out[MAX_DPATH];
+			while (zfile_readdir_archive (zd, out, true)) {
+				struct zfile *zf = zfile_fopen (out, _T("rb"), ZFD_NORMAL);
+				if (zf) {
+					int type = zfile_gettype (zf);
+					if (type == ZFILE_DISKIMAGE || type == ZFILE_EXECUTABLE) {
+						drv = floppyslot_addfile2 (prefs, out, drv, firstdrv, maxdrv);
+						if (drv < 0)
+							break;
+					}
 				}
 			}
+			zfile_closedir_archive (zd);
+		} else {
+			drv = floppyslot_addfile2 (prefs, file, drv, firstdrv, maxdrv);
 		}
-		zfile_closedir_archive (zd);
 	} else {
-		drv = floppyslot_addfile2 (prefs, file, drv, firstdrv, maxdrv);
+		drv = floppyslot_addfile2(prefs, filepath, drv, firstdrv, maxdrv);
 	}
 	return drv;
 }
@@ -21910,7 +22975,7 @@ int dragdrop (HWND hDlg, HDROP hd, struct uae_prefs *prefs, int	currentpage)
 			dragrompath = prefs->romfile;
 		} else if (draghit(IDC_ROMFILE2, pt)) {
 			dragrompath = prefs->romextfile;
-		} else if (draghit(IDC_CARTFILE, pt)) {
+		} else if (draghit(IDC_CUSTOMCARTFILE, pt)) {
 			dragrompath = prefs->cartfile;
 		} else if (draghit(IDC_FLASHFILE, pt)) {
 			dragrompath = prefs->flashfile;
@@ -21928,6 +22993,7 @@ int dragdrop (HWND hDlg, HDROP hd, struct uae_prefs *prefs, int	currentpage)
 		struct zfile *z;
 		int type = -1, zip = 0;
 		int mask;
+		TCHAR filepath[MAX_DPATH];
 
 		DragQueryFile (hd, i, file, sizeof (file) / sizeof (TCHAR));
 		my_resolvesoftlink (file, sizeof file / sizeof (TCHAR), true);
@@ -21945,6 +23011,7 @@ int dragdrop (HWND hDlg, HDROP hd, struct uae_prefs *prefs, int	currentpage)
 			mask = ZFD_ALL;
 		else
 			mask = ZFD_NORMAL;
+		filepath[0] = 0;
 		if (type < 0) {
 			if (currentpage < 0) {
 				z = zfile_fopen (file, _T("rb"), 0);
@@ -21960,8 +23027,18 @@ int dragdrop (HWND hDlg, HDROP hd, struct uae_prefs *prefs, int	currentpage)
 						zip = 1;
 					} else {
 						type = zfile_gettype (z);
-						if (type == ZFILE_ROM)
+						if (type == ZFILE_ROM) {
 							rd = getromdatabyzfile (z);
+						} else if (currentpage == QUICKSTART_ID || currentpage == LOADSAVE_ID) {
+							if (type == ZFILE_UNKNOWN && iszip(z)) {
+								type = ZFILE_HDF;
+							}
+						}						
+						// replace with decrunched path but only if
+						// floppy insert and decrunched path is deeper (longer)
+						if (type > 0 && _tcslen(z->name) > _tcslen(file) && drv >= 0) {
+							_tcscpy(filepath, z->name);
+						}
 					}
 					zfile_fclose (z);
 					z = NULL;
@@ -21979,7 +23056,7 @@ int dragdrop (HWND hDlg, HDROP hd, struct uae_prefs *prefs, int	currentpage)
 
 		if (drvdrag) {
 			type = ZFILE_DISKIMAGE;
-		} else if ((zip || harddrive) && type != ZFILE_DISKIMAGE) {
+		} else if ((zip || harddrive) && type != ZFILE_DISKIMAGE && type != ZFILE_EXECUTABLE) {
 			if (do_filesys_insert (file, cnt))
 				continue;
 			if (zip) {
@@ -21998,8 +23075,9 @@ int dragdrop (HWND hDlg, HDROP hd, struct uae_prefs *prefs, int	currentpage)
 		switch (type)
 		{
 		case ZFILE_DISKIMAGE:
+		case ZFILE_EXECUTABLE:
 			if (currentpage == DISK_ID) {
-				diskswapper_addfile (prefs, file);
+				diskswapper_addfile(prefs, file, -1);
 			} else if (currentpage == HARDDISK_ID) {
 				default_fsvdlg (&current_fsvdlg);
 				_tcscpy (current_fsvdlg.ci.rootdir, file);
@@ -22007,7 +23085,7 @@ int dragdrop (HWND hDlg, HDROP hd, struct uae_prefs *prefs, int	currentpage)
 			} else if (harddrive) {
 				do_filesys_insert (file, cnt);
 			} else {
-				drv = floppyslot_addfile (prefs, file, drv, firstdrv, i);
+				drv = floppyslot_addfile (prefs, filepath, file, drv, firstdrv, i);
 				if (drv < 0)
 					i = cnt;
 			}
@@ -22049,12 +23127,25 @@ int dragdrop (HWND hDlg, HDROP hd, struct uae_prefs *prefs, int	currentpage)
 			break;
 		case ZFILE_CONFIGURATION:
 			if (target_cfgfile_load (&workprefs, file, CONFIG_TYPE_DEFAULT, 0)) {
+				if (currentpage == LOADSAVE_ID) {
+					TCHAR *p = _tcsrchr(file, '\\');
+					if (!p) {
+						p = _tcsrchr(file, '/');
+					}
+					SetDlgItemText(panelDlg, IDC_EDITDESCRIPTION, workprefs.description);
+					SetDlgItemText(panelDlg, IDC_EDITNAME, p ? p + 1 : file);
+					_tcscpy(config_filename, p ? p + 1 : file);
+					setguititle(hDlg);
+				}
 				if (full_property_sheet) {
 					inputdevice_updateconfig (NULL, &workprefs);
-					if (!workprefs.start_gui)
+					if (workprefs.start_gui) {
+						ret = -1;
+					} else {
 						ret = 1;
+					}
 				} else {
-					uae_restart (workprefs.start_gui, file);
+					uae_restart(&workprefs, workprefs.start_gui, file);
 					ret = 1;
 				}
 			}
@@ -22097,6 +23188,131 @@ int dragdrop (HWND hDlg, HDROP hd, struct uae_prefs *prefs, int	currentpage)
 	return ret;
 }
 
+static int HitTestToSizingEdge(WPARAM wHitTest)
+{
+	switch (wHitTest)
+	{
+		case HTLEFT:        return WMSZ_LEFT;
+		case HTRIGHT:       return WMSZ_RIGHT;
+		case HTTOP:         return WMSZ_TOP;
+		case HTTOPLEFT:     return WMSZ_TOPLEFT;
+		case HTTOPRIGHT:    return WMSZ_TOPRIGHT;
+		case HTBOTTOM:      return WMSZ_BOTTOM;
+		case HTBOTTOMLEFT:  return WMSZ_BOTTOMLEFT;
+		case HTBOTTOMRIGHT: return WMSZ_BOTTOMRIGHT;
+	}
+	return 0;
+}
+
+
+static bool gui_resizing;
+static int nSizingEdge;
+static POINT ptResizePos;
+static RECT rcResizeStartWindowRect;
+
+static void StartCustomResize(HWND hWindow, int nEdge, int x, int y)
+{
+	gui_resizing = TRUE;
+	SetCapture(hWindow);
+	nSizingEdge = nEdge;
+	ptResizePos.x = x;
+	ptResizePos.y = y;
+	GetWindowRect(hWindow, &rcResizeStartWindowRect);
+}
+
+static void CustomResizeMouseMove(HWND hWindow)
+{
+	POINT pt;
+	GetCursorPos(&pt);
+	if (pt.x != ptResizePos.x || pt.y != ptResizePos.y) {
+		int x = rcResizeStartWindowRect.left;
+		int y = rcResizeStartWindowRect.top;
+		int w, h;
+		int dx = pt.x - ptResizePos.x;
+		int dy = pt.y - ptResizePos.y;
+		getguisize(hWindow, &w, &h);
+		switch (nSizingEdge)
+		{
+			case WMSZ_TOP:
+				y = pt.y;
+				h -= dy;
+				gui_size_changed = -1;
+				break;
+			case WMSZ_BOTTOM:
+				h += dy;
+				gui_size_changed = -1;
+				break;
+			case WMSZ_LEFT:
+				x = pt.x;
+				w -= dx;
+				gui_size_changed = -1;
+				break;
+			case WMSZ_RIGHT:
+				w += dx;
+				gui_size_changed = -1;
+				break;
+			case WMSZ_TOPLEFT:
+				x = pt.x;
+				w -= dx;
+				y = pt.y;
+				h -= dy;
+				gui_size_changed = -1;
+				break;
+			case WMSZ_TOPRIGHT:
+				w += dx;
+				y = pt.y;
+				h -= dy;
+				gui_size_changed = -1;
+				break;
+			case WMSZ_BOTTOMLEFT:
+				x = pt.x;
+				w -= dx;
+				h += dy;
+				gui_size_changed = -1;
+				break;
+			case WMSZ_BOTTOMRIGHT:
+				w += dx;
+				h += dy;
+				gui_size_changed = -1;
+				break;
+		}
+		if (gui_size_changed < 0) {
+			gui_width = w;
+			gui_height = h;
+			SetWindowPos(hWindow, NULL, x, y,w, h, 0);
+		}
+		ptResizePos.x = pt.x;
+		ptResizePos.y = pt.y;
+	}
+}
+
+static void EndCustomResize(HWND hWindow, BOOL bCanceled)
+{
+	gui_resizing = false;
+	ReleaseCapture();
+	if (bCanceled) {
+		SetWindowPos(hWindow, NULL, rcResizeStartWindowRect.left, rcResizeStartWindowRect.top,
+			rcResizeStartWindowRect.right - rcResizeStartWindowRect.left, rcResizeStartWindowRect.bottom - rcResizeStartWindowRect.top,
+			SWP_NOZORDER | SWP_NOACTIVATE);
+	}
+}
+
+static bool checkeditcontrol(HWND hDlg)
+{
+	// Do not close GUI if an edit control has focus.
+	HWND hwnd = GetFocus();
+	if (hwnd) {
+		TCHAR name[100];
+		if (GetClassName(hwnd, name, sizeof(name) / sizeof(TCHAR))) {
+			if (!_tcscmp(name, _T("Edit"))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+
 static int dialogreturn;
 static int devicechangetimer = -1;
 static INT_PTR CALLBACK DialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -22104,8 +23320,11 @@ static INT_PTR CALLBACK DialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 	static int recursive = 0;
 	static int oldwidth, oldheight;
 
-	if (dialog_inhibit)
-		return 0;
+	bool handled;
+	INT_PTR vv = commonproc2(hDlg, msg, wParam, lParam, &handled);
+	if (handled) {
+		return vv;
+	}
 
 	switch (msg)
 	{
@@ -22170,6 +23389,52 @@ static INT_PTR CALLBACK DialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 				gui_size_changed = 1;
 			}
 			return FALSE;
+		}
+		break;
+
+	case WM_NCLBUTTONDOWN:
+		switch (wParam)
+		{
+			case HTLEFT:
+			case HTRIGHT:
+			case HTTOP:
+			case HTTOPLEFT:
+			case HTTOPRIGHT:
+			case HTBOTTOM:
+			case HTBOTTOMLEFT:
+			case HTBOTTOMRIGHT:
+				if (gui_resize_enabled)
+				{
+					SetForegroundWindow(hDlg);
+					StartCustomResize(hDlg, HitTestToSizingEdge(wParam), GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+					return 0;
+				}
+				break;
+		}
+		break;
+
+	case WM_MOUSEMOVE:
+		if (gui_resizing)
+		{
+			CustomResizeMouseMove(hDlg);
+		}
+		break;
+	case WM_LBUTTONUP:
+		if (gui_resizing) {
+			EndCustomResize(hDlg, FALSE);
+			return 0;
+		}
+		break;
+	case WM_CANCELMODE:
+		if (gui_resizing) {
+			EndCustomResize(hDlg, FALSE);
+		}
+		break;
+	case WM_KEYDOWN:
+		if (gui_resizing && wParam == VK_ESCAPE)
+		{
+			EndCustomResize(hDlg, TRUE);
+			return 0;
 		}
 		break;
 	case WM_DEVICECHANGE:
@@ -22246,9 +23511,15 @@ static INT_PTR CALLBACK DialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 		addnotifications (hDlg, FALSE, TRUE);
 		return TRUE;
 	case WM_DROPFILES:
-		if (dragdrop (hDlg, (HDROP)wParam, (gui_active || full_property_sheet) ? &workprefs : &changed_prefs, currentpage))
-			SendMessage (hDlg, WM_COMMAND, IDOK, 0);
-		updatePanel (currentpage, 0);
+		{
+			int update = dragdrop (hDlg, (HDROP)wParam, (gui_active || full_property_sheet) ? &workprefs : &changed_prefs, currentpage);
+			if (update > 0) {
+				SendMessage (hDlg, WM_COMMAND, IDOK, 0);
+			}
+			if (update >= 0) {
+				updatePanel (currentpage, 0);
+			}
+		}
 		return FALSE;
 	case WM_NOTIFY:
 		{
@@ -22279,12 +23550,12 @@ static INT_PTR CALLBACK DialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 			{
 			case IDC_ERRORLOG:
 				{
-					CustomDialogBox (IDD_ERRORLOG, hDlg, ErrorLogProc);
+					CustomCreateDialogBox(IDD_ERRORLOG, hDlg, ErrorLogProc);
 					ShowWindow (GetDlgItem (guiDlg, IDC_ERRORLOG), is_error_log () ? SW_SHOW : SW_HIDE);
 				}
 				break;
 			case IDC_RESETAMIGA:
-				uae_reset (1, 1);
+				uae_reset(1, 1);
 				SendMessage (hDlg, WM_COMMAND, IDOK, 0);
 				return TRUE;
 			case IDC_QUITEMU:
@@ -22292,19 +23563,25 @@ static INT_PTR CALLBACK DialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 				SendMessage (hDlg, WM_COMMAND, IDCANCEL, 0);
 				return TRUE;
 			case IDC_RESTARTEMU:
-				uae_restart (-1, NULL);
+				uae_restart(&workprefs, -1, NULL);
 				exit_gui (1);
 				return TRUE;
 			case IDHELP:
 				HtmlHelp(ppage[currentpage].help);
 				return TRUE;
 			case IDOK:
+			{
+				if (checkeditcontrol(hDlg)) {
+					setfocus(hDlg, IDOK);
+					return TRUE;
+				}
 				updatePanel (-1, 0);
 				dialogreturn = 1;
 				DestroyWindow (hDlg);
 				gui_to_prefs ();
 				guiDlg = NULL;
 				return TRUE;
+			}
 			case IDCANCEL:
 				updatePanel (-1, 0);
 				dialogreturn = 0;
@@ -22318,21 +23595,15 @@ static INT_PTR CALLBACK DialogProc (HWND hDlg, UINT msg, WPARAM wParam, LPARAM l
 			}
 			break;
 		}
+
 	case WM_DWMCOMPOSITIONCHANGED:
-	case WM_THEMECHANGED:
 		gui_size_changed = 1;
 		return 0;
 	}
+
 	handlerawinput (hDlg, msg, wParam, lParam);
 	return FALSE;
 }
-
-#if 0
-static ACCEL EmptyAccel[] = {
-	{ FVIRTKEY, VK_UP, 20001 }, { FVIRTKEY, VK_DOWN, 20002 },
-	{ 0, 0, 0 }
-};
-#endif
 
 struct newresource *getresource (int tmpl)
 {
@@ -22363,9 +23634,13 @@ struct newresource *getresource (int tmpl)
 	if (!size)
 		return NULL;
 	nr = xcalloc (struct newresource, 1);
-	newres = (LPCDLGTEMPLATEW)xmalloc (uae_u8, size);
-	if (!newres)
+	if (!nr)
 		return NULL;
+	newres = (LPCDLGTEMPLATEW)xmalloc (uae_u8, size);
+	if (!newres) {
+		xfree(nr);
+		return NULL;
+	}
 	memcpy ((void*)newres, resdata, size);
 	nr->sourceresource = newres;
 	nr->sourcesize = size;
@@ -22374,7 +23649,21 @@ struct newresource *getresource (int tmpl)
 	return nr;
 }
 
-INT_PTR CustomDialogBox (int templ, HWND hDlg, DLGPROC proc)
+void CustomDialogClose(HWND hDlg, int status)
+{
+	if (cdstate.parent) {
+		EnableWindow(cdstate.parent, TRUE);
+		cdstate.parent = NULL;
+	}
+	cdstate.status = status;
+	cdstate.active = 0;
+	cdstate.hwnd = NULL;
+	freescaleresource(cdstate.res);
+	cdstate.res = NULL;
+	DestroyWindow(hDlg);
+}
+
+INT_PTR CustomDialogBox(int templ, HWND hDlg, DLGPROC proc)
 {
 	struct newresource *res;
 	struct dlgcontext dctx;
@@ -22393,21 +23682,89 @@ INT_PTR CustomDialogBox (int templ, HWND hDlg, DLGPROC proc)
 	return h;
 }
 
-HWND CustomCreateDialog (int templ, HWND hDlg, DLGPROC proc)
+static HWND getparent(HWND owner)
+{
+	for (;;) {
+		if (GetWindowLongW(owner, GWL_STYLE) & WS_POPUP) {
+			return owner;
+		}
+		owner = GetParent(owner);
+		if (!owner || owner == GetDesktopWindow())
+			break;
+	}
+	return NULL;
+}
+
+HWND CustomCreateDialog(int templ, HWND hDlg, DLGPROC proc, struct customdialogstate *cds)
 {
 	struct newresource *res;
 	struct dlgcontext dctx;
 	HWND h = NULL;
 
-	res = getresource (templ);
+	memset(cds, 0, sizeof(customdialogstate));
+	res = getresource(templ);
 	if (!res)
 		return h;
-	if (scaleresource (res, &dctx, hDlg, -1, 0, 0, -1)) {
+	HWND parent = getparent(hDlg);
+	if (scaleresource(res, &dctx, hDlg, -1, 0, 0, -1)) {
 		res->parent = panelresource;
+		cds->parent = parent;
+		if (parent) {
+			EnableWindow(parent, FALSE);
+		}
 		h = x_CreateDialogIndirectParam(res->inst, res->resource, hDlg, proc, NULL, res);
+		if (!h) {
+			if (parent) {
+				EnableWindow(parent, TRUE);
+			}
+			freescaleresource(res);
+			res = NULL;
+		}
 	}
-	freescaleresource (res);
+	if (h) {
+		cds->res = res;
+		cds->active = 1;
+		cds->hwnd = h;
+	}
 	return h;
+}
+
+static int CustomCreateDialogBox(int templ, HWND hDlg, DLGPROC proc)
+{
+	struct customdialogstate prevstate;
+	memcpy(&prevstate, &cdstate, sizeof(customdialogstate));
+
+	memset(&cdstate, 0, sizeof(customdialogstate));
+	cdstate.active = 1;
+	HWND hwnd = CustomCreateDialog(templ, hDlg, proc, &cdstate);
+	if (!hwnd) {
+		return 0;
+	}
+	if (!IsWindowVisible(hwnd)) {
+		ShowWindow(hwnd, SW_SHOW);
+	}
+	while (cdstate.active) {
+		MSG msg;
+		int ret;
+		WaitMessage();
+		while ((ret = GetMessage(&msg, NULL, 0, 0))) {
+			if (ret == -1)
+				break;
+			if (!IsWindow(hwnd)) {
+				break;
+			}
+			if (!IsDialogMessage(hwnd, &msg)) {
+				TranslateMessage(&msg);
+				DispatchMessage(&msg);
+			}
+			if (!IsWindow(hwnd)) {
+				break;
+			}
+		}
+	}
+	int ret = cdstate.status;
+	memcpy(&cdstate, &prevstate, sizeof(customdialogstate));
+	return ret;
 }
 
 static int init_page (int tmpl, int icon, int title,
@@ -22434,10 +23791,6 @@ static int init_page (int tmpl, int icon, int title,
 	ppage[id].idx = id;
 	ppage[id].accel = NULL;
 	ppage[id].focusid = focusid;
-#if 0
-	if (!accels)
-		accels = EmptyAccel;
-#endif
 	if (accels) {
 		int i = -1;
 		while (accels[++i].key);
@@ -22555,37 +23908,37 @@ static int GetSettings (int all_options, HWND hwnd)
 	if (!init_called) {
 		first = 1;
 		panelresource = getresource (IDD_PANEL);
-		LOADSAVE_ID = init_page (IDD_LOADSAVE, IDI_FILE, IDS_LOADSAVE, LoadSaveDlgProc, NULL, _T("gui/configurations.htm"), IDC_CONFIGTREE);
-		MEMORY_ID = init_page (IDD_MEMORY, IDI_MEMORY, IDS_MEMORY, MemoryDlgProc, NULL, _T("gui/ram.htm"), 0);
-		EXPANSION_ID = init_page(IDD_EXPANSION, IDI_EXPANSION, IDS_EXPANSION, ExpansionDlgProc, NULL, _T("gui/rtgboard.htm"), 0);
-		EXPANSION2_ID = init_page(IDD_EXPANSION2, IDI_EXPANSION, IDS_EXPANSION2, Expansion2DlgProc, NULL, _T("gui/expansions.htm"), 0);
-		KICKSTART_ID = init_page (IDD_KICKSTART, IDI_MEMORY, IDS_KICKSTART, KickstartDlgProc, NULL, _T("gui/rom.htm"), 0);
-		CPU_ID = init_page (IDD_CPU, IDI_CPU, IDS_CPU, CPUDlgProc, NULL, _T("gui/cpu.htm"), 0);
-		DISPLAY_ID = init_page (IDD_DISPLAY, IDI_DISPLAY, IDS_DISPLAY, DisplayDlgProc, NULL, _T("gui/display.htm"), 0);
+		LOADSAVE_ID = init_page (IDD_LOADSAVE, IDI_FILE, IDS_LOADSAVE, LoadSaveDlgProc, NULL, _T("gui/configurations"), IDC_CONFIGTREE);
+		MEMORY_ID = init_page (IDD_MEMORY, IDI_MEMORY, IDS_MEMORY, MemoryDlgProc, NULL, _T("gui/ram"), 0);
+		EXPANSION_ID = init_page(IDD_EXPANSION, IDI_EXPANSION, IDS_EXPANSION, ExpansionDlgProc, NULL, _T("gui/rtgboard"), 0);
+		EXPANSION2_ID = init_page(IDD_EXPANSION2, IDI_EXPANSION, IDS_EXPANSION2, Expansion2DlgProc, NULL, _T("gui/expansions"), 0);
+		KICKSTART_ID = init_page (IDD_KICKSTART, IDI_MEMORY, IDS_KICKSTART, KickstartDlgProc, NULL, _T("gui/rom"), 0);
+		CPU_ID = init_page (IDD_CPU, IDI_CPU, IDS_CPU, CPUDlgProc, NULL, _T("gui/cpu"), 0);
+		DISPLAY_ID = init_page (IDD_DISPLAY, IDI_DISPLAY, IDS_DISPLAY, DisplayDlgProc, NULL, _T("gui/display"), 0);
 #if defined (GFXFILTER)
-		HW3D_ID = init_page (IDD_FILTER, IDI_DISPLAY, IDS_FILTER, hw3dDlgProc, NULL, _T("gui/filter.htm"), 0);
+		HW3D_ID = init_page (IDD_FILTER, IDI_DISPLAY, IDS_FILTER, hw3dDlgProc, NULL, _T("gui/filter"), 0);
 #endif
-		CHIPSET_ID = init_page (IDD_CHIPSET, IDI_CPU, IDS_CHIPSET, ChipsetDlgProc, NULL, _T("gui/chipset.htm"), 0);
-		CHIPSET2_ID = init_page (IDD_CHIPSET2, IDI_CPU, IDS_CHIPSET2, ChipsetDlgProc2, NULL, _T("gui/advchipset.htm"), 0);
-		SOUND_ID = init_page (IDD_SOUND, IDI_SOUND, IDS_SOUND, SoundDlgProc, NULL, _T("gui/sound.htm"), 0);
-		FLOPPY_ID = init_page (IDD_FLOPPY, IDI_FLOPPY, IDS_FLOPPY, FloppyDlgProc, NULL, _T("gui/floppies.htm"), 0);
-		DISK_ID = init_page (IDD_DISK, IDI_FLOPPY, IDS_DISK, SwapperDlgProc, SwapperAccel, _T("gui/diskswapper.htm"), IDC_DISKLIST);
+		CHIPSET_ID = init_page (IDD_CHIPSET, IDI_CPU, IDS_CHIPSET, ChipsetDlgProc, NULL, _T("gui/chipset"), 0);
+		CHIPSET2_ID = init_page (IDD_CHIPSET2, IDI_CPU, IDS_CHIPSET2, ChipsetDlgProc2, NULL, _T("gui/advchipset"), 0);
+		SOUND_ID = init_page (IDD_SOUND, IDI_SOUND, IDS_SOUND, SoundDlgProc, NULL, _T("gui/sound"), 0);
+		FLOPPY_ID = init_page (IDD_FLOPPY, IDI_FLOPPY, IDS_FLOPPY, FloppyDlgProc, NULL, _T("gui/floppies"), 0);
+		DISK_ID = init_page (IDD_DISK, IDI_FLOPPY, IDS_DISK, SwapperDlgProc, SwapperAccel, _T("gui/diskswapper"), IDC_DISKLIST);
 #ifdef FILESYS
-		HARDDISK_ID = init_page (IDD_HARDDISK, IDI_HARDDISK, IDS_HARDDISK, HarddiskDlgProc, HarddiskAccel, _T("gui/harddrives.htm"), 0);
+		HARDDISK_ID = init_page (IDD_HARDDISK, IDI_HARDDISK, IDS_HARDDISK, HarddiskDlgProc, HarddiskAccel, _T("gui/harddrives"), 0);
 #endif
-		GAMEPORTS_ID = init_page (IDD_GAMEPORTS, IDI_GAMEPORTS, IDS_GAMEPORTS, GamePortsDlgProc, NULL, _T("gui/gameports.htm"), 0);
-		IOPORTS_ID = init_page (IDD_IOPORTS, IDI_PORTS, IDS_IOPORTS, IOPortsDlgProc, NULL, _T("gui/ioports.htm"), 0);
-		INPUT_ID = init_page (IDD_INPUT, IDI_INPUT, IDS_INPUT, InputDlgProc, NULL, _T("gui/input.htm"), IDC_INPUTLIST);
-		MISC1_ID = init_page (IDD_MISC1, IDI_MISC1, IDS_MISC1, MiscDlgProc1, NULL, _T("gui/misc.htm"), 0);
-		MISC2_ID = init_page (IDD_MISC2, IDI_MISC2, IDS_MISC2, MiscDlgProc2, NULL, _T("gui/extensions.htm"), 0);
+		GAMEPORTS_ID = init_page (IDD_GAMEPORTS, IDI_GAMEPORTS, IDS_GAMEPORTS, GamePortsDlgProc, NULL, _T("gui/gameports"), 0);
+		IOPORTS_ID = init_page (IDD_IOPORTS, IDI_PORTS, IDS_IOPORTS, IOPortsDlgProc, NULL, _T("gui/ioports"), 0);
+		INPUT_ID = init_page (IDD_INPUT, IDI_INPUT, IDS_INPUT, InputDlgProc, NULL, _T("gui/input"), IDC_INPUTLIST);
+		MISC1_ID = init_page (IDD_MISC1, IDI_MISC1, IDS_MISC1, MiscDlgProc1, NULL, _T("gui/misc"), 0);
+		MISC2_ID = init_page (IDD_MISC2, IDI_MISC2, IDS_MISC2, MiscDlgProc2, NULL, _T("gui/extensions"), 0);
 #ifdef AVIOUTPUT
-		AVIOUTPUT_ID = init_page (IDD_AVIOUTPUT, IDI_AVIOUTPUT, IDS_AVIOUTPUT, AVIOutputDlgProc, NULL, _T("gui/output.htm"), 0);
+		AVIOUTPUT_ID = init_page (IDD_AVIOUTPUT, IDI_AVIOUTPUT, IDS_AVIOUTPUT, AVIOutputDlgProc, NULL, _T("gui/output"), 0);
 #endif
-		PATHS_ID = init_page (IDD_PATHS, IDI_PATHS, IDS_PATHS, PathsDlgProc, NULL, _T("gui/paths.htm"), 0);
-		QUICKSTART_ID = init_page (IDD_QUICKSTART, IDI_QUICKSTART, IDS_QUICKSTART, QuickstartDlgProc, NULL, _T("gui/quickstart.htm"), 0);
+		PATHS_ID = init_page (IDD_PATHS, IDI_PATHS, IDS_PATHS, PathsDlgProc, NULL, _T("gui/paths"), 0);
+		QUICKSTART_ID = init_page (IDD_QUICKSTART, IDI_QUICKSTART, IDS_QUICKSTART, QuickstartDlgProc, NULL, _T("gui/quickstart"), 0);
 		ABOUT_ID = init_page (IDD_ABOUT, IDI_ABOUT, IDS_ABOUT, AboutDlgProc, NULL, NULL, 0);
 		FRONTEND_ID = init_page (IDD_FRONTEND, IDI_QUICKSTART, IDS_FRONTEND, AboutDlgProc, NULL, NULL, 0);
-		BOARD_ID = init_page(IDD_BOARDS, IDI_EXPANSION, IDS_BOARD, BoardsDlgProc, NULL, _T("gui/hardwareinfo.htm"), 0);
+		BOARD_ID = init_page(IDD_BOARDS, IDI_EXPANSION, IDS_BOARD, BoardsDlgProc, NULL, _T("gui/hardwareinfo"), 0);
 		C_PAGES = BOARD_ID + 1;
 
 		init_called = 1;
@@ -22598,6 +23951,10 @@ static int GetSettings (int all_options, HWND hwnd)
 	int fmultx = 0, fmulty = 0;
 	int resetcount = 0;
 	bool boxart_reopen = false;
+	int use_gui_control = gui_control > 0 ? 2 : -1;
+	if (osk_status()) {
+		use_gui_control = 2;
+	}
 	setdefaultguisize(0);
 	getstoredguisize();
 	scaleresource_setsize(-1, -1, -1);
@@ -22607,6 +23964,10 @@ static int GetSettings (int all_options, HWND hwnd)
 		regexists = regqueryint (NULL, _T("GUIResize"), &v);
 		gui_fullscreen = 0;
 		gui_resize_allowed = true;
+		v = -1;
+		regqueryint(NULL, _T("GUIDarkMode"), &v);
+		gui_darkmode = v;
+		InitializeDarkMode();
 		v = 0;
 		regqueryint(NULL, _T("GUIFullscreen"), &v);
 		if (v) {
@@ -22622,9 +23983,9 @@ static int GetSettings (int all_options, HWND hwnd)
 		if (!regexists) {
 			scaleresource_setdefaults(hwnd);
 			fmultx = 0;
-			write_log (_T("GUI default size\n"));
-			regsetint (NULL, _T("GUIResize"), 0);
-			regsetint (NULL, _T("GUIFullscreen"), 0);
+			write_log(_T("GUI default size\n"));
+			regsetint(NULL, _T("GUIResize"), 0);
+			regsetint(NULL, _T("GUIFullscreen"), 0);
 		} else {
 			if (gui_width < MIN_GUI_INTERNAL_WIDTH || gui_width > 8192 || gui_height < MIN_GUI_INTERNAL_HEIGHT || gui_height > 8192) {
 				scaleresource_setdefaults(hwnd);
@@ -22711,6 +24072,7 @@ static int GetSettings (int all_options, HWND hwnd)
 		freescaleresource(panelresource);
 		scaleresource (panelresource, &maindctx, hwnd, gui_resize_enabled && gui_resize_allowed, gui_fullscreen, workprefs.win32_gui_alwaysontop || workprefs.win32_main_alwaysontop ? WS_EX_TOPMOST : 0, 0);
 		HWND phwnd = hwnd;
+		hGUIWnd = NULL;
 		if (isfullscreen() == 0)
 			phwnd = 0;
 		if (isfullscreen() > 0 && currprefs.gfx_api > 1)
@@ -22725,7 +24087,7 @@ static int GetSettings (int all_options, HWND hwnd)
 			int dh = GetSystemMetrics(SM_CYSCREEN);
 			MSG msg;
 			DWORD v;
-			int w, h;
+			int w = 0, h = 0;
 
 			getguisize (dhwnd, &w, &h);
 			write_log (_T("Got GUI size = %dx%d\n"), w, h);
@@ -22745,6 +24107,10 @@ static int GetSettings (int all_options, HWND hwnd)
 				start_gui_height = h;
 			}
 
+			if (g_darkModeSupported && g_darkModeEnabled) {
+				BOOL value = TRUE;
+				DwmSetWindowAttribute(dhwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &value, sizeof(value));
+			}
 			setguititle (dhwnd);
 			RedrawWindow(dhwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
 			ShowWindow (dhwnd, SW_SHOW);
@@ -22760,21 +24126,27 @@ static int GetSettings (int all_options, HWND hwnd)
 				reset_box_art_window();
 				boxart_reopen = false;
 			}
-			if (devicechangetimer < 0)
+			if (devicechangetimer < 0) {
 				SetTimer(dhwnd, 4, 2000, NULL);
+			}
+			if (use_gui_control > 1) {
+				SetTimer(dhwnd, 8, 20, gui_control_cb);
+			}
 			
 			for (;;) {
-				HANDLE IPChandle;
-				IPChandle = geteventhandleIPC (globalipc);
-				if (globalipc && IPChandle != INVALID_HANDLE_VALUE) {
-					MsgWaitForMultipleObjects (1, &IPChandle, FALSE, INFINITE, QS_ALLINPUT);
-					while (checkIPC (globalipc, &workprefs));
-					if (quit_program == -UAE_QUIT)
-						break;
-				} else {
-					WaitMessage ();
+				if (!PeekMessage(&msg, NULL, 0, 0, 0)) {
+					HANDLE IPChandle;
+					IPChandle = geteventhandleIPC(globalipc);
+					if (globalipc && IPChandle != INVALID_HANDLE_VALUE) {
+						MsgWaitForMultipleObjects(1, &IPChandle, FALSE, INFINITE, QS_ALLINPUT);
+						while (checkIPC(globalipc, &workprefs));
+						if (quit_program == -UAE_QUIT)
+							break;
+					} else {
+						WaitMessage();
+					}
 				}
-				dialogmousemove (dhwnd);
+				dialogmousemove(dhwnd);
 
 				while ((v = PeekMessage (&msg, NULL, 0, 0, PM_REMOVE))) {
 					if (dialogreturn >= 0)
@@ -22805,7 +24177,7 @@ static int GetSettings (int all_options, HWND hwnd)
 				}
 				if (dialogreturn >= 0)
 					break;
-				if (gui_size_changed > 0) {
+				if (gui_size_changed) {
 					saveguisize();
 					regsetint(NULL, _T("GUIResize"), gui_resize_enabled ? 1 : 0);
 					regsetint(NULL, _T("GUIFullscreen"), gui_fullscreen > 0 ? 1 : 0);
@@ -22827,6 +24199,14 @@ static int GetSettings (int all_options, HWND hwnd)
 					// reset after IDCANCEL which would save coordinates
 					gui_fullscreen = 0;
 				}
+				if ((workprefs.win32_gui_control ? 1 : 0) != use_gui_control && use_gui_control < 2) {
+					use_gui_control = workprefs.win32_gui_control;
+					if (use_gui_control) {
+						SetTimer(dhwnd, 8, 30, gui_control_cb);
+					} else {
+						KillTimer(dhwnd, 8);
+					}
+				}
 			}
 			psresult = dialogreturn;
 		} else {
@@ -22840,11 +24220,17 @@ static int GetSettings (int all_options, HWND hwnd)
 			scaleresource_setdefaults(hwnd);
 			gui_size_changed = 10;
 		}
-gui_exit:
+gui_exit:;
+		dhwnd = NULL;
+		hGUIWnd = NULL;
 		freescaleresource(panelresource);
 		if (!gui_size_changed)
 			break;
 		quit_program = 0;
+	}
+
+	if (use_gui_control > 0 && dhwnd) {
+		KillTimer(dhwnd, 8);
 	}
 
 	hGUIWnd = NULL;
@@ -22853,13 +24239,13 @@ gui_exit:
 	} else if (qs_request_reset && quickstart) {
 		if (qs_request_reset & 4) {
 			copy_prefs(&changed_prefs, &currprefs);
-			uae_restart(-2, NULL);
+			uae_restart(&workprefs, -2, NULL);
 		} else {
 			uae_reset((qs_request_reset & 2) ? 1 : 0, 1);
 		}
 	}
 	if (psresult > 0 && config_pathfilename[0]) {
-		DISK_history_add(config_pathfilename, -1, HISTORY_CONFIGFILE, false);
+		DISK_history_add(config_pathfilename, -1, HISTORY_CONFIGFILE, 0);
 	}
 
 	if (closed) {
@@ -22877,7 +24263,7 @@ int gui_init (void)
 {
 	int ret;
 
-	read_rom_list();
+	read_rom_list(false);
 	prefs_to_gui(&changed_prefs);
 	inputdevice_updateconfig(NULL, &workprefs);
 	for (;;) {
@@ -22966,7 +24352,7 @@ static void gui_flicker_led2 (int led, int unitnum, int status)
 	}
 #endif
 	*p = status;
-	resetcounter[led] = 4;
+	resetcounter[led] = 15;
 	if (old != *p)
 		gui_led (led, *p, -1);
 }
@@ -22974,8 +24360,10 @@ static void gui_flicker_led2 (int led, int unitnum, int status)
 void gui_flicker_led (int led, int unitnum, int status)
 {
 	if (led < 0) {
-		gui_flicker_led2(LED_HD, 0, 0);
-		gui_flicker_led2(LED_CD, 0, 0);
+		if (gui_data.hd >= 0)
+			gui_flicker_led2(LED_HD, 0, 0);
+		if (gui_data.cd >= 0)
+			gui_flicker_led2(LED_CD, 0, 0);
 		if (gui_data.net >= 0)
 			gui_flicker_led2(LED_NET, 0, 0);
 		if (gui_data.md >= 0)
@@ -22985,30 +24373,29 @@ void gui_flicker_led (int led, int unitnum, int status)
 	}
 }
 
-void gui_fps (int fps, int idle, int color)
+void gui_fps (int fps, int lines, bool lace, int idle, int color)
 {
 	gui_data.fps = fps;
+	gui_data.lines = lines;
+	gui_data.lace = lace;
 	gui_data.idle = idle;
 	gui_data.fps_color = color;
-	gui_led (LED_FPS, 0, -1);
-	gui_led (LED_CPU, 0, -1);
-	gui_led (LED_SND, (gui_data.sndbuf_status > 1 || gui_data.sndbuf_status < 0) ? 0 : 1, -1);
+	gui_led(LED_FPS, 0, -1);
+	gui_led(LED_LINES, 0, -1);
+	gui_led(LED_CPU, 0, -1);
+	gui_led(LED_SND, (gui_data.sndbuf_status > 1 || gui_data.sndbuf_status < 0) ? 0 : 1, -1);
 }
 
-#define LED_STRING_WIDTH 40
+#define LED_STRING_WIDTH (STATUSBAR_TEXT_SIZE + 1)
 void gui_led (int led, int on, int brightness)
 {
 	int monid = 0;
 	struct AmigaMonitor *mon = &AMonitors[monid];
-	struct amigadisplay *ad = &adisplays[monid];
 	WORD type;
 	static TCHAR drive_text[NUM_LEDS * LED_STRING_WIDTH];
 	static TCHAR dfx[4][300];
-	TCHAR *ptr, *tt, *p;
-	int pos = -1, j;
-	int writing = 0, playing = 0, active2 = 0;
-	int writeprotected = 0;
-	int center = 0;
+	TCHAR *ptr, *tt;
+	int pos;
 
 	indicator_leds (led, on);
 #ifdef LOGITECHLCD
@@ -23017,6 +24404,7 @@ void gui_led (int led, int on, int brightness)
 	if (D3D_led)
 		D3D_led(led, on, brightness);
 #ifdef RETROPLATFORM
+	int writing = 0;
 	if (led >= LED_DF0 && led <= LED_DF3 && !gui_data.drives[led - LED_DF0].drive_disabled) {
 		rp_floppy_track(led - LED_DF0, gui_data.drives[led - LED_DF0].drive_track);
 		writing = gui_data.drives[led - LED_DF0].drive_writing;
@@ -23025,172 +24413,25 @@ void gui_led (int led, int on, int brightness)
 #endif
 	if (!mon->hStatusWnd)
 		return;
-	tt = NULL;
-	if (led >= LED_DF0 && led <= LED_DF3) {
-		pos = 7 + (led - LED_DF0);
-		ptr = drive_text + pos * LED_STRING_WIDTH;
-		if (gui_data.drives[led - 1].drive_disabled)
-			_tcscpy (ptr, _T(""));
-		else
-			_stprintf (ptr , _T("%02d"), gui_data.drives[led - 1].drive_track);
-		p = gui_data.drives[led - 1].df;
-		j = uaetcslen(p) - 1;
-		if (j < 0)
-			j = 0;
-		while (j > 0) {
-			if (p[j - 1] == '\\' || p[j - 1] == '/')
-				break;
-			j--;
-		}
-		tt = dfx[led - 1];
-		tt[0] = 0;
-		if (uaetcslen(p + j) > 0)
-			_stprintf (tt, _T("%s [CRC=%08X]"), p + j, gui_data.drives[led - 1].crc32);
-		center = 1;
-		if (gui_data.drives[led - 1].drive_writing)
-			writing = 1;
-		if (gui_data.drives[led - 1].floppy_protected)
-			writeprotected = 1;
-	} else if (led == LED_POWER) {
-		pos = 3;
-		ptr = _tcscpy(drive_text + pos * LED_STRING_WIDTH, _T("Power"));
-		center = 1;
-	} else if (led == LED_HD) {
-		pos = 4;
-		ptr = _tcscpy(drive_text + pos * LED_STRING_WIDTH, _T("HD"));
-		center = 1;
-		if (on > 1)
-			writing = 1;
-	} else if (led == LED_CD) {
-		pos = 5;
-		ptr = _tcscpy(drive_text + pos * LED_STRING_WIDTH, _T("CD"));
-		center = 1;
-		if (on >= 0) {
-			if (on & LED_CD_AUDIO)
-				playing = 1;
-			else if (on & LED_CD_ACTIVE2)
-				active2 = 1;
-			on &= 1;
-		}
-	} else if (led == LED_NET) {
-		pos = 6;
-		ptr = _tcscpy(drive_text + pos * LED_STRING_WIDTH, _T("N"));
-		center = 1;
-		if (on > 1)
-			writing = 1;
-	} else if (led == LED_FPS) {
-		float fps = gui_data.fps / 10.0f;
-		extern float p96vblank;
-		pos = 2;
-		ptr = drive_text + pos * LED_STRING_WIDTH;
-		if (fps > 9999.9)
-			fps = 9999.9;
-		const TCHAR *rec = avioutput_requested ? _T("R") : _T("");
-		if (gui_data.fps_color == 2) {
-			_stprintf(ptr, _T("No Sync%s"), rec);
-		} else if (gui_data.fps_color == 3) {
-			_stprintf(ptr, _T("FPS: ---%s"), rec);
-		} else if (fps < 1000) {
-			if (ad->picasso_on)
-				_stprintf (ptr, _T("%.1f%s[%.1f]"), p96vblank, rec, fps);
-			else
-				_stprintf (ptr, _T("FPS: %.1f%s"), fps, rec);
-		} else {
-			if (ad->picasso_on)
-				_stprintf(ptr, _T("%.0f%s[%.0f]"), p96vblank, rec, fps);
-			else
-				_stprintf(ptr, _T("FPS: %.0f%s"), fps, rec);
-		}
-		if (gui_data.cpu_halted > 0) {
-			_stprintf (ptr, _T("HALT%d%s"), gui_data.cpu_halted, rec);
-			center = 1;
-		}
-		if (pause_emulation) {
-			_tcscpy (ptr, _T("PAUSED"));
-			center = 1;
-		}
-		on = 1;
-	} else if (led == LED_CPU) {
-		pos = 1;
-		ptr = drive_text + pos * LED_STRING_WIDTH;
-		if (pause_emulation)
-			on = 0;
-		else
-			on = 1;
-		bool m68klabelchange = false;
-		const TCHAR *m68label = _T("CPU");
-		ptr[0] = 0;
-		p = ptr;
-		if (is_ppc_cpu(&currprefs)) {
-			_tcscat(ptr, _T("PPC: "));
-			if (ppc_state == PPC_STATE_ACTIVE)
-				_tcscat(ptr, _T("RUN"));
-			else if (ppc_state == PPC_STATE_CRASH)
-				_tcscat(ptr, _T("CRASH"));
-			else if (ppc_state == PPC_STATE_SLEEP)
-				_tcscat(ptr, _T("SLEEP"));
-			else
-				_tcscat(ptr, _T("STOP"));
-			_tcscat(ptr, _T(" "));
-			p = ptr + _tcslen(ptr);
-			m68label = _T("68k");
-			m68klabelchange = true;
-		}
-		int state = is_x86_cpu(&currprefs);
-		if (state > 0) {
-			_tcscat(ptr, _T("x86: "));
-			if (state == X86_STATE_ACTIVE)
-				_tcscat(ptr, _T("RUN"));
-			else
-				_tcscat(ptr, _T("STOP"));
-			_tcscat(ptr, _T(" "));
-			p = ptr + _tcslen(ptr);
-			m68label = _T("68k");
-			m68klabelchange = true;
-		}
-		if (gui_data.cpu_halted < 0) {
-			if (!m68klabelchange)
-				_tcscpy(p, _T("STOP"));
-			else
-				_tcscat(p, _T(" 68k: STOP"));
-		} else {
-			_stprintf(p, _T("%s: %.0f%%"), m68label, (double)((gui_data.idle) / 10.0));
-		}
-	} else if (led == LED_SND && gui_data.sndbuf_avail) {
-		pos = 0;
-		ptr = drive_text + pos * LED_STRING_WIDTH;
-		if (gui_data.sndbuf_status < 3 && !pause_emulation && !sound_paused()) {
-			_stprintf (ptr, _T("SND: %+.0f%%"), (double)((gui_data.sndbuf) / 10.0));
-		} else {
-			_tcscpy (ptr, _T("SND: -"));
-			center = 1;
-			on = 0;
-		}
-	} else if (led == LED_MD) {
-		pos = 7 + 3;
-		ptr = _tcscpy(drive_text + pos * LED_STRING_WIDTH, _T("NV"));
-	}
-
-	if (on < 0)
+	statusbar_state state;
+	statusbar_get_state(&state);
+	statusbar_item item;
+	if (!statusbar_format(state, led, on, &item))
 		return;
-
-	type = SBT_OWNERDRAW;
+	pos = statusbar_position(led);
 	if (pos >= 0) {
-		ptr[_tcslen(ptr) + 1] = 0;
-		if (center)
-			ptr[_tcslen(ptr) + 1] |= 1;
-		if (on) {
-			ptr[_tcslen(ptr) + 1] |= 2;
+		ptr = drive_text + pos * LED_STRING_WIDTH;
+		_tcscpy(ptr, item.text);
+		ptr[_tcslen(ptr) + 1] = item.flags;
+		type = SBT_OWNERDRAW;
+		if (item.flags & STATUSBAR_ON)
 			type |= SBT_POPOUT;
+		tt = NULL;
+		if (led >= LED_DF0 && led <= LED_DF3) {
+			tt = dfx[led - LED_DF0];
+			_tcscpy(tt, item.tooltip);
 		}
-		if (writing)
-			ptr[_tcslen(ptr) + 1] |= 4;
-		if (playing)
-			ptr[_tcslen(ptr) + 1] |= 8;
-		if (active2)
-			ptr[_tcslen(ptr) + 1] |= 16;
-		if (writeprotected)
-			ptr[_tcslen(ptr) + 1] |= 32;
+
 		pos += window_led_joy_start;
 		PostMessage(mon->hStatusWnd, SB_SETTEXT, (WPARAM)((pos + 1) | type), (LPARAM)ptr);
 		if (tt != NULL)
@@ -23294,7 +24535,7 @@ void gui_message (const TCHAR *format,...)
 	_vsntprintf (msg, sizeof msg / sizeof (TCHAR), format, parms);
 	va_end (parms);
 
-	if (full_property_sheet) {
+	if (full_property_sheet || rp_isactive()) {
 		pre_gui_message (msg);
 		return;
 	}
@@ -23304,6 +24545,7 @@ void gui_message (const TCHAR *format,...)
 		pause_sound ();
 		if (flipflop)
 			ShowWindow(mon->hAmigaWnd, SW_MINIMIZE);
+		rawinput_release();
 	}
 	if (hwnd == NULL)
 		flags |= MB_TASKMODAL;
@@ -23324,6 +24566,7 @@ void gui_message (const TCHAR *format,...)
 		reset_sound ();
 		resume_sound ();
 		setmouseactive(0, focuso > 0 ? 1 : 0);
+		rawinput_alloc();
 	}
 }
 
@@ -23347,9 +24590,11 @@ void pre_gui_message (const TCHAR *format,...)
 	if (msg[_tcslen (msg) - 1] != '\n')
 		write_log (_T("\n"));
 
-	WIN32GUI_LoadUIString (IDS_ERRORTITLE, szTitle, MAX_DPATH);
-	_tcscat (szTitle, BetaStr);
-	MessageBox (guiDlg, msg, szTitle, MB_OK | MB_TASKMODAL | MB_SETFOREGROUND);
+	if (!rp_isactive()) {
+		WIN32GUI_LoadUIString (IDS_ERRORTITLE, szTitle, MAX_DPATH);
+		_tcscat (szTitle, BetaStr);
+		MessageBox (guiDlg, msg, szTitle, MB_OK | MB_TASKMODAL | MB_SETFOREGROUND);
+	}
 
 }
 
@@ -23378,6 +24623,7 @@ static const int transla[] = {
 	NUMSG_NO_PPC, IDS_NUMSG_NO_PPC,
 	NUMSG_UAEBOOTROM_PPC, IDS_NUMSG_UAEBOOTROM_PCC,
 	NUMSG_NOMEMORY, IDS_NUMSG_NOMEMORY,
+	NUMSG_INPUT_NONE, IDS_NONE2,
 	-1
 };
 

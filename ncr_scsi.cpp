@@ -14,23 +14,21 @@
 #define NCR_DEBUG 0
 
 #include "options.h"
-#include "uae.h"
 #include "memory.h"
 #include "rommgr.h"
-#include "custom.h"
 #include "newcpu.h"
 #include "ncr_scsi.h"
 #include "scsi.h"
 #include "filesys.h"
 #include "zfile.h"
-#include "blkdev.h"
 #include "cpuboard.h"
+#ifdef WITH_QEMU_CPU
 #include "qemuvga/qemuuaeglue.h"
 #include "qemuvga/queue.h"
 #include "qemuvga/scsi/scsi.h"
-#include "autoconf.h"
-#include "gui.h"
+#endif
 #include "devices.h"
+#include "a4092.h"
 
 #define BOARD_SIZE 16777216
 
@@ -55,6 +53,7 @@ struct ncr_state
 {
 	int id;
 	bool newncr;
+	struct a4092_state *a4092;
 	DeviceState devobject;
 	SCSIDevice *scsid[8];
 	SCSIBus scsibus;
@@ -103,6 +102,7 @@ static void freencrunit(struct ncr_state *ncr)
 		freescsi (ncr->scsid[ch]);
 		ncr->scsid[ch] = NULL;
 	}
+	a4092_free(ncr->a4092);
 	xfree(ncr->rom);
 	if (ncr->self_ptr)
 		*ncr->self_ptr = NULL;
@@ -162,6 +162,7 @@ static struct ncr_state *ncr_bppc;
 static struct ncr_state *ncr_cpuboard;
 static struct ncr_state *ncr_we;
 static struct ncr_state *ncr_a4000t;
+static struct ncr_state *ncra4092[MAX_DUPLICATE_EXPANSION_BOARDS];
 static struct ncr_state *ncra4091[MAX_DUPLICATE_EXPANSION_BOARDS];
 static struct ncr_state *ncr_wildfire;
 static struct ncr_state *ncr_zeus040;
@@ -428,7 +429,7 @@ static void ncr_io_bput(struct ncr_state *ncr, uaecptr addr, uae_u32 val)
 	lsi_mmio_write(ncr->devobject.lsistate, beswap(addr), val, 1);
 }
 
-static void ncr710_io_bput(struct ncr_state *ncr, uaecptr addr, uae_u32 val)
+void ncr710_io_bput(struct ncr_state *ncr, uaecptr addr, uae_u32 val)
 {
 	addr &= ncr->io_mask;
 	lsi710_mmio_write(ncr->devobject.lsistate, beswap(addr), val, 1);
@@ -446,10 +447,27 @@ void cpuboard_ncr720_io_bput(uaecptr addr, uae_u32 v)
 	lsi_mmio_write(ncr->devobject.lsistate, beswap(addr), v, 1);
 }
 
+static int a4092_irq_vector(int autovector)
+{
+	for (int i = 0; i < MAX_DUPLICATE_EXPANSION_BOARDS; i++) {
+		const struct ncr_state *ncr = ncra4092[i];
+		if (ncr && ncr->configured && ncr->irq) {
+			int vector = a4092_assigned_vector(ncr->a4092);
+			if (vector >= 0)
+				return vector;
+		}
+	}
+	return -1;
+}
+
 static void ncr_bput2 (struct ncr_state *ncr, uaecptr addr, uae_u32 val)
 {
 	uae_u32 v = val;
 	addr &= ncr->board_mask;
+	if (ncr->a4092) {
+		a4092_io_write(ncr->a4092, addr, val);
+		return;
+	}
 
 	if (ncr == ncr_magnum40 && addr >= 0xa000 && addr <= 0xa200) {
 		int reg = (addr >> 4) & 31;
@@ -505,7 +523,7 @@ static uae_u32 ncr_io_bget(struct ncr_state *ncr, uaecptr addr)
 	return (uae_u32)lsi_mmio_read(ncr->devobject.lsistate, beswap(addr), 1);
 }
 
-static uae_u32 ncr710_io_bget(struct ncr_state *ncr, uaecptr addr)
+uae_u32 ncr710_io_bget(struct ncr_state *ncr, uaecptr addr)
 {
 	addr &= ncr->io_mask;
 	return (uae_u32)lsi710_mmio_read(ncr->devobject.lsistate, beswap(addr), 1);
@@ -533,6 +551,8 @@ static uae_u32 ncr_bget2 (struct ncr_state *ncr, uaecptr addr)
 	uae_u32 v = 0;
 
 	addr &= ncr->board_mask;
+	if (ncr->a4092)
+		return a4092_io_read(ncr->a4092, addr);
 	if (ncr->rom && addr >= ncr->rom_start && addr < ncr->rom_end)
 		return read_rombyte (ncr, addr - ncr->rom_offset);
 
@@ -710,24 +730,38 @@ uae_u32 ncr815_io_bget_wildfire(uaecptr addr)
 static void REGPARAM2 ncr_generic_bput (uaecptr addr, uae_u32 b)
 {
 	struct ncr_state *ncr = getscsiboard(addr);
+	if (ncr && ncr->a4092 && ncr->configured && !(addr & A4091_IO_OFFSET)) {
+		a4092_flash_access(ncr->a4092, addr, 1, true, b);
+		return;
+	}
 	if (ncr)
 		ncr_bput(ncr, addr, b);
 }
 static void REGPARAM2 ncr_generic_wput (uaecptr addr, uae_u32 b)
 {
 	struct ncr_state *ncr = getscsiboard(addr);
+	if (ncr && ncr->a4092 && ncr->configured && !(addr & A4091_IO_OFFSET)) {
+		a4092_flash_access(ncr->a4092, addr, 2, true, b);
+		return;
+	}
 	if (ncr)
 		ncr_wput(ncr, addr, b);
 }
 static void REGPARAM2 ncr_generic_lput (uaecptr addr, uae_u32 b)
 {
 	struct ncr_state *ncr = getscsiboard(addr);
+	if (ncr && ncr->a4092 && ncr->configured && !(addr & A4091_IO_OFFSET)) {
+		a4092_flash_access(ncr->a4092, addr, 4, true, b);
+		return;
+	}
 	if (ncr)
 		ncr_lput(ncr, addr, b);
 }
 static uae_u32 REGPARAM2 ncr_generic_bget (uaecptr addr)
 {
 	struct ncr_state *ncr = getscsiboard(addr);
+	if (ncr && ncr->a4092 && ncr->configured && !(addr & A4091_IO_OFFSET))
+		return a4092_flash_access(ncr->a4092, addr, 1, false, 0);
 	if (ncr)
 		return ncr_bget(ncr, addr);
 	return 0;
@@ -735,6 +769,8 @@ static uae_u32 REGPARAM2 ncr_generic_bget (uaecptr addr)
 static uae_u32 REGPARAM2 ncr_generic_wget (uaecptr addr)
 {
 	struct ncr_state *ncr = getscsiboard(addr);
+	if (ncr && ncr->a4092 && ncr->configured && !(addr & A4091_IO_OFFSET))
+		return a4092_flash_access(ncr->a4092, addr, 2, false, 0);
 	if (ncr)
 		return ncr_wget(ncr, addr);
 	return 0;
@@ -742,6 +778,8 @@ static uae_u32 REGPARAM2 ncr_generic_wget (uaecptr addr)
 static uae_u32 REGPARAM2 ncr_generic_lget (uaecptr addr)
 {
 	struct ncr_state *ncr = getscsiboard(addr);
+	if (ncr && ncr->a4092 && ncr->configured && !(addr & A4091_IO_OFFSET))
+		return a4092_flash_access(ncr->a4092, addr, 4, false, 0);
 	if (ncr)
 		return ncr_lget(ncr, addr);
 	return 0;
@@ -870,11 +908,14 @@ static void ncr_reset_board (struct ncr_state *ncr)
 	if (!ncr)
 		return;
 	ncr->irq = false;
+	if (ncr->a4092)
+		a4092_reset(ncr->a4092);
 
 	device_add_rethink(ncr_rethink);
-	device_add_exit(ncr_free);
+	device_add_exit(ncr_free, NULL);
 	device_add_vsync_pre(ncr_vsync);
 	device_add_reset(ncr_reset);
+	device_add_intrevector(a4092_irq_vector, 24 + 2);
 }
 
 // 01010040
@@ -998,6 +1039,29 @@ bool ncr710_a4091_autoconfig_init (struct autoconfig_info *aci)
 	return true;
 }
 
+bool ncr710_a4092_autoconfig_init(struct autoconfig_info *aci)
+{
+	aci->autoconfigp = a4092_autoconfig;
+	device_add_reset(ncr_reset);
+	if (!aci->doinit)
+		return true;
+	struct ncr_state *ncr = getscsi(aci->rc);
+	if (!ncr)
+		return false;
+	if (!ncr->a4092) {
+		ncr->a4092 = a4092_new(ncr, aci->rc);
+		if (!ncr->a4092)
+			return false;
+	}
+	memset(ncr->acmemory, 0xff, sizeof ncr->acmemory);
+	for (int i = 0; i < 16; i++)
+		ew(ncr, i * 4, a4092_autoconfig[i]);
+	ncr->enabled = true;
+	ncr_reset_board(ncr);
+	aci->addrbank = &ncr_bank_generic;
+	return true;
+}
+
 static const uae_u8 zeus040_autoconfig[16] = {
 	0xd1, 0x96, 0x40, 0x00, 0x07, 0xea, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00
 };
@@ -1074,6 +1138,33 @@ bool ncr710_magnum40_autoconfig_init(struct autoconfig_info *aci)
 	return true;
 }
 
+bool ncr710_draco_init(struct autoconfig_info *aci)
+{
+#ifdef WITH_DRACO
+	device_add_reset(ncr_reset);
+	if (!aci->doinit) {
+		return true;
+	}
+
+	struct ncr_state *ncr = getscsi(aci->rc);
+	if (!ncr)
+		return false;
+
+	ncr->enabled = true;
+	ncr->io_start = 0;
+	ncr->io_end = 0xffff;
+	ncr->io_mask = 0x7f;
+
+	ncr_reset_board(ncr);
+
+	aci->addrbank = &ncr_bank_generic;
+	return true;
+#else
+	return false;
+#endif
+}
+
+
 static void allocscsidevice(struct ncr_state *ncr, int ch, struct scsi_data *handle, int uae_unitnum)
 {
 	handle->privdata = ncr;
@@ -1083,39 +1174,16 @@ static void allocscsidevice(struct ncr_state *ncr, int ch, struct scsi_data *han
 	handle->uae_unitnum = uae_unitnum;
 }
 
-static void add_ncr_scsi_hd (struct ncr_state *ncr, int ch, struct hd_hardfiledata *hfd, struct uaedev_config_info *ci, int uae_unitnum)
+static void add_ncr_scsi_device(struct ncr_state *ncr, int ch, struct uaedev_config_info *ci, struct romconfig *rc)
 {
 	struct scsi_data *handle = NULL;
 
-	freescsi (ncr->scsid[ch]);
+	freescsi(ncr->scsid[ch]);
 	ncr->scsid[ch] = NULL;
-	if (!add_scsi_hd(&handle, ch, hfd, ci))
+	if (!add_scsi_device(&handle, ch, ci, rc)) {
 		return;
-	allocscsidevice(ncr, ch, handle, uae_unitnum);
-	ncr->enabled = true;
-}
-
-static void add_ncr_scsi_cd (struct ncr_state *ncr, int ch, int unitnum, int uae_unitnum)
-{
-	struct scsi_data *handle = NULL;
-
-	freescsi (ncr->scsid[ch]);
-	ncr->scsid[ch] = NULL;
-	if (!add_scsi_cd(&handle, ch, unitnum))
-		return;
-	allocscsidevice(ncr, ch, handle, uae_unitnum);
-	ncr->enabled = true;
-}
-
-static void add_ncr_scsi_tape (struct ncr_state *ncr, int ch, const TCHAR *tape_directory, bool readonly, int uae_unitnum)
-{
-	struct scsi_data *handle = NULL;
-
-	freescsi (ncr->scsid[ch]);
-	ncr->scsid[ch] = NULL;
-	if (!add_scsi_tape(&handle, ch, tape_directory, readonly))
-		return;
-	allocscsidevice(ncr, ch, handle, uae_unitnum);
+	}
+	allocscsidevice(ncr, ch, handle, ci->uae_unitnum);
 	ncr->enabled = true;
 }
 
@@ -1127,12 +1195,7 @@ static void ncr_add_scsi_unit(struct ncr_state **ncrp, int ch, struct uaedev_con
 	ncr->newncr = newncr;
 	ncr_init_board(ncr);
 	if (ch >= 0 && ncr) {
-		if (ci->type == UAEDEV_CD)
-			add_ncr_scsi_cd (ncr, ch, ci->device_emu_unit, ci->uae_unitnum);
-		else if (ci->type == UAEDEV_TAPE)
-			add_ncr_scsi_tape (ncr, ch, ci->rootdir, ci->readonly, ci->uae_unitnum);
-		else if (ci->type == UAEDEV_HDF)
-			add_ncr_scsi_hd (ncr, ch, NULL, ci, ci->uae_unitnum);
+		add_ncr_scsi_device(ncr, ch, ci, rc);
 	}
 }
 
@@ -1171,6 +1234,11 @@ void quikpak_add_scsi_unit(int ch, struct uaedev_config_info *ci, struct romconf
 	ncr_add_scsi_unit(&ncr_cpuboard, ch, ci, rc, true);
 }
 
+
+void a4092_add_scsi_unit(int ch, struct uaedev_config_info *ci, struct romconfig *rc)
+{
+	ncr_add_scsi_unit(&ncra4092[ci->controller_type_unit], ch, ci, rc, false);
+}
 
 void a4091_add_scsi_unit (int ch, struct uaedev_config_info *ci, struct romconfig *rc)
 {
@@ -1221,6 +1289,18 @@ void magnum40_add_scsi_unit(int ch, struct uaedev_config_info *ci, struct romcon
 	ncr_magnum40->irq_func = set_irq6;
 	ncr_magnum40->irqlevel = true;
 	ncr_magnum40->z2 = true;
+}
+
+extern void draco_set_scsi_irq(int, int);
+
+void draco_add_scsi_unit(int ch, struct uaedev_config_info *ci, struct romconfig *rc)
+{
+#ifdef WITH_DRACO
+	ncr_add_scsi_unit(&ncr_cpuboard, ch, ci, rc, false);
+	ncr_cpuboard->irq_func = draco_set_scsi_irq;
+	ncr_cpuboard->irqlevel = true;
+	ncr_cpuboard->bank = &ncr_bank_generic;
+#endif
 }
 
 #endif

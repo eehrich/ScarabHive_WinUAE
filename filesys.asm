@@ -29,6 +29,7 @@
 ; 2016.01.14 'Indirect' boot ROM trap support.
 ; 2018.03.22 Segment tracking
 ; 2018.07.08 68060 FPU disable
+; 2026.03.15 clocksync from exter_do
 
 AllocMem = -198
 FreeMem = -210
@@ -618,6 +619,14 @@ exter_task:
 exter_task_wait
 	move.l #$100,d0
 	jsr -$13e(a6) ;Wait
+	move.l a5,d0
+	bne.s .gottimer
+	lea tim_dev(pc),a0
+	moveq #0,d0
+	moveq #0,d1
+	bsr.w allocdevice
+	move.l d0,a5
+.gottimer
 	bsr.s exter_do
 	bra.s exter_task_wait
 
@@ -680,8 +689,16 @@ EXTT_shellexec
 	bra.w EXTT_loop
 EXTT_shellexec2
 	cmp.w #7,d0
-	bgt.w EXTT_loop
+	bgt.s EXTT_clocksync
 	bsr.s doshellexecute2
+	bra.w EXTT_loop
+EXTT_clocksync
+	cmp.w #8,d0
+	bgt.w EXTT_loop
+	move.l a5,a1
+	move.l a1,d0
+	beq.w EXTT_loop
+	bsr clockreset
 	bra.w EXTT_loop
 
 doshellexecute
@@ -810,6 +827,7 @@ shellexecproc2
 	add.l a2,a2
 	add.l a2,a2
 	move.l (a2),d0
+	and.l #~$00202020,d0
 	cmp.l #$03535953,d0 ;\03SYS
 	bne.s .nosys
 	tst.l 168(a0)
@@ -818,6 +836,7 @@ shellexecproc2
 	bra.s .noassign
 .nosys
 	swap d0
+	and.w #~$0020,d0
 	cmp.w #$0154,d0 ;\01T
 	bne.s .noassign
 	moveq #1,d2
@@ -999,16 +1018,18 @@ shellexecproc2
 .nof1
 
 	move.l a3,sp
-.seproc6
 	exg d6,a6
+.seproc6
 
 	move.w #$FF50,d0 ; exter_int_helper
 	bsr.w getrtbaselocal
 	moveq #33,d0
 	move.l d5,d1
-	move.l a4,a1
+	tst.l 32(a4)
+	beq.s .nostat
 	; return status
 	jsr (a0)
+.nostat
 
 	move.l d6,a1
 	jsr -$19e(a6)
@@ -1249,10 +1270,14 @@ setup_exter:
 	lea.l exter_server_new(pc),a0
 	move.l a0,18(a1)
 	move.w #$0214,8(a1)
-	cmp.w #35,20(a6)
-	bcc.s .high
+	cmp.w #34,20(a6) ; ==1.3
+	beq.s .ks13
+	cmp.w #33,20(a6) ; !=1.2
+	bne.s .notks1312
+.ks13
 	move.w #$02ff,8(a1)
-.high
+.notks1312
+
 	moveq #3,d0
 	jsr -168(a6) ; AddIntServer
 
@@ -2059,12 +2084,12 @@ addfsonthefly ; d1 = fs index
 	movem.l (sp)+,d2-d7/a2-a6
 	rts
 
+	; a1 = timer.device
 clockreset:
 	move.w #$ff58,d0 ; fsmisc_helper
 	bsr.w getrtbaselocal
 	moveq #3,d0 ; get time
 	jsr (a0)
-	move.l 168(a3),a1
 	move.l d0,32(a1)
 	beq.s .cr
 	moveq #0,d0
@@ -2072,7 +2097,8 @@ clockreset:
 	move.w #11,28(a1) ;TR_SETSYSTIME
 	move.b #1,30(a1) ;IOF_QUICK
 	jsr -$01c8(a6) ;DoIO
-.cr	rts
+.cr
+	rts
 
 filesys_mainloop:
 	moveq #0,d7
@@ -2201,6 +2227,7 @@ FSML_loop:
 	; clock reset
 	btst #0,173(a3)
 	beq.s .noclk
+	move.l 168(a3),a1
 	bsr.w clockreset
 	bclr #0,173(a3)
 .noclk
@@ -2620,6 +2647,7 @@ MH_END = (MH_DATAPTR+4)
 
 MH_MOUSEHACK = 0
 MH_TABLET = 1
+MH_INIT = 6
 MH_ACTIVE = 7
 
 TAG_USER   equ $80000000
@@ -2985,38 +3013,8 @@ mhloop:
 
 	bsr.w mhdoio
 
-.notablet
-	move.b MH_E(a4),d0
-	btst #MH_TABLET,d0
-	bne.s .yestablet
-	btst #MH_MOUSEHACK,d0
-	beq.w mhloop
-.yestablet
-
-	move.l MH_FOO_INTBASE(a3),a0
-
-	move.w MH_ABSX(a4),d0
-	move.w 34+14(a0),d1
-	add.w d1,d1
-	sub.w d1,d0
-	bpl.s .xn
-	moveq #0,d0
-.xn
-	move.w d0,10(a2)	;ie_Addr/X
-
-	move.w MH_ABSY(a4),d0
-	move.w 34+12(a0),d1
-	add.w d1,d1
-	sub.w d1,d0
-	bpl.s .yn
-	moveq #0,d0
-.yn
-	move.w d0,12(a2)	;ie_Addr/Y
-
-	btst #MH_TABLET,MH_E(a4)
-	beq.s .notablet2
-
 	;create mouse button events if button state changed
+	clr.l 10(a2)
 	move.w #$68,d3 ;IECODE_LBUTTON->IECODE_RBUTTON->IECODE_MBUTTON
 	moveq #1,d2
 	move.l MH_BUTTONBITS(a4),d4
@@ -3036,6 +3034,7 @@ mhloop:
 .butdown
 	move.w d1,6(a2) ;ie_Code
 	bsr.w buttonstoqual
+	or.w #$8000,8(a2) ;IEQUALIFIER_RELATIVEMOUSE
 
 	bsr.w mhdoio
 
@@ -3046,9 +3045,34 @@ mhloop:
 	bne.s .nextbut
 	move.l d4,MH_FOO_BUTTONS(a3)
 
-.notablet2
-	btst #MH_MOUSEHACK,MH_E(a4)
+	bra.w mhloop
+
+.notablet
+	move.b MH_E(a4),d0
+	btst #MH_MOUSEHACK,d0
 	beq.w mhloop
+
+	; mousehack mode
+
+	move.l MH_FOO_INTBASE(a3),a0
+
+	move.w MH_ABSX(a4),d0
+	move.w 34+14(a0),d1 ;DxOffset
+	add.w d1,d1
+	sub.w d1,d0
+	bpl.s .xn
+	moveq #0,d0
+.xn
+	move.w d0,10(a2)	;ie_xy/X
+
+	move.w MH_ABSY(a4),d0
+	move.w 34+12(a0),d1 ;DyOffset
+	add.w d1,d1
+	sub.w d1,d0
+	bpl.s .yn
+	moveq #0,d0
+.yn
+	move.w d0,12(a2)	;ie_xy/Y
 
 	move.w #$0400,4(a2) ;IECLASS_POINTERPOS
 	clr.w 6(a2) ;ie_Code
@@ -3092,11 +3116,13 @@ buttonstoqual:
 	rts
 
 mousehackint:
+	move.l MH_DATAPTR(a1),a0
+	btst #MH_ACTIVE,MH_E(a0)
+	beq.s .l3
 	tst.l MH_IO(a1)
 	beq.s .l1
 	tst.l MH_TM(a1)
 	beq.s .l1
-	move.l MH_DATAPTR(a1),a0
 	move.w MH_CNT(a0),d0
 	cmp.w MH_FOO+MH_FOO_CNT(a1),d0
 	beq.s .l2

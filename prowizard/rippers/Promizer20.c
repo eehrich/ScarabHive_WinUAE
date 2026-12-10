@@ -1,5 +1,4 @@
 
-
 /* testPM2() */
 /* Rip_PM20() */
 /* Depack_PM20() */
@@ -8,11 +7,21 @@
 #include "extern.h"
 
 
-short testPM2 ( void )
+int16_t	 testPM2 ( void )
 {
+  unsigned long available, ref_offset, pat_data_size;
+  unsigned long ref_table_size, sample_offset, sample_size, max_ref, pos;
+  unsigned long pattern_pos, pattern_count, note_count, ref, entry;
+  unsigned long effect, pattern_break;
+
   PW_Start_Address = PW_i;
   /* test 1 */
-  if ( (PW_Start_Address + 5714) > PW_in_size )
+  if ( (PW_Start_Address < 0) || (PW_Start_Address > PW_in_size) )
+  {
+    return BAD;
+  }
+  available = (unsigned long)(PW_in_size - PW_Start_Address);
+  if ( available < 5714 )
   {
     return BAD;
   }
@@ -29,6 +38,93 @@ short testPM2 ( void )
   /* test 3 */
   if ( in_data[PW_Start_Address+5461] > 0x40 )
     /* testing a volume */
+  {
+    return BAD;
+  }
+
+  /* Validate every input-derived size used by Depack_PM20(). */
+  if ( (((in_data[PW_Start_Address+5200]*256) +
+          in_data[PW_Start_Address+5201]) / 2) > 128 )
+  {
+    return BAD;
+  }
+
+  ref_offset = ((unsigned long)in_data[PW_Start_Address+5710] << 24) |
+               ((unsigned long)in_data[PW_Start_Address+5711] << 16) |
+               ((unsigned long)in_data[PW_Start_Address+5712] << 8) |
+               (unsigned long)in_data[PW_Start_Address+5713];
+  if ( (ref_offset < 516) || (ref_offset > available - 5198) )
+  {
+    return BAD;
+  }
+  pat_data_size = ref_offset - 516;
+  if ( (pat_data_size & 1) || (pat_data_size > 32768) )
+  {
+    return BAD;
+  }
+
+  max_ref = 0;
+  for ( pos=0 ; pos<pat_data_size ; pos+=2 )
+  {
+    ref = ((unsigned long)in_data[PW_Start_Address+5714+pos] << 8) |
+          (unsigned long)in_data[PW_Start_Address+5715+pos];
+    if ( ref > max_ref )
+      max_ref = ref;
+  }
+  /* Depack_PM20() stores the maximum plus one in a signed int16_t. */
+  if ( max_ref > 0x7ffe )
+  {
+    return BAD;
+  }
+  ref_table_size = (max_ref + 1) * 4;
+  if ( ref_table_size > available - (5198 + ref_offset) )
+  {
+    return BAD;
+  }
+
+  /* Account for pattern-break skips before Depack_PM20() writes Pattern. */
+  pattern_pos = pattern_count = note_count = pattern_break = 0;
+  for ( pos=0 ; pos<pat_data_size ; pos+=2 )
+  {
+    if ( (pattern_pos % 1024) == 0 )
+    {
+      if ( pattern_count >= 64 )
+        return BAD;
+      pattern_count++;
+    }
+    if ( pattern_pos > 65532 )
+      return BAD;
+    ref = ((unsigned long)in_data[PW_Start_Address+5714+pos] << 8) |
+          (unsigned long)in_data[PW_Start_Address+5715+pos];
+    entry = PW_Start_Address + 5198 + ref_offset + ref * 4;
+    if ( (in_data[entry+1] / 2) >= 37 )
+      return BAD;
+    effect = in_data[entry+2] & 0x0f;
+    if ( (effect == 0x0d) || (effect == 0x0b) )
+      pattern_break = 1;
+    if ( pattern_break && ((note_count % 4) == 3) )
+    {
+      pattern_pos = (pattern_pos + 1023) & ~1023UL;
+      pattern_break = 0;
+    }
+    else
+      pattern_pos += 4;
+    note_count++;
+  }
+  sample_offset = ((unsigned long)in_data[PW_Start_Address+5706] << 24) |
+                  ((unsigned long)in_data[PW_Start_Address+5707] << 16) |
+                  ((unsigned long)in_data[PW_Start_Address+5708] << 8) |
+                  (unsigned long)in_data[PW_Start_Address+5709];
+  if ( sample_offset > available - 5198 )
+  {
+    return BAD;
+  }
+  sample_size = 0;
+  for ( pos=0 ; pos<31 ; pos++ )
+    sample_size +=
+      ((((unsigned long)in_data[PW_Start_Address+5458+pos*8] << 8) |
+         (unsigned long)in_data[PW_Start_Address+5459+pos*8]) * 2);
+  if ( sample_size > available - (5198 + sample_offset) )
   {
     return BAD;
   }
@@ -82,22 +178,22 @@ void Rip_PM20 ( void )
 
 void Depack_PM20 ( void )
 {
-  //Uchar c1=0x00;
-  short Ref_Max=0;
-  long Pats_Address[128],Pats_Address_infile[128];
-  Uchar NOP=0x00; /* number of pattern */
-  Uchar *ReferenceTable;
-  Uchar *Pattern;
-  long i=0,j;
-  long Total_Sample_Size=0;
-  long PatDataSize=0l;
-  //long SDAV=0l;
-  Uchar FLAG=OFF;
-  Uchar poss[37][2];
-  Uchar Note,Smp;
-  Uchar *Whatever;
-  Uchar *WholePatternData;
-  long Where = PW_Start_Address;
+  /*uint8_t c1=0x00;*/
+  int16_t	 Ref_Max=0;
+  int32_t	 Pats_Address[128],Pats_Address_infile[128];
+  uint8_t NOP=0x00; /* number of pattern */
+  uint8_t *ReferenceTable;
+  uint8_t *Pattern;
+  int32_t	 i=0,j;
+  int32_t	 Total_Sample_Size=0;
+  int32_t	 PatDataSize=0l;
+  /*int32_t	 SDAV=0l;*/
+  uint8_t FLAG=OFF;
+  uint8_t poss[37][2];
+  uint8_t Note,Smp;
+  uint8_t *Whatever;
+  uint8_t *WholePatternData;
+  int32_t	 Where = PW_Start_Address;
   FILE *out;/*,*info;*/
 
   if ( Save_Status == BAD )
@@ -105,14 +201,14 @@ void Depack_PM20 ( void )
 
   fillPTKtable(poss);
 
-  sprintf ( Depacked_OutName , "%ld.mod" , Cpt_Filename-1 );
+  sprintf ( Depacked_OutName , "%d.mod" , Cpt_Filename-1 );
   out = PW_fopen ( Depacked_OutName , "w+b" );
   /*info = fopen ( "info", "w+b");*/
 
   BZERO ( Pats_Address , 128*4 );
   BZERO ( Pats_Address_infile , 128*4 );
 
-  Whatever = (Uchar *) malloc (1085);
+  Whatever = (uint8_t *) malloc (1085);
   BZERO (Whatever, 1085);
 
   /* bypass replaycode routine */
@@ -151,7 +247,7 @@ void Depack_PM20 ( void )
   {
     Pats_Address[i] = (in_data[Where]*256)+in_data[Where+1];
     Where += 2;
-    //printf ( "[%3ld] : %ld\n", i, Pats_Address[i] );
+    /*printf ( "[%3ld] : %ld\n", i, Pats_Address[i] );*/
   }
 
   /* write pattern table */
@@ -196,7 +292,7 @@ void Depack_PM20 ( void )
   Where = PW_Start_Address + PATTERN_DATA;
 
   /* now, reading all pattern data to get the max value of note */
-  WholePatternData = (Uchar *) malloc (PatDataSize+1);
+  WholePatternData = (uint8_t *) malloc (PatDataSize+1);
   BZERO (WholePatternData, PatDataSize+1);
   for ( PW_j=0 ; PW_j<PatDataSize ; PW_j+=2 )
   {
@@ -212,8 +308,8 @@ void Depack_PM20 ( void )
   Where = PW_Start_Address + AFTER_REPLAY_CODE + PW_j;
 
   Ref_Max += 1;  /* coz 1st value is 0 ! */
-  i = Ref_Max * 4; /* coz each block is 4 bytes long */
-  ReferenceTable = (Uchar *) malloc ( i );
+  i = Ref_Max * 4; /* coz each block is 4 bytes int32_t	 */
+  ReferenceTable = (uint8_t *) malloc ( i );
   BZERO ( ReferenceTable, i );
   for ( PW_j=0 ; PW_j<i ; PW_j++) ReferenceTable[PW_j] = in_data[Where+PW_j];
 
@@ -222,7 +318,7 @@ void Depack_PM20 ( void )
 
 
   PW_k=0; /* current note number */
-  Pattern = (Uchar *) malloc (65536);
+  Pattern = (uint8_t *) malloc (65536);
   BZERO (Pattern, 65536);
   i=0;
   PW_l = 1; /* nbr of patterns stored */

@@ -11,7 +11,7 @@
 
 int core_fseek(core_file *file, INT64 offset, int whence)
 {
-	return zfile_fseek(file, offset, whence);
+	return (int)zfile_fseek(file, offset, whence);
 }
 file_error core_fopen(const TCHAR *filename, UINT32 openflags, core_file **file)
 {
@@ -42,6 +42,14 @@ UINT32 core_fwrite(core_file *file, const void *buffer, UINT32 length)
 UINT64 core_ftell(core_file *file)
 {
 	return zfile_ftell(file);
+}
+UINT64 core_fsize(core_file *file)
+{
+	uae_s64 pos = zfile_ftell(file);
+	zfile_fseek(file, 0, SEEK_END);
+	uae_s64 size = zfile_ftell(file);
+	zfile_fseek(file, pos, SEEK_SET);
+	return size < 0 ? 0 : size;
 }
 
 

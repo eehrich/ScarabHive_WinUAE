@@ -17,16 +17,16 @@
 #include "options.h"
 #include "uae.h"
 #include "memory.h"
-#include "custom.h"
 #include "newcpu.h"
-#include "xwin.h"
 #include "autoconf.h"
 #include "traps.h"
 #include "disk.h"
 #include "debug.h"
+#include "gdb_server.h"
 #include "gensound.h"
 #include "picasso96.h"
 #include "filesys.h"
+#include "gayle.h"
 
 /*
 * Returns UAE Version
@@ -68,8 +68,8 @@ static uae_u32 emulib_EnableSound (uae_u32 val)
 */
 static uae_u32 emulib_EnableJoystick (uae_u32 val)
 {
-	currprefs.jports[0].id = val & 255;
-	currprefs.jports[1].id = (val >> 8) & 255;
+	currprefs.jports[0].jd[0].id = val & 255;
+	currprefs.jports[1].jd[0].id = (val >> 8) & 255;
 	return 1;
 }
 
@@ -220,7 +220,7 @@ static uae_u32 emulib_GetUaeConfig(TrapContext *ctx, uaecptr place)
 	trap_put_long(ctx, place + 12, fastmem_bank[0].allocated_size);
 	trap_put_long(ctx, place + 16, currprefs.gfx_framerate);
 	trap_put_long(ctx, place + 20, currprefs.produce_sound);
-	trap_put_long(ctx, place + 24, currprefs.jports[0].id | (currprefs.jports[1].id << 8));
+	trap_put_long(ctx, place + 24, currprefs.jports[0].jd[0].id | (currprefs.jports[1].jd[0].id << 8));
 	trap_put_long(ctx, place + 28, currprefs.keyboard_lang);
 	if (disk_empty (0))
 		trap_put_byte(ctx, place + 32, 0);
@@ -390,8 +390,20 @@ static uae_u32 uaelib_demux_common(TrapContext *ctx, uae_u32 ARG0, uae_u32 ARG1,
 		case 85: return native_dos_op(ctx, ARG1, ARG2, ARG3, ARG4);
 		case 86:
 		if (valid_address(ARG1, 1)) {
-			uae_char tmp[MAX_DPATH];
-			trap_get_string(ctx, tmp, ARG1, sizeof tmp);
+			uae_char tmp[1025];
+			int len = 0;
+			while (len < 1024) {
+				uae_u8 v = trap_get_byte(ctx, ARG1 + len);
+				tmp[len++] = v;
+				if (!v)
+					break;
+			}
+			bool truncated = false;
+			if (tmp[len - 1]) {
+				tmp[len] = 0;
+				truncated = trap_get_byte(ctx, ARG1 + len) != 0;
+			}
+			gdb_server_guest_output(tmp, truncated);
 			TCHAR *s = au(tmp);
 			write_log(_T("DBG: %s\n"), s);
 			xfree(s);
@@ -406,6 +418,8 @@ static uae_u32 uaelib_demux_common(TrapContext *ctx, uae_u32 ARG0, uae_u32 ARG1,
 			return d0;
 		}
 		case 88: return debug_barto_cmd(ctx, ARG1, ARG2, ARG3, ARG4, ARG5);
+		case GAYLE_PCMCIA_HOTPLUG_FN: return gayle_pcmcia_hotplug(ARG1);
+
 	}
 	return 0;
 }
@@ -439,7 +453,7 @@ static uae_u32 REGPARAM2 uaelib_demux2 (TrapContext *ctx)
 	return uaelib_demux_common(ctx, ARG0, ARG1, ARG2, ARG3, ARG4, ARG5);
 }
 
-extern int uaelib_debug;
+int uaelib_debug;
 static uae_u32 REGPARAM2 uaelib_demux (TrapContext *ctx)
 {
 	uae_u32 v;

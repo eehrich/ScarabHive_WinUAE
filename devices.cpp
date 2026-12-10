@@ -1,23 +1,33 @@
 #include "sysconfig.h"
 #include "sysdeps.h"
+#include "gdb_server.h"
 
 #include "devices.h"
 
 #include "options.h"
+#include "uae.h"
 #include "threaddep/thread.h"
 #include "memory.h"
 #include "audio.h"
+#ifdef GFXBOARD
 #include "gfxboard.h"
+#endif
 #include "scsi.h"
 #include "scsidev.h"
 #include "sana2.h"
 #include "clipboard.h"
 #include "cpuboard.h"
+#ifdef WITH_SNDBOARD
 #include "sndboard.h"
+#endif
 #include "statusline.h"
+#ifdef WITH_PPC
 #include "uae/ppc.h"
+#endif
+#ifdef CD32
 #include "cd32_fmv.h"
 #include "akiko.h"
+#endif
 #include "disk.h"
 #include "cia.h"
 #include "inputdevice.h"
@@ -29,7 +39,9 @@
 #include "blitter.h"
 #include "xwin.h"
 #include "custom.h"
+#ifdef SERIAL_PORT
 #include "serial.h"
+#endif
 #include "bsdsocket.h"
 #include "uaeserial.h"
 #include "uaeresource.h"
@@ -39,33 +51,66 @@
 #include "gui.h"
 #include "savestate.h"
 #include "uaeexe.h"
+#ifdef WITH_UAENATIVE
 #include "uaenative.h"
+#endif
 #include "tabletlibrary.h"
+#ifdef WITH_LUA
 #include "luascript.h"
+#endif
+#ifdef DRIVESOUND
 #include "driveclick.h"
+#endif
+#ifdef WITH_X86
 #include "x86.h"
+#endif
 #include "ethernet.h"
 #include "drawing.h"
+#ifdef VIDEOGRAB
 #include "videograb.h"
-#include "rommgr.h"
-#include "newcpu.h"
+#endif
+#ifdef WITH_MIDIEMU
+#include "midiemu.h"
+#endif
 #ifdef RETROPLATFORM
 #include "rp.h"
 #endif
+#ifdef WITH_DRACO
+#include "draco.h"
+#endif
+#ifdef WITH_DSP
+#include "dsp3210/dsp_glue.h"
+#endif
+#include "keyboard_mcu.h"
 #include "barto_gdbserver.h"
 
 #define MAX_DEVICE_ITEMS 64
 
-static void add_device_item(DEVICE_VOID *pp, int *cnt, DEVICE_VOID p)
+static int add_device_item(DEVICE_VOID *pp, int *cnt, DEVICE_VOID p)
 {
+	int idx = *cnt;
 	for (int i = 0; i < *cnt; i++) {
 		if (pp[i] == p)
-			return;
+			return i;
 	}
-	if (*cnt >= MAX_DEVICE_ITEMS) {
-		return;
+	if (idx >= MAX_DEVICE_ITEMS) {
+		return -1;
 	}
 	pp[(*cnt)++] = p;
+	return idx;
+}
+static int add_device_item(DEVICE_INTV *pp, int *cnt, DEVICE_INTV p)
+{
+	int idx = *cnt;
+	for (int i = 0; i < *cnt; i++) {
+		if (pp[i] == p)
+			return i;
+	}
+	if (idx >= MAX_DEVICE_ITEMS) {
+		return -1;
+	}
+	pp[(*cnt)++] = p;
+	return idx;
 }
 static void execute_device_items(DEVICE_VOID *pp, int cnt)
 {
@@ -74,6 +119,7 @@ static void execute_device_items(DEVICE_VOID *pp, int cnt)
 	}
 }
 
+static uae_sem_t thread_sema;
 static int device_configs_cnt;
 static DEVICE_VOID device_configs[MAX_DEVICE_ITEMS];
 static int device_vsync_pre_cnt;
@@ -86,9 +132,40 @@ static int device_rethink_cnt;
 static DEVICE_VOID device_rethinks[MAX_DEVICE_ITEMS];
 static int device_leave_cnt;
 static DEVICE_VOID device_leaves[MAX_DEVICE_ITEMS];
+static int device_leave_early_cnt;
+static DEVICE_VOID device_leaves_early[MAX_DEVICE_ITEMS];
 static int device_resets_cnt;
 static DEVICE_INT device_resets[MAX_DEVICE_ITEMS];
 static bool device_reset_done[MAX_DEVICE_ITEMS];
+static int device_callbacks_cnt;
+static DEVICE_VOID device_callbacks[MAX_DEVICE_ITEMS];
+static int device_intrevector_cnt;
+static DEVICE_INTV device_intrevectors[MAX_DEVICE_ITEMS];
+static int device_intrevectors_data[MAX_DEVICE_ITEMS + 1];
+
+void device_call_main_thread_callbacks(void)
+{
+	uae_sem_wait(&thread_sema);
+	DEVICE_VOID device_callbacks_tmp[MAX_DEVICE_ITEMS];
+	int device_callbacks_cnt_tmp = device_callbacks_cnt;
+	memcpy(device_callbacks_tmp, device_callbacks, sizeof(DEVICE_VOID) * device_callbacks_cnt);
+	device_callbacks_cnt = 0;
+	uae_sem_post(&thread_sema);
+	execute_device_items(device_callbacks_tmp, device_callbacks_cnt_tmp);
+}
+
+// queues function for execution from main thread if called from another thread
+void device_add_main_thread_callback(DEVICE_VOID p)
+{
+	if (is_mainthread()) {
+		p();
+	} else {
+		uae_sem_wait(&thread_sema);
+		add_device_item(device_callbacks, &device_callbacks_cnt, p);
+		set_special(SPCFLAG_CALLBACK);
+		uae_sem_post(&thread_sema);
+	}
+}
 
 static void reset_device_items(void)
 {
@@ -99,6 +176,8 @@ static void reset_device_items(void)
 	device_rethink_cnt = 0;
 	device_resets_cnt = 0;
 	device_leave_cnt = 0;
+	device_leave_early_cnt = 0;
+	device_intrevector_cnt = 0;
 	memset(device_reset_done, 0, sizeof(device_reset_done));
 }
 
@@ -122,9 +201,21 @@ void device_add_check_config(DEVICE_VOID p)
 {
 	add_device_item(device_configs, &device_configs_cnt, p);
 }
-void device_add_exit(DEVICE_VOID p)
+void device_add_intrevector(DEVICE_INTV p, int vector)
 {
-	add_device_item(device_leaves, &device_leave_cnt, p);
+	int idx = add_device_item(device_intrevectors, &device_intrevector_cnt, p);
+	if (idx >= 0) {
+		device_intrevectors_data[idx] = vector;
+	}
+}
+void device_add_exit(DEVICE_VOID p, DEVICE_VOID p2)
+{
+	if (p != NULL) {
+		add_device_item(device_leaves, &device_leave_cnt, p);
+	}
+	if (p2 != NULL) {
+		add_device_item(device_leaves_early, &device_leave_early_cnt, p2);
+	}
 }
 void device_add_reset(DEVICE_INT p)
 {
@@ -143,6 +234,19 @@ void device_add_reset_imm(DEVICE_INT p)
 	device_reset_done[device_resets_cnt] = true;
 	device_resets[device_resets_cnt++] = p;
 	p(1);
+}
+
+int device_check_intrevector(int vector)
+{
+	for (int i = 0; i < device_intrevector_cnt; i++) {
+		if (device_intrevectors_data[i] == vector) {
+			int v = device_intrevectors[i](vector);
+			if (v >= 0) {
+				return v;
+			}
+		}
+	}
+	return vector;
 }
 
 void device_check_config(void)
@@ -168,13 +272,22 @@ void devices_reset_ext(int hardreset)
 
 void devices_reset(int hardreset)
 {
+	gdb_server_reset();
 	memset(device_reset_done, 0, sizeof(device_reset_done));
 	// must be first
 	init_eventtab();
 	init_shm();
+
+#ifdef GFXBOARD
+	// must be before memory_reset()
+	gfxboard_reset();
+#endif
 	memory_reset();
+#ifdef AUTOCONFIG
+	rtarea_reset();
+#endif
 	DISK_reset();
-	CIA_reset();
+	CIA_reset(hardreset);
 	a1000_reset();
 #ifdef JIT
 	compemu_reset();
@@ -188,13 +301,11 @@ void devices_reset(int hardreset)
 	scsidev_reset();
 	scsidev_start_threads();
 #endif
-#ifdef GFXBOARD
-	gfxboard_reset ();
-#endif
 #ifdef DRIVESOUND
 	driveclick_reset();
 #endif
 	ethernet_reset();
+	reset_traps();
 #ifdef FILESYS
 	filesys_prepare_reset();
 	filesys_reset();
@@ -216,12 +327,17 @@ void devices_reset(int hardreset)
 	dongle_reset();
 	sampler_init();
 	device_func_reset();
-#ifdef AUTOCONFIG
-	rtarea_reset();
-#endif
 #ifdef RETROPLATFORM
 	rp_reset();
 #endif
+	keymcu_reset();
+	keymcu2_reset();
+	keymcu3_reset();
+
+	uae_sem_wait(&thread_sema);
+	device_callbacks_cnt = 0;
+	uae_sem_post(&thread_sema);
+
 	uae_int_requested = 0;
 }
 
@@ -250,10 +366,12 @@ void devices_hsync(void)
 {
 	DISK_hsync();
 	audio_hsync();
-	CIA_hsync_prehandler();
+	blitter_hsync();
 
 	decide_blitter(-1);
+#ifdef SERIAL_PORT
 	serial_hsynchandler();
+#endif
 
 	execute_device_items(device_hsyncs, device_hsync_cnt);
 }
@@ -277,29 +395,43 @@ void devices_rethink(void)
 void devices_update_sound(float clk, float syncadjust)
 {
 	update_sound (clk);
+#ifdef WITH_SNDBOARD
 	update_sndboard_sound (clk / syncadjust);
+#endif
 	update_cda_sound(clk / syncadjust);
+#ifdef WITH_X86
 	x86_update_sound(clk / syncadjust);
+#endif
+#ifdef WITH_MIDIEMU
+	midi_update_sound(clk / syncadjust);
+#endif
 }
 
 void devices_update_sync(float svpos, float syncadjust)
 {
+#ifdef CD32
 	cd32_fmv_set_sync(svpos, syncadjust);
+#endif
 }
 
 void virtualdevice_free(void)
 {
+	gdb_server_close();
 #ifdef WITH_PPC
 	// must be first
 	uae_ppc_free();
 #endif
+
+	execute_device_items(device_leaves_early, device_leave_early_cnt);
+
+	reset_traps();
+	free_traps();
 #ifdef FILESYS
 	filesys_cleanup();
 #endif
 #ifdef BSDSOCKET
 	bsdlib_reset();
 #endif
-	free_traps();
 	sampler_free();
 	inputdevice_close();
 	DISK_free();
@@ -315,15 +447,25 @@ void virtualdevice_free(void)
 #ifdef WITH_LUA
 	uae_lua_free();
 #endif
+#ifdef GFXBOARD
 	gfxboard_free();
+#endif
 	savestate_free();
 	memory_cleanup();
+	rtarea_free();
 	free_shm();
 	cfgfile_addcfgparam(0);
+#ifdef DRIVESOUND
 	driveclick_free();
+#endif
 	ethernet_enumerate_free();
-	rtarea_free();
-
+	drawing_free();
+#ifdef WITH_DRACO
+	draco_free();
+#endif
+	keymcu_free();
+	keymcu2_free();
+	keymcu3_free();
 	execute_device_items(device_leaves, device_leave_cnt);
 }
 
@@ -338,10 +480,19 @@ void do_leave_program (void)
 	SDL_Quit();
 #endif
 	machdep_free();
+
+	if (thread_sema) {
+		uae_sem_destroy(&thread_sema);
+		thread_sema = NULL;
+	}
 }
 
 void virtualdevice_init (void)
 {
+	if (!thread_sema) {
+		uae_sem_init(&thread_sema, 0, 1);
+	}
+
 	reset_device_items();
 
 #ifdef CD32
@@ -382,14 +533,21 @@ void virtualdevice_init (void)
 #ifdef WITH_TABLETLIBRARY
 	tabletlib_install ();
 #endif
+#ifdef WITH_DRACO
+	draco_init();
+#endif
+	keymcu_init();
+	keymcu2_init();
+	keymcu3_init();
 	barto_gdbserver::init();
 }
 
 void devices_restore_start(void)
 {
+	restore_audio_start();
 	restore_cia_start();
 	restore_blkdev_start();
-	restore_blitter_start();
+	restore_custom_start();
 	changed_prefs.bogomem.size = 0;
 	changed_prefs.chipmem.size = 0;
 	for (int i = 0; i < MAX_RAM_BOARDS; i++) {
@@ -403,7 +561,9 @@ void devices_restore_start(void)
 
 void devices_syncchange(void)
 {
+#ifdef WITH_X86
 	x86_bridge_sync_change();
+#endif
 }
 
 void devices_pause(void)
@@ -411,11 +571,16 @@ void devices_pause(void)
 #ifdef WITH_PPC
 	uae_ppc_pause(1);
 #endif
+#ifdef WITH_DSP
+	dsp_pause(1);
+#endif
 	blkdev_entergui();
 #ifdef RETROPLATFORM
 	rp_pause(1);
 #endif
+#ifdef VIDEOGRAB
 	pausevideograb(1);
+#endif
 	ethernet_pause(1);
 }
 
@@ -428,7 +593,12 @@ void devices_unpause(void)
 #ifdef WITH_PPC
 	uae_ppc_pause(0);
 #endif
+#ifdef WITH_DSP
+	dsp_pause(0);
+#endif
+#ifdef VIDEOGRAB
 	pausevideograb(0);
+#endif
 	ethernet_pause(0);
 }
 

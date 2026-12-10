@@ -32,6 +32,9 @@
 #include "newcpu.h"
 #include "cpummu.h"
 #include "debug.h"
+#ifdef WITH_PPC
+#include "uae/ppc.h"
+#endif
 
 #define MMUDUMP 1
 
@@ -43,6 +46,7 @@
 
 #ifdef FULLMMU
 
+bool mmu_debugger;
 uae_u32 mmu_is_super;
 uae_u32 mmu_tagmask, mmu_pagemask, mmu_pagemaski;
 struct mmu_atc_line mmu_atc_array[ATC_TYPE][ATC_SLOTS][ATC_WAYS];
@@ -64,6 +68,8 @@ int way_random;
 int mmu040_movem;
 uaecptr mmu040_movem_ea;
 uae_u32 mmu040_move16[4];
+
+static struct mmu_debug_data mddm;
 
 #if MMU_ICACHE
 struct mmu_icache mmu_icache_data[MMU_ICACHE_SZ];
@@ -190,9 +196,9 @@ static void mmu_dump_table(const char * label, uaecptr root_ptr)
 			uae_u8 cm, sp;
 			cm = (odesc >> 5) & 3;
 			sp = (odesc >> 7) & 1;
-			console_out_f(_T("%08x - %08x: %08x WP=%d S=%d CM=%d (%08x)\n"),
+			console_out_f(_T("%08x - %08x: %08x WP=%d S=%d CM=%d V=%d (%08x)\n"),
 				startaddr, addr - 1, odesc & ~((1 << page_size) - 1),
-				(odesc & 4) ? 1 : 0, sp, cm, odesc);
+				(odesc & 4) ? 1 : 0, sp, cm, (odesc & 3) > 0, odesc);
 			startaddr = addr;
 			odesc = desc;
 		}
@@ -371,18 +377,6 @@ static ALWAYS_INLINE int mmu_get_fc(bool super, bool data)
 	return (super ? 4 : 0) | (data ? 1 : 2);
 }
 
-void mmu_hardware_bus_error(uaecptr addr, uae_u32 v, bool read, bool ins, int size)
-{
-	uae_u32 fc;
-	
-	if (ismoves) {
-		fc = read ? regs.sfc : regs.dfc;
-	} else {
-		fc = (regs.s ? 4 : 0) | (ins ? 2 : 1);
-	}
-	mmu_bus_error(addr, v, fc, !read, size, 0, true);
-}
-
 bool mmu_is_super_access(bool read)
 {
 	if (!ismoves) {
@@ -400,15 +394,15 @@ void mmu_bus_error(uaecptr addr, uae_u32 val, int fc, bool write, int size,uae_u
 
 		if (ismoves) {
 			// MOVES special behavior
-			int fc2 = write ? regs.dfc : regs.sfc;
-			if (fc2 == 0 || fc2 == 3 || fc2 == 4 || fc2 == 7)
+			int old_fc = fc = write ? regs.dfc : regs.sfc;
+			if ((fc & 3) == 0 || (fc & 3) == 3) {
 				ssw |= MMU_SSW_TT1;
-			if ((fc2 & 3) != 3)
-				fc2 &= ~2;
+			} else if (fc & 2) {
+				fc = (fc & 4) | 1;
+			}
 #if MMUDEBUGMISC > 0
-			write_log (_T("040 MMU MOVES fc=%d -> %d\n"), fc, fc2);
+			write_log (_T("040 MMU MOVES fc=%d -> %d\n"), old_fc, fc);
 #endif
-			fc = fc2;
 		}
 
 		ssw |= fc & MMU_SSW_TM;				/* TM = FC */
@@ -518,9 +512,11 @@ void mmu_bus_error(uaecptr addr, uae_u32 val, int fc, bool write, int size,uae_u
 
 	}
 
+	ismoves = false;
 	rmw_cycle = false;
 	locked_rmw_cycle = false;
 	regs.mmu_fault_addr = addr;
+	hardware_bus_error = 0;
 
 #if 0
 	activate_debugger ();
@@ -637,7 +633,7 @@ static uae_u32 desc_get_long(uaecptr addr)
 	mmu_cache_state = ce_cachable[addr >>16] | CACHE_DISABLE_ALLOCATE;
 	return x_phys_get_long(addr);
 }
-// Write accesses probably are always pushed to memomory
+// Write accesses probably are always pushed to memory
 static void desc_put_long(uaecptr addr, uae_u32 v)
 {
 	mmu_cache_state = CACHE_DISABLE_MMU;
@@ -656,7 +652,7 @@ static uae_u32 mmu_fill_atc(uaecptr addr, bool super, uae_u32 tag, bool write, s
     int i;
 	int old_s;
     
-    // Always use supervisor mode to access descriptors
+    // Use supervisor mode to access descriptors (really is fc = 7)
     old_s = regs.s;
     regs.s = 1;
 
@@ -669,7 +665,8 @@ static uae_u32 mmu_fill_atc(uaecptr addr, bool super, uae_u32 tag, bool write, s
     
     SAVE_EXCEPTION;
     TRY(prb) {
-        desc = desc_get_long(desc_addr);
+		mddm.descriptor[0] = desc_addr;
+		desc = desc_get_long(desc_addr);
         if ((desc & 2) == 0) {
 #if MMUDEBUG > 1
             write_log(_T("MMU: invalid root descriptor %s for %x desc at %x desc=%x\n"), super ? _T("srp"):_T("urp"),
@@ -680,13 +677,14 @@ static uae_u32 mmu_fill_atc(uaecptr addr, bool super, uae_u32 tag, bool write, s
         }
         
         wp |= desc;
-        if ((desc & MMU_DES_USED) == 0) {
+        if ((desc & MMU_DES_USED) == 0 && !mmu_debugger) {
             desc_put_long(desc_addr, desc | MMU_DES_USED);
 		}
         
         /* fetch pointer table descriptor */
         i = (addr >> 16) & 0x1fc;
         desc_addr = (desc & MMU_ROOT_PTR_ADDR_MASK) | i;
+        mddm.descriptor[1] = desc_addr;
         desc = desc_get_long(desc_addr);
         if ((desc & 2) == 0) {
 #if MMUDEBUG > 1
@@ -697,8 +695,11 @@ static uae_u32 mmu_fill_atc(uaecptr addr, bool super, uae_u32 tag, bool write, s
             goto fail;
         }
         wp |= desc;
-        if ((desc & MMU_DES_USED) == 0)
-            desc_put_long(desc_addr, desc | MMU_DES_USED);
+        if ((desc & MMU_DES_USED) == 0) {
+			if (!mmu_debugger) {
+				desc_put_long(desc_addr, desc | MMU_DES_USED);
+			}
+        }
         
         /* fetch page table descriptor */
         if (mmu_pagesize_8k) {
@@ -709,29 +710,37 @@ static uae_u32 mmu_fill_atc(uaecptr addr, bool super, uae_u32 tag, bool write, s
             desc_addr = (desc & MMU_PTR_PAGE_ADDR_MASK_4) + i;
         }
         
-        desc = desc_get_long(desc_addr);
-        if ((desc & 3) == 2) {
+		mddm.descriptor[2] = desc_addr;
+		desc = desc_get_long(desc_addr);
+		if ((desc & 3) == 2) {
             /* indirect */
             desc_addr = desc & MMU_PAGE_INDIRECT_MASK;
-            desc = desc_get_long(desc_addr);
-        }
-        if ((desc & 1) == 1) {
+			mddm.descriptor[3] = desc_addr;
+			desc = desc_get_long(desc_addr);
+		}
+		if ((desc & 1) == 1) {
             wp |= desc;
             if (write) {
                 if ((wp & MMU_DES_WP) || ((desc & MMU_DES_SUPER) && !super)) {
                     if ((desc & MMU_DES_USED) == 0) {
-                        desc |= MMU_DES_USED;
-                        desc_put_long(desc_addr, desc);
+						desc |= MMU_DES_USED;
+						if (!mmu_debugger) {
+	                        desc_put_long(desc_addr, desc);
+						}
                     }
                 } else if ((desc & (MMU_DES_USED|MMU_DES_MODIFIED)) !=
                            (MMU_DES_USED|MMU_DES_MODIFIED)) {
-                    desc |= MMU_DES_USED|MMU_DES_MODIFIED;
-                    desc_put_long(desc_addr, desc);
+					desc |= MMU_DES_USED|MMU_DES_MODIFIED;
+					if (!mmu_debugger) {
+						desc_put_long(desc_addr, desc);
+					}
                 }
             } else {
                 if ((desc & MMU_DES_USED) == 0) {
-                    desc |= MMU_DES_USED;
-                    desc_put_long(desc_addr, desc);
+					desc |= MMU_DES_USED;
+					if (!mmu_debugger) {
+						desc_put_long(desc_addr, desc);
+					}
                 }
             }
             desc |= wp & MMU_DES_WP;
@@ -782,6 +791,8 @@ fail:
         status = MMU_MMUSR_B;
 		*status060 |= MMU_FSLW_LK | MMU_FSLW_TWE;
 
+		mddm.desc_fault = true;
+
 #if MMUDEBUG > 0
         write_log(_T("MMU: bus error during table search.\n"));
 #endif
@@ -829,6 +840,51 @@ static void mmu_add_cache(uaecptr addr, uaecptr phys, bool super, bool data, boo
 		}
 #endif
 	}
+}
+
+uaecptr debug_mmu_translate(uaecptr addr, uae_u32 val, bool super, bool data, bool write, int size, struct mmu_debug_data **mdd)
+{
+	memset(&mddm, 0, sizeof(struct mmu_debug_data));
+	*mdd = &mddm;
+	for (int i = 0; i < MAX_MMU_DEBUG_DESCRIPTOR_LEVEL; i++) {
+		mddm.descriptor[i] = 0xffffffff;
+	}
+	mmu_debugger = true;
+	mmu_flush_atc_all(true);
+	if (!data) {
+		int res = mmu_do_match_ttr(regs.itt0, addr, super);
+		if (res == TTR_OK_MATCH) {
+			mddm.tt = 1;
+			mddm.ttdata = regs.itt0;
+			return addr;
+		}
+		res = mmu_do_match_ttr(regs.itt1, addr, super);
+		if (res == TTR_OK_MATCH) {
+			mddm.tt = 2;
+			mddm.ttdata = regs.itt1;
+			return addr;
+		}
+	} else {
+		int res = mmu_do_match_ttr(regs.dtt0, addr, super);
+		if (res == TTR_OK_MATCH) {
+			mddm.tt = 1;
+			mddm.ttdata = regs.dtt0;
+			return addr;
+		}
+		res = mmu_do_match_ttr(regs.dtt1, addr, super);
+		if (res == TTR_OK_MATCH) {
+			mddm.tt = 2;
+			mddm.ttdata = regs.dtt1;
+			return addr;
+		}
+	}
+	uaecptr v = mmu_translate(addr, val, super, data, write, size);
+	return v;
+}
+
+void debug_mmu_translate_end(void)
+{
+	mmu_debugger = false;
 }
 
 uaecptr mmu_translate(uaecptr addr, uae_u32 val, bool super, bool data, bool write, int size)
@@ -1284,31 +1340,41 @@ void REGPARAM2 dfc_put_byte(uaecptr addr, uae_u8 val)
 
 void mmu_get_move16(uaecptr addr, uae_u32 *v, bool data, int size)
 {
+	uaecptr paddr;
 	bool super = regs.s != 0;
 
 	addr &= ~15;
+	paddr = addr;
 	if ((!mmu_ttr_enabled || mmu_match_ttr(addr,super,data) == TTR_NO_MATCH) && regs.mmu_enabled) {
-		addr = mmu_translate(addr, 0, super, data, false, size);
+		paddr = mmu_translate(addr, 0, super, data, false, size);
 	}
 	// MOVE16 read and cache miss: do not allocate new cache line
 	mmu_cache_state |= CACHE_DISABLE_ALLOCATE;
 	for (int i = 0; i < 4; i++) {
-		v[i] = x_phys_get_long(addr + i * 4);
+		v[i] = x_phys_get_long(paddr + i * 4);
+	}
+	if (hardware_bus_error) {
+		mmu_bus_error(addr, v[0], FC_DATA, false, size, MMU_FSLW_RE, true);
 	}
 }
 
 void mmu_put_move16(uaecptr addr, uae_u32 *val, bool data, int size)
 {
+	uaecptr paddr;
 	bool super = regs.s != 0;
 
 	addr &= ~15;
+	paddr = addr;
 	if ((!mmu_ttr_enabled || mmu_match_ttr_write(addr,super,data,val[0],size) == TTR_NO_MATCH) && regs.mmu_enabled) {
-		addr = mmu_translate(addr, val[0], super, data, true, size);
+		paddr = mmu_translate(addr, val[0], super, data, true, size);
 	}
 	// MOVE16 write invalidates existing line and also does not allocate new cache lines.
 	mmu_cache_state = CACHE_DISABLE_MMU;
 	for (int i = 0; i < 4; i++) {
-		x_phys_put_long(addr + i * 4, val[i]);
+		x_phys_put_long(paddr + i * 4, val[i]);
+	}
+	if (hardware_bus_error) {
+		mmu_bus_error(addr, val[0], FC_DATA, true, size, MMU_FSLW_WE, true);
 	}
 }
 
@@ -1339,6 +1405,9 @@ void REGPARAM2 mmu_op_real(uae_u32 opcode, uae_u16 extra)
 			mmu_flush_atc(addr, super, glob);
 		}
 		flush_internals();
+#ifdef WITH_PPC
+		uae_ppc_mark_code_cache_dirty();
+#endif
 #ifdef USE_JIT
 		flush_icache(0);
 #endif
@@ -1563,6 +1632,9 @@ void m68k_do_rte_mmu040 (uaecptr a7)
 		write_log (_T("MMU restarted MOVEM EA=%08X\n"), mmu040_movem_ea);
 #endif
 	}
+	if (mmu_restart) {
+		set_special(SPCFLAG_MMURESTART);
+	}
 }
 
 void m68k_do_rte_mmu060 (uaecptr a7)
@@ -1570,6 +1642,7 @@ void m68k_do_rte_mmu060 (uaecptr a7)
 #if 0
 	mmu060_state = 2;
 #endif
+	set_special(SPCFLAG_MMURESTART);
 }
 
 void flush_mmu040 (uaecptr addr, int n)
@@ -1729,17 +1802,17 @@ void REGPARAM2 mmu060_put_rmw_bitfield (uae_u32 dst, uae_u32 bdata[2], uae_u32 v
 
 
 #ifndef __cplusplus
-jmp_buf __exbuf;
+uae_jmp_buf __exbuf;
 int     __exvalue;
 #define MAX_TRY_STACK 256
 static int s_try_stack_size=0;
-static jmp_buf s_try_stack[MAX_TRY_STACK];
-jmp_buf* __poptry(void) {
+static uae_jmp_buf s_try_stack[MAX_TRY_STACK];
+uae_jmp_buf* __poptry(void) {
 	if (s_try_stack_size>0) {
 		s_try_stack_size--;
 		if (s_try_stack_size == 0)
 			return NULL;
-		memcpy(&__exbuf,&s_try_stack[s_try_stack_size-1],sizeof(jmp_buf));
+		memcpy(&__exbuf,&s_try_stack[s_try_stack_size-1],sizeof(uae_jmp_buf));
 		// fprintf(stderr,"pop jmpbuf=%08x\n",s_try_stack[s_try_stack_size][0]);
 		return &s_try_stack[s_try_stack_size-1];
 	}
@@ -1749,10 +1822,10 @@ jmp_buf* __poptry(void) {
 		abort();
 	}
 }
-void __pushtry(jmp_buf* j) {
+void __pushtry(uae_jmp_buf* j) {
 	if (s_try_stack_size<MAX_TRY_STACK) {
 		// fprintf(stderr,"push jmpbuf=%08x\n",(*j)[0]);
-		memcpy(&s_try_stack[s_try_stack_size],j,sizeof(jmp_buf));
+		memcpy(&s_try_stack[s_try_stack_size],j,sizeof(uae_jmp_buf));
 		s_try_stack_size++;
 	} else {
 		fprintf(stderr,"try stack overflow...\n");

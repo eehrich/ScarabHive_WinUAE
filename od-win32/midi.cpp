@@ -17,22 +17,14 @@
 */
 
 #include "sysconfig.h"
-#include <windows.h>
-#include <stdlib.h>
-#include <stdarg.h>
-#include <mmsystem.h>
-#include <stdio.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <io.h>
-
 #include "sysdeps.h"
 
-#include "resource.h"
+#include <windows.h>
 
+#include "resource.h"
 #include "options.h"
-#include "parser.h"
 #include "midi.h"
+#include "midi_parser.h"
 #include "registry.h"
 #include "win32gui.h"
 
@@ -65,7 +57,7 @@ static int in_allocated = 0;
 
 /* MIDI OUTPUT */
 
-static MidiOutStatus out_status;
+static midi_parser output_parser;
 static HMIDIOUT outHandle;
 static MIDIHDR midiout[MIDI_BUFFERS];
 
@@ -97,6 +89,12 @@ static TCHAR *getmidiouterr(TCHAR *txt, int err)
 {
 	midiOutGetErrorText(err, txt, MAX_DPATH);
 	return txt;
+}
+
+static void midi_lost(void)
+{
+	write_log(_T("MIDI device not connected, closing.\n"));
+	Midi_Close();
 }
 
 static void MidiSetVolume(HMIDIOUT oh)
@@ -315,16 +313,6 @@ static void MidiIn_Free( void )
 	only_one_time = 0;
 }
 
-static const uae_u8 plen[128] = {
-	2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
-	2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
-	2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
-	2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
-	1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
-	1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
-	2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
-	1,1,2,1,0,0,0,0,0,0,0,0,0,0,0,0
-};
 
 #define DBGOUT_MIDI_BYTE(x) TRACE((_T("MIDI: 0x%02x\n"), (x) ))
 
@@ -346,99 +334,50 @@ static const uae_u8 plen[128] = {
 *   1999.08.02  1.0    Brian King             - Creation
 *
 */
+static void midi_output_message(const uae_u8 *data, int length)
+{
+	if (data[0] == MIDI_SYSX) {
+		if (out_allocated && outbuffer[outbufferselect]) {
+			memcpy(outbuffer[outbufferselect], data, length);
+			MidiOut_PrepareHeader(&midiout[outbufferselect],
+				(LPSTR)outbuffer[outbufferselect], length);
+			midiOutLongMsg(outHandle, &midiout[outbufferselect], sizeof(MIDIHDR));
+			outbufferselect = !outbufferselect;
+			midiOutUnprepareHeader(outHandle, &midiout[outbufferselect], sizeof(MIDIHDR));
+		}
+	} else {
+		DWORD message = data[0];
+		for (int i = 1; i < length; i++) {
+			message |= (DWORD)data[i] << (8 * i);
+		}
+		midiOutShortMsg(outHandle, message);
+	}
+}
+
 int Midi_Parse(midi_direction_e direction, BYTE *dataptr)
 {
-	int result = 0;
-	static unsigned short bufferindex;
-	static uae_u8 *bufferpoint = 0;
-
-	if(direction == midi_output) {
-		BYTE data = *dataptr;
-		DBGOUT_MIDI_BYTE(data);
-		if(data >= 0x80) {
-			if(data >= MIDI_CLOCK) {
-				switch(data)
-				{
-				case MIDI_CLOCK:
-					TRACE((_T("MIDI: MIDI_CLOCK\n") ));
-					break;
-				case MIDI_START:
-					TRACE((_T("MIDI: MIDI_START\n") ));
-					break;
-				case MIDI_CONTINUE:
-					TRACE((_T("MIDI: MIDI_CONTINUE\n") ));
-					break;
-				case MIDI_STOP:
-					TRACE((_T("MIDI: MIDI_STOP\n") ));
-					break;
-				default:
-					break;
-				}
-			} else if(out_status.sysex) {
-				if(out_allocated) {
-					bufferpoint[bufferindex++] = (char)MIDI_EOX;
-					if(bufferindex >= BUFFLEN)
-						bufferindex = BUFFLEN - 1;
-					out_status.status = MIDI_SYSX;
-					// Flush this buffer using midiOutLongMsg
-					MidiOut_PrepareHeader(&midiout[outbufferselect], (LPSTR)bufferpoint, bufferindex);
-					midiOutLongMsg(outHandle, &midiout[outbufferselect], sizeof(MIDIHDR));
-					outbufferselect = !outbufferselect;
-					bufferpoint = outbuffer[outbufferselect];
-					midiOutUnprepareHeader(outHandle, &midiout[outbufferselect], sizeof(MIDIHDR));
-				}
-				out_status.sysex = 0; // turn off MIDI_SYSX mode
-				out_status.unknown = 1; // now in an unknown state
-				if(data == MIDI_EOX)
-					return 0;
-			}
-			out_status.status = data;
-			out_status.length = plen[data & 0x7F];
-			out_status.posn = 0;
-			out_status.unknown = 0;
-			if(data == MIDI_SYSX) {
-				out_status.sysex = 1; // turn on MIDI_SYSX mode
-				if(out_allocated) {
-					bufferindex = 0;
-					bufferpoint = outbuffer[outbufferselect];
-					bufferpoint[bufferindex++] = (char)MIDI_SYSX;
-				}
-				return 0;
-			}
-		} else if(out_status.sysex) {
-			if(out_allocated) {
-				bufferpoint[bufferindex++] = data;
-				if(bufferindex >= BUFFLEN)
-					bufferindex = BUFFLEN - 1;
-			}
-			return 0;
-		} else if(out_status.unknown) {
-			return 0;
-		} else if(++out_status.posn == 1) {
-			out_status.byte1 = data;
-		} else {
-			out_status.byte2 = data;
-		}
-		if(out_status.posn >= out_status.length) {
-			DWORD shortMsg;
-			out_status.posn = 0;
-			// flush the packet using midiOutShortMessage
-			shortMsg = MAKELONG(MAKEWORD(out_status.status, out_status.byte1), MAKEWORD(out_status.byte2, 0));
-			midiOutShortMsg(outHandle, shortMsg);
-		}
-	} else { // handle input-data
-
+	if (direction == midi_output && dataptr) {
+		DBGOUT_MIDI_BYTE(*dataptr);
+		midi_parser_byte(&output_parser, *dataptr, midi_output_message);
 	}
-	return result;
+	return 0;
 }
 
 static void putmidibytes(uae_u8 *data, int len)
 {
-	if (!currprefs.win32_midirouter || !midi_ready)
+	if (!currprefs.host_midirouter || !midi_ready)
 		return;
 	for (int i = 0; i < len; i++) {
 		BYTE b = data[i];
-		Midi_Parse(midi_output, &b);
+		MMRESULT result = Midi_Parse(midi_output, &b);
+		if (result != MMSYSERR_NOERROR) {
+			TCHAR err[MAX_DPATH];
+			write_log(_T("MIDI OUT: PARSE error %s / %d\n"), getmidiouterr(err, result), result);
+			if (result == MIDIERR_NODEVICE) {
+				midi_lost();
+				return;
+			}
+		}
 	}
 }
 
@@ -500,8 +439,8 @@ int ismidibyte(void)
 
 LONG getmidibyte(void) //return midibyte or -1 if none
 {
-	int i;
 	LONG rv;
+	MMRESULT result = 0;
 
 	EnterCriticalSection (&cs_proc);
 	if (overflow == 1) {
@@ -512,21 +451,32 @@ LONG getmidibyte(void) //return midibyte or -1 if none
 	}
 	TRACE((_T("getmidibyte(%02X)\n"), midibuf[midi_inptr]));
 	if (midibuf[midi_inptr] >= 0xf0) { // only check for free buffers if status sysex
-		for (i = 0;i < MIDI_INBUFFERS;i++) {
+		for (int i = 0;i < MIDI_INBUFFERS;i++) {
 			if (midiin[i].dwFlags == (MHDR_DONE|MHDR_PREPARED)) {
 				// add a buffer if one is free
 				LeaveCriticalSection(&cs_proc);
-				midiInAddBuffer(inHandle, &midiin[i], sizeof(MIDIHDR));
+				result = midiInAddBuffer(inHandle, &midiin[i], sizeof(MIDIHDR));
 				EnterCriticalSection(&cs_proc);
+				if (result != MMSYSERR_NOERROR) {
+					TCHAR err[MAX_DPATH];
+					write_log(_T("MIDI IN AddBuffer: error %s / %d\n"), getmidiinerr(err, result), result);
+					break;
+				}
 			}
 		}
 	}
 	rv = -1;
-	if (midi_inptr < midi_inlast)
+	if (midi_inptr < midi_inlast) {
 		rv = midibuf[midi_inptr++];
-	if (midi_inptr >= midi_inlast)
+	}
+	if (midi_inptr >= midi_inlast) {
 		midi_inptr = midi_inlast = 0;
+	}
 	LeaveCriticalSection(&cs_proc);
+	if (result == MIDIERR_NODEVICE) {
+		midi_lost();
+		rv = -1;
+	}
 	return rv;
 }
 
@@ -643,46 +593,77 @@ end:
 */
 int Midi_Open(void)
 {
-	unsigned long result = 0, i;
+	MMRESULT result = 0;
 	TCHAR err[MAX_DPATH];
 
-	if (currprefs.win32_midioutdev < -1)
+	if (currprefs.host_midioutdev < -1)
 		return 0;
-	if((result = midiOutOpen(&outHandle, currprefs.win32_midioutdev, 0, 0,CALLBACK_NULL))) {
-		write_log (_T("MIDI OUT: error %s / %d while opening port %d\n"), getmidiouterr(err, result), result, currprefs.win32_midioutdev);
+	if((result = midiOutOpen(&outHandle, getmidioutdeviceid(currprefs.host_midioutdev), 0, 0, CALLBACK_NULL))) {
+		write_log (_T("MIDI OUT: error %s / %d while opening port %d\n"), getmidiouterr(err, result), result, currprefs.host_midioutdev);
 		result = 0;
 	} else {
+		midi_parser_reset(&output_parser);
 		InitializeCriticalSection(&cs_proc);
 		MidiSetVolume(outHandle);
 		// We don't need input for output...
-		if((currprefs.win32_midiindev >= 0) &&
-			(result = midiInOpen(&inHandle, currprefs.win32_midiindev, (DWORD_PTR)MidiInProc, 0, CALLBACK_FUNCTION|MIDI_IO_STATUS))) {
-				write_log (_T("MIDI IN: error %s / %d while opening port %d\n"), getmidiinerr(err, result), result, currprefs.win32_midiindev);
+		if(currprefs.host_midiindev >= 0) {
+			result = midiInOpen(&inHandle, getmidiindeviceid(currprefs.host_midiindev), (DWORD_PTR)MidiInProc, 0, CALLBACK_FUNCTION|MIDI_IO_STATUS);
+			if (result != MMSYSERR_NOERROR) {
+				write_log (_T("MIDI IN: error %s / %d while opening port %d\n"), getmidiinerr(err, result), result, currprefs.host_midiindev);
+			}
+			result = midiInStart(inHandle);
+			if (result != MMSYSERR_NOERROR) {
+				write_log(_T("MIDI IN START: error %s / %d\n"), getmidiinerr(err, result), result);
+			} else {
+				midi_in_ready = TRUE;
+			}
 		} else {
-			midi_in_ready = TRUE;
-			result=midiInStart(inHandle);
+			write_log(_T("MIDI IN: disabled\n"));
 		}
 
 		if(MidiOut_Alloc()) {
 			if(midi_in_ready) {
-				if(!MidiIn_Alloc()) {
-					midiInClose(inHandle);
-					midi_in_ready = FALSE;
-				} else {
-					for (i = 0;i < MIDI_INBUFFERS; i++) {
+				bool midi_in_ok = false;
+				if(MidiIn_Alloc()) {
+					midi_in_ok = true;
+					for (int i = 0;i < MIDI_INBUFFERS && midi_in_ok; i++) {
 						midiin[i].lpData = (LPSTR)inbuffer[i];
 						midiin[i].dwBufferLength = midi_inbuflen - 1;
 						midiin[i].dwBytesRecorded = midi_inbuflen - 1;
 						midiin[i].dwUser = 0;
 						midiin[i].dwFlags = 0;
-						result=midiInPrepareHeader(inHandle, &midiin[i], sizeof(MIDIHDR));
-						result=midiInAddBuffer(inHandle, &midiin[i], sizeof(MIDIHDR));
+						result = midiInPrepareHeader(inHandle, &midiin[i], sizeof(MIDIHDR));
+						if (result == MMSYSERR_NOERROR) {
+							result = midiInAddBuffer(inHandle, &midiin[i], sizeof(MIDIHDR));
+							if (result != MMSYSERR_NOERROR) {
+								write_log(_T("MIDI IN ADDBUFFER: error %s / %d\n"), getmidiinerr(err, result), result);
+								midi_in_ok = false;
+							}
+						} else {
+							write_log(_T("MIDI IN PREPAREHEADER: error %s / %d\n"), getmidiinerr(err, result), result);
+							midi_in_ok = false;
+						}
 					}
+					if (!midi_in_ok) {
+						for (int i = 0; i < MIDI_INBUFFERS; i++) {
+							if (midiin[i].lpData) {
+								midiInUnprepareHeader(inHandle, &midiin[i], sizeof(MIDIHDR));
+								midiin[i].lpData = NULL;
+							}
+						}
+						MidiIn_Free();
+					}
+				}
+				if (!midi_in_ok) {
+					midiInClose(inHandle);
+					midi_in_ready = FALSE;
+					write_log(_T("MIDI IN: failed to initialize\n"));
 				}
 			}
 			midi_ready = TRUE;
 			result = 1;
 			serdev = 1;
+			write_log(_T("MIDI: enabled\n"));
 		} else {
 			midiOutClose(outHandle);
 			if(midi_in_ready) {
@@ -690,6 +671,7 @@ int Midi_Open(void)
 				midi_in_ready = FALSE;
 			}
 			result = 0;
+			write_log(_T("MIDI: initialization failed\n"));
 			DeleteCriticalSection(&cs_proc);
 		}
 	}
@@ -713,10 +695,9 @@ int Midi_Open(void)
 */
 void Midi_Close(void)
 {
-	int i;
 	if(midi_ready) {
 		midiOutReset(outHandle);
-		for(i = 0; i < MIDI_BUFFERS; i++) {
+		for(int i = 0; i < MIDI_BUFFERS; i++) {
 			while(MIDIERR_STILLPLAYING == midiOutUnprepareHeader(outHandle, &midiout[i], sizeof(MIDIHDR))) {
 				Sleep(10);
 			}
@@ -727,8 +708,9 @@ void Midi_Close(void)
 		if(midi_in_ready) {
 			exitin = 1; //for safeness sure no callback come now
 			midiInReset(inHandle);
-			for (i = 0; i < MIDI_INBUFFERS; i++) {
+			for (int i = 0; i < MIDI_INBUFFERS; i++) {
 				midiInUnprepareHeader(inHandle, &midiin[i], sizeof(MIDIHDR));
+				midiin[i].lpData = NULL;
 			}
 			MidiIn_Free();
 			midiInClose(inHandle);
@@ -736,7 +718,16 @@ void Midi_Close(void)
 			exitin = 0;
 		}
 		midi_ready = FALSE;
+		midi_parser_reset(&output_parser);
 		write_log (_T("MIDI: closed.\n"));
 		DeleteCriticalSection(&cs_proc);
+	}
+}
+
+void Midi_Reopen(void)
+{
+	if (midi_ready) {
+		Midi_Close();
+		Midi_Open();
 	}
 }

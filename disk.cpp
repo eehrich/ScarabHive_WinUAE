@@ -22,6 +22,7 @@ int disk_debug_track = -1;
 
 #define REVOLUTION_DEBUG 0
 #define MFM_VALIDATOR 0
+#define DISK_DEBUG_X 0
 
 #include "uae.h"
 #include "options.h"
@@ -32,25 +33,29 @@ int disk_debug_track = -1;
 #include "gui.h"
 #include "zfile.h"
 #include "newcpu.h"
-#include "osemu.h"
-#include "execlib.h"
 #include "savestate.h"
 #include "cia.h"
 #include "debug.h"
 #ifdef FDI2RAW
 #include "fdi2raw.h"
 #endif
+#ifdef CATWEASEL
 #include "catweasel.h"
+#endif
+#ifdef DRIVESOUND
 #include "driveclick.h"
+#endif
 #ifdef CAPS
-#include "caps/caps_win32.h"
+#include "uae/caps.h"
 #endif
 #ifdef SCP
 #include "scp.h"
 #endif
 #include "crc32.h"
 #include "inputrecord.h"
+#ifdef AMAX
 #include "amax.h"
+#endif
 #ifdef RETROPLATFORM
 #include "rp.h"
 #endif
@@ -76,7 +81,7 @@ int floppy_writemode = 0;
 #define FLOPPY_WRITE_LEN (currprefs.floppy_write_length > 256 ? currprefs.floppy_write_length / 2 : (currprefs.ntscmode ? (FLOPPY_WRITE_LEN_NTSC / 2) : (FLOPPY_WRITE_LEN_PAL / 2)))
 #define FLOPPY_WRITE_MAXLEN 0x3800
 /* This works out to 350 PAL, 408 NTSC */
-#define FLOPPY_GAP_LEN (FLOPPY_WRITE_LEN - 11 * 544)
+#define FLOPPY_GAP_LEN(ddhd) ((FLOPPY_WRITE_LEN - 11 * 544) * (ddhd))
 /* 7 CCK per bit */
 #define NORMAL_FLOPPY_SPEED (7 * 256)
 /* max supported floppy drives, for small memory systems */
@@ -109,20 +114,20 @@ static uae_u8 writesecheadbuffer[16 * MAX_SECTORS];
 
 #define DISK_INDEXSYNC 1
 #define DISK_WORDSYNC 2
-#define DISK_REVOLUTION 4 /* 8,16,32,64 */
+#define DISK_DMAEND 4
+#define DISK_REVOLUTION 8 /* 8,16,32,64 */
 
 #define DSKREADY_UP_TIME 18
 #define DSKREADY_DOWN_TIME 24
 
 #define DSKDMA_OFF 0
-#define DSKDMA_INIT 1
 #define DSKDMA_READ 2
 #define DSKDMA_WRITE 3
 
-static int dskdmaen, dsklength, dsklength2, dsklen;
+static int dskdmaen, dsklength, dsklength2, dsklen, dsklen2;
 static uae_u16 dskbytr_val, dskbytr_val_prev;
 static bool dskbytr_delay;
-static uae_u32 dskpt;
+static uae_u32 dskpt, dskpt_start;
 static bool fifo_filled;
 static uae_u16 fifo[3];
 static int fifo_inuse[3];
@@ -130,7 +135,7 @@ static int dma_enable, bitoffset, syncoffset;
 static uae_u16 word, dsksync;
 static bool dsksync_on;
 /* Always carried through to the next line.  */
-int disk_hpos;
+static int disk_hpos;
 static int disk_jitter;
 static int indexdecay;
 static uae_u8 prev_data;
@@ -138,6 +143,7 @@ static int prev_step;
 static bool initial_disk_statusline;
 static struct diskinfo disk_info_data = { 0 };
 static bool amax_enabled;
+static bool disk_strobe;
 
 typedef enum { TRACK_AMIGADOS, TRACK_RAW, TRACK_RAW1, TRACK_PCDOS, TRACK_DISKSPARE, TRACK_NONE } image_tracktype;
 typedef struct {
@@ -367,7 +373,7 @@ static void createbootblock (uae_u8 *sector, int bootable, bool ffs)
 	}
 }
 
-static void createrootblock (uae_u8 *sector, const TCHAR *disk_name)
+static void createrootblock (uae_u8 *sector, int bmblock, const TCHAR *disk_name)
 {
 	char *dn = ua (disk_name);
 	if (strlen (dn) >= 30)
@@ -376,15 +382,24 @@ static void createrootblock (uae_u8 *sector, const TCHAR *disk_name)
 	if (dn2[0] == 0)
 		dn2 = "empty";
 	memset (sector, 0, FS_FLOPPY_BLOCKSIZE);
+	// primary type
 	sector[0+3] = 2;
+	// size of hash table
 	sector[12+3] = 0x48;
+	// bitmap valid
 	sector[312] = sector[313] = sector[314] = sector[315] = (uae_u8)0xff;
-	sector[316+2] = 881 >> 8; sector[316+3] = 881 & 255;
+	// bitmap block
+	sector[316+2] = bmblock >> 8; sector[316+3] = bmblock & 255;
+	// disk name
 	sector[432] = (uae_u8)strlen (dn2);
 	strcpy ((char*)sector + 433, dn2);
+	// secondary type
 	sector[508 + 3] = 1;
+	// root date
 	disk_date (sector + 420);
+	// volume date
 	memcpy (sector + 472, sector + 420, 3 * 4);
+	// creation date
 	memcpy (sector + 484, sector + 420, 3 * 4);
 	xfree (dn);
 }
@@ -392,22 +407,16 @@ static void createrootblock (uae_u8 *sector, const TCHAR *disk_name)
 static int getblock (uae_u8 *bitmap, int *prev)
 {
 	int i = *prev;
-	while (bitmap[i] != 0xff) {
-		if (bitmap[i] == 0) {
-			bitmap[i] = 1;
-			*prev = i;
-			return i;
+	for (int j = 0; j < 2; j++) {
+		while (bitmap[i] != 0xff) {
+			if (bitmap[i] == 0) {
+				bitmap[i] = 1;
+				*prev = i;
+				return i;
+			}
+			i++;
 		}
-		i++;
-	}
-	i = 0;
-	while (bitmap[i] != 0xff) {
-		if (bitmap[i] == 0) {
-			bitmap[i] = 1;
-			*prev = i;
-			return i;
-		}
-		i++;
+		i = 0;
 	}
 	return -1;
 }
@@ -442,7 +451,7 @@ static int createfileheaderblock (struct zfile *z,uae_u8 *sector, int parent, co
 	int block = getblock (bitmap, prevblock);
 	int datablock = getblock (bitmap, prevblock);
 	int datasec = 1;
-	int extensions;
+	int extensions, extensionblocks;
 	int extensionblock, extensioncounter, headerextension = 1;
 	int size;
 	int blocksize = ffs ? FS_FLOPPY_BLOCKSIZE : FS_OFS_DATABLOCKSIZE;
@@ -465,6 +474,7 @@ static int createfileheaderblock (struct zfile *z,uae_u8 *sector, int parent, co
 	pl (sector, FS_FLOPPY_BLOCKSIZE - 4, -3);
 	extensioncounter = 0;
 	extensionblock = 0;
+	extensionblocks = 0;
 
 	while (size > 0) {
 		int datablock2 = datablock;
@@ -472,7 +482,7 @@ static int createfileheaderblock (struct zfile *z,uae_u8 *sector, int parent, co
 		if (extensioncounter == FS_EXTENSION_BLOCKS) {
 			extensioncounter = 0;
 			extensionblock = getblock (bitmap, prevblock);
-			if (datasec > FS_EXTENSION_BLOCKS + 1) {
+			if (extensionblocks > 0) {
 				pl (sector3, 8, FS_EXTENSION_BLOCKS);
 				pl (sector3, FS_FLOPPY_BLOCKSIZE - 8, extensionblock);
 				pl (sector3, 4, extensionblock2);
@@ -485,6 +495,7 @@ static int createfileheaderblock (struct zfile *z,uae_u8 *sector, int parent, co
 			pl (sector3, 0, 16);
 			pl (sector3, FS_FLOPPY_BLOCKSIZE - 12, block);
 			pl (sector3, FS_FLOPPY_BLOCKSIZE - 4, -3);
+			extensionblocks++;
 		}
 		memset (sector2, 0, FS_FLOPPY_BLOCKSIZE);
 		if (!ffs) {
@@ -507,13 +518,14 @@ static int createfileheaderblock (struct zfile *z,uae_u8 *sector, int parent, co
 			disk_checksum(sector2, sector2 + 20);
 		}
 		writeimageblock (z, sector2, datablock2 * FS_FLOPPY_BLOCKSIZE);
-		if (datasec <= FS_EXTENSION_BLOCKS + 1)
+		if (extensionblocks == 0) {
 			pl (sector, 512 - 204 - extensioncounter * 4, datablock2);
-		else
+		} else {
 			pl (sector3, 512 - 204 - extensioncounter * 4, datablock2);
+		}
 		extensioncounter++;
 	}
-	if (datasec > FS_EXTENSION_BLOCKS) {
+	if (extensionblocks > 0) {
 		pl (sector3, 8, extensioncounter);
 		disk_checksum(sector3, sector3 + 20);
 		writeimageblock (z, sector3, extensionblock * FS_FLOPPY_BLOCKSIZE);
@@ -592,7 +604,7 @@ static int createimagefromexe(struct zfile *src, struct zfile *dst, int hd, bool
 
 	fblock1 = createfileheaderblock (dst, sector1, 880 * hd, fname1, src, bitmap, ffs, &prevblock);
 
-	createrootblock (sector1, zfile_getfilename (src));
+	createrootblock (sector1, 880 * hd + 1, zfile_getfilename (src));
 	pl (sector1, 24 + dirhash (fname1) * 4, fblock1);
 	pl (sector1, 24 + dirhash (dirname1) * 4, dblock1);
 	disk_checksum(sector1, sector1 + 20);
@@ -642,7 +654,7 @@ static int get_floppy_speed (void)
 static int get_floppy_speed_from_image(drive *drv)
 {
 	int l, m;
-	
+
 #ifdef FLOPPYBRIDGE
 	if (drv->bridge) {
 		drv->fourms = drv->bridge->getBitSpeed() == 4;
@@ -657,10 +669,10 @@ static int get_floppy_speed_from_image(drive *drv)
 	l = drv->tracklen;
 	drv->fourms = false;
 	if (!drv->tracktiming[0]) {
-		m = m * l / (2 * 8 * FLOPPY_WRITE_LEN * drv->ddhd);
+		m = m * (2 * 8 * FLOPPY_WRITE_LEN * drv->ddhd) / l;
 	}
 	// 4us track?
-	if (l < (FLOPPY_WRITE_LEN_PAL * 8) * 4 / 6) {
+	if (l < (FLOPPY_WRITE_LEN_PAL * 8 * drv->ddhd) * 4 / 6) {
 		m *= 2;
 		drv->fourms = true;
 	}
@@ -910,11 +922,15 @@ static void update_drive_gui(int num, bool force)
 		gui_data.drive_side = side;
 	gid->drive_writing = writ;
 	gid->floppy_protected = drive_writeprotected(drv);
+#ifdef FLOPPYBRIDGE
 	gid->floppy_inserted = gid->df[0] || (drv->bridge && !drv->bridge->hasDiskChanged());
+#else
+	gid->floppy_inserted = gid->df[0];
+#endif
 	gui_led (num + LED_DF0, (gid->drive_motor ? 1 : 0) | (gid->drive_writing ? 2 : 0), -1);
 }
 
-static void drive_fill_bigbuf (drive * drv,int);
+static void drive_fill_bigbuf(drive *drv, int, int);
 
 void DISK_get_path_text(struct uae_prefs *p, int n, TCHAR *text)
 {
@@ -973,10 +989,11 @@ int DISK_validate_filename (struct uae_prefs *p, const TCHAR *fname_in, int num,
 		}
 		if (f && crc32)
 			*crc32 = zfile_crc32 (f);
-		if (!zf)
+		if (!zf) {
 			zfile_fclose (f);
-		else
+		} else {
 			*zf = f;
+		}
 		return f ? 1 : 0;
 	} else {
 		if (zfile_exists (outname)) {
@@ -1008,7 +1025,7 @@ static void updatemfmpos (drive *drv)
 	drv->prevtracklen = drv->tracklen;
 }
 
-static void track_reset (drive *drv)
+static void track_reset(drive *drv, bool formatted)
 {
 	drv->tracklen = FLOPPY_WRITE_LEN * drv->ddhd * 2 * 8;
 	drv->revolutions = 1;
@@ -1016,28 +1033,45 @@ static void track_reset (drive *drv)
 	drv->buffered_side = -1;
 	drv->skipoffset = -1;
 	drv->tracktiming[0] = 0;
-	memset (drv->bigmfmbuf, 0xaa, FLOPPY_WRITE_LEN * 2 * drv->ddhd);
+	// 0x00 should be random but it would also require random timing info which is not worth the trouble.
+	memset (drv->bigmfmbuf, formatted ? 0xaa : 0x00, FLOPPY_WRITE_LEN * 2 * drv->ddhd);
 	updatemfmpos (drv);
 }
 
 static int read_header_ext2 (struct zfile *diskfile, trackid *trackdata, int *num_tracks, int *ddhd)
 {
-	uae_u8 buffer[2 + 2 + 4 + 4];
+	uae_u8 buffer[2 + 2 + 4 + 4] = { 0 };
 	trackid *tid;
 	int offs;
-	int i;
+
+	for (int i = 0; i < MAX_TRACKS; i++) {
+		tid = trackdata + i;
+		tid->type = TRACK_NONE;
+		tid->bitlen = 0;
+	}
 
 	zfile_fseek (diskfile, 0, SEEK_SET);
 	zfile_fread (buffer, 1, 8, diskfile);
-	if (strncmp ((char*)buffer, "UAE-1ADF", 8))
+	if (strncmp ((char*)buffer, "UAE-1ADF", 8)) {
 		return 0;
+	}
 	zfile_fread (buffer, 1, 4, diskfile);
 	*num_tracks = buffer[2] * 256 + buffer[3];
+	if (*num_tracks < 0) {
+		return 0;
+	}
+	// track data starts after all declared headers, including the ones that are not used
 	offs = 8 + 2 + 2 + (*num_tracks) * (2 + 2 + 4 + 4);
+	if (*num_tracks > MAX_TRACKS) {
+		write_log(_T("extadf: Too many tracks (%d), using %d\n"), *num_tracks, MAX_TRACKS);
+		*num_tracks = MAX_TRACKS;
+	}
 
-	for (i = 0; i < (*num_tracks); i++) {
+	for (int i = 0; i < (*num_tracks); i++) {
 		tid = trackdata + i;
-		zfile_fread (buffer, 2 + 2 + 4 + 4, 1, diskfile);
+		if (!zfile_fread(buffer, 2 + 2 + 4 + 4, 1, diskfile)) {
+			break;
+		}
 		tid->type = (image_tracktype)buffer[3];
 		tid->revolutions = buffer[2] + 1;
 		tid->len = buffer[5] * 65536 + buffer[6] * 256 + buffer[7];
@@ -1112,14 +1146,14 @@ static void saveimageaddfilename(TCHAR *dst, const TCHAR *src, int type)
 		_tcscat(dst, _T("_save.adf"));
 }
 
-static TCHAR *DISK_get_default_saveimagepath (const TCHAR *name)
+static TCHAR *DISK_get_default_saveimagepath (const TCHAR *name, int type)
 {
 	TCHAR name1[MAX_DPATH];
 	TCHAR path[MAX_DPATH];
 	_tcscpy(name1, name);
 	saveimagecutfilepart(name1);
 	fetch_saveimagepath (path, sizeof path / sizeof (TCHAR), 1);
-	saveimageaddfilename(path, name1, 0);
+	saveimageaddfilename(path, name1, type);
 	return my_strdup(path);
 }
 
@@ -1132,7 +1166,7 @@ TCHAR *DISK_get_saveimagepath(const TCHAR *name, int type)
 	int typev = type;
 
 	for (int i = 0; i < 2; i++) {
-		if (typev == 1 || (typev == -1 && saveimageoriginalpath) || (typev == -2 && (saveimageoriginalpath || i == 1))) {
+		if (typev == 0 || (typev == -1 && saveimageoriginalpath) || (typev == -2 && (saveimageoriginalpath || i == 1))) {
 			TCHAR si_name[MAX_DPATH], si_path[MAX_DPATH];
 			_tcscpy(si_name, name);
 			_tcscpy(si_path, name);
@@ -1140,14 +1174,34 @@ TCHAR *DISK_get_saveimagepath(const TCHAR *name, int type)
 			saveimagecutpathpart(si_path);
 			_tcscat(si_path, FSDB_DIR_SEPARATOR_S);
 			saveimageaddfilename(si_path, si_name, 1);
-			if (typev != -2 || (typev == -2 && zfile_exists(si_path)))
+			if (typev != -2 || (typev == -2 && zfile_exists(si_path))) {
 				return my_strdup(si_path);
+			}
+			if (typev == -2) {
+				_tcscpy(si_name, name);
+				_tcscpy(si_path, name);
+				saveimagecutfilepart(si_name);
+				saveimagecutpathpart(si_path);
+				_tcscat(si_path, FSDB_DIR_SEPARATOR_S);
+				saveimageaddfilename(si_path, si_name, 0);
+				if (zfile_exists(si_path)) {
+					return my_strdup(si_path);
+				}
+			}
 		}
-		if (typev == 2 || (typev == -1 && !saveimageoriginalpath) || (typev == -2 && (!saveimageoriginalpath || i == 1))) {
-			TCHAR *p = DISK_get_default_saveimagepath(name);
-			if (typev != -2 || (typev == -2 && zfile_exists(p)))
+		if (typev == 1 || (typev == -1 && !saveimageoriginalpath) || (typev == -2 && (!saveimageoriginalpath || i == 1))) {
+			TCHAR *p = DISK_get_default_saveimagepath(name, 0);
+			if (typev != -2 || (typev == -2 && zfile_exists(p))) {
 				return p;
+			}
 			xfree(p);
+			if (typev == -2) {
+				TCHAR *p = DISK_get_default_saveimagepath(name, 1);
+				if (zfile_exists(p)) {
+					return p;
+				}
+				xfree(p);
+			}
 		}
 	}
 	return DISK_get_saveimagepath(name, -1);
@@ -1159,12 +1213,7 @@ static struct zfile *getexistingwritefile(struct uae_prefs *p, const TCHAR *name
 	TCHAR *path;
 	TCHAR outname[MAX_DPATH];
 
-	path = DISK_get_saveimagepath(name, saveimageoriginalpath);
-	DISK_validate_filename(p, path, num, outname, 1, wrprot, NULL, &zf);
-	xfree(path);
-	if (zf)
-		return zf;
-	path = DISK_get_saveimagepath(name, !saveimageoriginalpath);
+	path = DISK_get_saveimagepath(name, -2);
 	DISK_validate_filename(p, path, num, outname, 1, wrprot, NULL, &zf);
 	xfree(path);
 	return zf;
@@ -1174,7 +1223,7 @@ static int iswritefileempty(struct uae_prefs *p, int num, const TCHAR *name)
 {
 	struct zfile *zf;
 	bool wrprot;
-	uae_char buffer[8];
+	uae_char buffer[8] = { 0 };
 	trackid td[MAX_TRACKS];
 	int tracks, ddhd, i, ret;
 
@@ -1224,9 +1273,17 @@ static bool diskfile_iswriteprotect (struct uae_prefs *p, const TCHAR *fname_in,
 	bool wrprot1 = 0, wrprot2 = 1;
 	uae_char buffer[25];
 	TCHAR outname[MAX_DPATH];
+	drive *drv = &floppy[num];
 
 	*needwritefile = 0;
 	*drvtype = DRV_35_DD;
+
+#ifdef FLOPPYBRIDGE
+	if (drv->bridge) {
+		return drive_writeprotected(drv);
+	}
+#endif
+
 	DISK_validate_filename (p, fname_in, num, outname, 1, &wrprot1, NULL, &zf1);
 	if (!zf1)
 		return 1;
@@ -1312,10 +1369,14 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 	TCHAR outname[MAX_DPATH];
 	int dfxtype = p->floppyslots[dnum].dfxtype;
 
-	drive_image_free (drv);
+#ifdef FLOPPYBRIDGE
 	if (!fake && !drv->bridge) {
+#else
+	if (!fake) {
+#endif
 		DISK_examine_image(p, dnum, &disk_info_data, false, NULL);
 	}
+	drive_image_free(drv);
 	DISK_validate_filename (p, fname_in, dnum, outname, 1, &drv->wrprot, &drv->crc32, &drv->diskfile);
 	drv->forcedwrprot = forcedwriteprotect;
 	if (drv->forcedwrprot)
@@ -1327,9 +1388,12 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 	drv->tracktiming[0] = 0;
 	drv->useturbo = 0;
 	drv->indexoffset = 0;
+	drv->buffered_side = -1;
 	if (!fake) {
 		drv->dskeject = false;
+#ifdef RETROPLATFORM
 		gui_disk_image_change (dnum, outname, drv->wrprot);
+#endif
 	}
 
 	if (!drv->motoroff) {
@@ -1337,8 +1401,12 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 		drv->dskready_down_time = 0;
 	}
 
+#ifdef FLOPPYBRIDGE
 	if (drv->diskfile == NULL && !drv->catweasel && !drv->bridge) {
-		track_reset (drv);
+#else
+	if (drv->diskfile == NULL && !drv->catweasel) {
+#endif
+		track_reset (drv, true);
 		return 0;
 	}
 
@@ -1349,11 +1417,15 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 			_tcsncpy (currprefs.floppyslots[dnum].df, fname_in, 255);
 			currprefs.floppyslots[dnum].df[255] = 0;
 		}
+		if (changed_prefs.floppyslots[dnum].df != fname_in) {
+			_tcsncpy (changed_prefs.floppyslots[dnum].df, fname_in, 255);
+			changed_prefs.floppyslots[dnum].df[255] = 0;
+		}
 		currprefs.floppyslots[dnum].forcedwriteprotect = forcedwriteprotect;
-		_tcsncpy (changed_prefs.floppyslots[dnum].df, fname_in, 255);
-		changed_prefs.floppyslots[dnum].df[255] = 0;
 		changed_prefs.floppyslots[dnum].forcedwriteprotect = forcedwriteprotect;
-		_tcscpy (drv->newname, fname_in);
+		if (drv->newname != fname_in) {
+			_tcscpy(drv->newname, fname_in);
+		}
 		drv->newnamewriteprotected = forcedwriteprotect;
 		gui_filename (dnum, outname);
 	}
@@ -1402,13 +1474,14 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 		drv->useturbo = 0;
 		drv->mfmpos = uaerand();
 		drv->mfmpos |= (uaerand() << 16);
+		drv->mfmpos &= 0xffffff;
 		drv->mfmpos %= drv->tracklen;
 		drv->prevtracklen = 0;
 
 		drive_settype_id(drv); /* Set DD or HD drive */
 		update_drive_gui(drv->drvnum, false);
 		update_disk_statusline(drv->drvnum);
-		drive_fill_bigbuf(drv, fake ? -1 : 1);
+		drive_fill_bigbuf(drv, side, fake ? -1 : 1);
 
 		return 1;
 #endif
@@ -1418,18 +1491,26 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 		drv->wrprot = true;
 		if (!caps_loadimage(drv->diskfile, drv->drvnum, &num_tracks)) {
 			zfile_fclose(drv->diskfile);
-			drv->diskfile = 0;
+			drv->diskfile = NULL;
 			return 0;
 		}
 		drv->num_tracks = num_tracks;
 		drv->filetype = ADF_IPF;
+#endif
+#ifndef CAPS
+	} else if (strncmp ((char*)buffer, "CAPS", 4) == 0) {
+		write_log(_T("IPF/CAPS disk images require CAPS support, but "
+			"this build was compiled without CAPS.\n"));
+		zfile_fclose(drv->diskfile);
+		drv->diskfile = NULL;
+		return 0;
 #endif
 #ifdef SCP
 	} else if (strncmp ((char*)buffer, "SCP", 3) == 0) {
 		drv->wrprot = true;
 		if (!scp_open(drv->diskfile, drv->drvnum, &num_tracks)) {
 			zfile_fclose(drv->diskfile);
-			drv->diskfile = 0;
+			drv->diskfile = NULL;
 			return 0;
 		}
 		drv->num_tracks = num_tracks;
@@ -1539,88 +1620,88 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 		size == 9 * 80 * 1 * 512 || size == 18 * 80 * 1 * 512 || size == 10 * 80 * 1 * 512 || size == 20 * 80 * 1 * 512 ||
 		size == 9 * 81 * 1 * 512 || size == 18 * 81 * 1 * 512 || size == 10 * 81 * 1 * 512 || size == 20 * 81 * 1 * 512 ||
 		size == 9 * 82 * 1 * 512 || size == 18 * 82 * 1 * 512 || size == 10 * 82 * 1 * 512 || size == 20 * 82 * 1 * 512)) {
-			/* PC formatted image */
-			int side, sd;
+		/* PC formatted image */
+		int heads, sd;
 
-			drv->num_secs = 9;
-			drv->ddhd = 1;
+		drv->num_secs = 9;
+		drv->ddhd = 1;
+		sd = 0;
+
+		bool can40 = dfxtype == DRV_525_DD || dfxtype == DRV_525_SD || dfxtype == DRV_PC_525_ONLY_40 || dfxtype == DRV_PC_525_40_80;
+		bool can80 = dfxtype == DRV_35_DD || dfxtype == DRV_35_DD_ESCOM  || dfxtype == DRV_35_HD || dfxtype == DRV_PC_35_ONLY_80 || dfxtype == DRV_PC_525_40_80;
+		bool drv525 = dfxtype == DRV_525_DD || dfxtype == DRV_PC_525_ONLY_40 || dfxtype == DRV_PC_525_40_80;
+
+		for (heads = 2; heads > 0; heads--) {
+			if (drv->hard_num_cyls >= 80 && can80) {
+				if (size == 9 * 80 * heads * 512 || size == 9 * 81 * heads * 512 || size == 9 * 82 * heads * 512) {
+					drv->num_secs = 9;
+					drv->ddhd = 1;
+					break;
+				} else if (!drv525 && (size == 18 * 80 * heads * 512 || size == 18 * 81 * heads * 512 || size == 18 * 82 * heads * 512)) {
+					drv->num_secs = 18;
+					drv->ddhd = 2;
+					break;
+				} else if (!drv525 && (size == 10 * 80 * heads * 512 || size == 10 * 81 * heads * 512 || size == 10 * 82 * heads * 512)) {
+					drv->num_secs = 10;
+					drv->ddhd = 1;
+					break;
+				} else if (!drv525 && (size == 20 * 80 * heads * 512 || size == 20 * 81 * heads * 512 || size == 20 * 82 * heads * 512)) {
+					drv->num_secs = 20;
+					drv->ddhd = 2;
+					break;
+				} else if (!drv525 && (size == 21 * 80 * heads * 512 || size == 21 * 81 * heads * 512 || size == 21 * 82 * heads * 512)) {
+					drv->num_secs = 21;
+					drv->ddhd = 2;
+					break;
+				} else if (size == 15 * 80 * heads * 512) {
+					drv->num_secs = 15;
+					drv->ddhd = 1;
+					break;
+				}
+			}
+			if (drv->hard_num_cyls == 40 || can40) {
+				if (size == 9 * 40 * heads * 512) {
+					drv->num_secs = 9;
+					drv->ddhd = 1;
+					sd = 1;
+					break;
+				} else if (size == 8 * 40 * heads * 512) {
+					drv->num_secs = 8;
+					drv->ddhd = 1;
+					sd = 1;
+					break;
+				}
+			}
+		}
+
+		drv->num_tracks = size / (drv->num_secs * 512);
+
+		// SD disk in 5.25 drive = duplicate each track
+		if (sd && dfxtype == DRV_525_DD) {
+			drv->num_tracks *= 2;
+		} else {
 			sd = 0;
+		}
 
-			bool can40 = dfxtype == DRV_525_DD || dfxtype == DRV_PC_525_ONLY_40 || dfxtype == DRV_PC_525_40_80;
-			bool can80 = dfxtype == DRV_35_HD || dfxtype == DRV_PC_35_ONLY_80 || dfxtype == DRV_PC_525_40_80;
-			bool drv525 = dfxtype == DRV_525_DD || dfxtype == DRV_PC_525_ONLY_40 || dfxtype == DRV_PC_525_40_80;
-	
-			for (side = 2; side > 0; side--) {
-				if (drv->hard_num_cyls >= 80 && can80) {
-					if (       size ==  9 * 80 * side * 512 || size ==  9 * 81 * side * 512 || size ==  9 * 82 * side * 512) {
-						drv->num_secs = 9;
-						drv->ddhd = 1;
-						break;
-					} else if (!drv525 && (size == 18 * 80 * side * 512 || size == 18 * 81 * side * 512 || size == 18 * 82 * side * 512)) {
-						drv->num_secs = 18;
-						drv->ddhd = 2;
-						break;
-					} else if (!drv525 && (size == 10 * 80 * side * 512 || size == 10 * 81 * side * 512 || size == 10 * 82 * side * 512)) {
-						drv->num_secs = 10;
-						drv->ddhd = 1;
-						break;
-					} else if (!drv525 && (size == 20 * 80 * side * 512 || size == 20 * 81 * side * 512 || size == 20 * 82 * side * 512)) {
-						drv->num_secs = 20;
-						drv->ddhd = 2;
-						break;
-					} else if (!drv525 && (size == 21 * 80 * side * 512 || size == 21 * 81 * side * 512 || size == 21 * 82 * side * 512)) {
-						drv->num_secs = 21;
-						drv->ddhd = 2;
-						break;
-					} else if (size == 15 * 80 * side * 512) {
-						drv->num_secs = 15;
-						drv->ddhd = 1;
-						break;
-					}
-				}
-				if (drv->hard_num_cyls == 40 || can40) {
-					if (size == 9 * 40 * side * 512) {
-						drv->num_secs = 9;
-						drv->ddhd = 1;
-						sd = 1;
-						break;
-					} else if (size == 8 * 40 * side * 512) {
-						drv->num_secs = 8;
-						drv->ddhd = 1;
-						sd = 1;
-						break;
-					}
-				}
-			}
-
-			drv->num_tracks = size / (drv->num_secs * 512);
-
-			// SD disk in 5.25 drive = duplicate each track
-			if (sd && dfxtype == DRV_525_DD) {
-				drv->num_tracks *= 2;
-			} else {
-				sd = 0;
-			}
-
-			drv->filetype = ADF_PCDOS;
-			tid = &drv->trackdata[0];
-			for (int i = 0; i < drv->num_tracks; i++) {
-				tid->type = TRACK_PCDOS;
-				tid->len = 512 * drv->num_secs;
-				tid->bitlen = 0;
-				tid->offs = (sd ? i / 2 : i) * 512 * drv->num_secs;
-				if (side == 1) {
-					tid++;
-					tid->type = TRACK_NONE;
-					tid->len = 512 * drv->num_secs;
-				}
-				tid->revolutions = 1;
+		drv->filetype = ADF_PCDOS;
+		tid = &drv->trackdata[0];
+		for (int i = 0; i < drv->num_tracks; i++) {
+			tid->type = TRACK_PCDOS;
+			tid->len = 512 * drv->num_secs;
+			tid->bitlen = 0;
+			tid->offs = (sd ? i / 2 : i) * 512 * drv->num_secs;
+			if (heads == 1) {
 				tid++;
-
+				tid->type = TRACK_NONE;
+				tid->len = 512 * drv->num_secs;
 			}
-			drv->num_heads = side;
-			if (side == 1)
-				drv->num_tracks *= 2;
+			tid->revolutions = 1;
+			tid++;
+
+		}
+		drv->num_heads = heads;
+		if (heads == 1)
+			drv->num_tracks *= 2;
 
 	} else if ((size == 262144 || size == 524288) && buffer[0] == 0x11 && (buffer[1] == 0x11 || buffer[1] == 0x14)) {
 
@@ -1703,16 +1784,17 @@ static int drive_insert (drive *drv, struct uae_prefs *p, int dnum, const TCHAR 
 			}
 		}
 	}
-	openwritefile (p, drv, 0);
-	drive_settype_id (drv); /* Set DD or HD drive */
-	drive_fill_bigbuf (drv, 1);
-	drv->mfmpos = uaerand ();
-	drv->mfmpos |= (uaerand () << 16);
+	openwritefile(p, drv, 0);
+	drive_settype_id(drv); /* Set DD or HD drive */
+	drive_fill_bigbuf(drv, side, 1);
+	drv->mfmpos = uaerand();
+	drv->mfmpos |= uaerand() << 16;
+	drv->mfmpos &= 0xffffff;
 	drv->mfmpos %= drv->tracklen;
 	drv->prevtracklen = 0;
 	if (!fake) {
 #ifdef DRIVESOUND
-		if (isfloppysound (drv))
+		if (isfloppysound(drv))
 			driveclick_insert(drv->drvnum, 0);
 #endif
 		update_drive_gui(drv->drvnum, false);
@@ -1759,7 +1841,7 @@ static bool drive_empty(drive * drv)
 	if (drv->catweasel)
 		return catweasel_disk_changed (drv->catweasel) == 0;
 #endif
-	return drv->diskfile == 0 && drv->dskchange_time >= 0;
+	return drv->diskfile == NULL && drv->dskchange_time >= 0;
 }
 
 static void drive_step(drive *drv, int step_direction)
@@ -2044,10 +2126,10 @@ static uae_u16 *mfmcoder (uae_u8 *src, uae_u16 *dest, int len)
 	return dest;
 }
 
-static void decode_pcdos (drive *drv)
+static void decode_pcdos (drive *drv, int tside)
 {
 	int i, len;
-	int tr = drv->cyl * 2 + side;
+	int tr = drv->cyl * 2 + tside;
 	uae_u16 *dstmfmbuf, *mfm2;
 	uae_u8 secbuf[1000];
 	uae_u16 crc16;
@@ -2110,20 +2192,21 @@ static void decode_pcdos (drive *drv)
 		write_log (_T("pcdos read track %d\n"), tr);
 }
 
-static void decode_amigados (drive *drv)
+static void decode_amigados(drive *drv, int tside)
 {
 	/* Normal AmigaDOS format track */
-	int tr = drv->cyl * 2 + side;
+	int tr = drv->cyl * 2 + tside;
+	int gap_len = FLOPPY_GAP_LEN(drv->ddhd);
 	int sec;
 	int dstmfmoffset = 0;
 	uae_u16 *dstmfmbuf = drv->bigmfmbuf;
-	int len = drv->num_secs * 544 + FLOPPY_GAP_LEN;
+	int len = drv->num_secs * 544 + gap_len;
 	int prevbit;
 
 	trackid *ti = drv->trackdata + tr;
 	memset (dstmfmbuf, 0xaa, len * 2);
-	dstmfmoffset += FLOPPY_GAP_LEN;
-	drv->skipoffset = (FLOPPY_GAP_LEN * 8) / 3 * 2;
+	dstmfmoffset += gap_len;
+	drv->skipoffset = (gap_len * 8) / 3 * 2;
 	drv->tracklen = len * 2 * 8;
 
 	prevbit = 0;
@@ -2232,19 +2315,20 @@ static void decode_amigados (drive *drv)
 *
 */
 
-static void decode_diskspare (drive *drv)
+static void decode_diskspare(drive *drv, int tside)
 {
-	int tr = drv->cyl * 2 + side;
+	int tr = drv->cyl * 2 + tside;
 	int sec;
 	int dstmfmoffset = 0;
 	int size = 512 + 8;
 	uae_u16 *dstmfmbuf = drv->bigmfmbuf;
-	int len = drv->num_secs * size + FLOPPY_GAP_LEN;
+	int gap_len = FLOPPY_GAP_LEN(drv->ddhd);
+	int len = drv->num_secs * size + gap_len;
 
 	trackid *ti = drv->trackdata + tr;
 	memset (dstmfmbuf, 0xaa, len * 2);
-	dstmfmoffset += FLOPPY_GAP_LEN;
-	drv->skipoffset = (FLOPPY_GAP_LEN * 8) / 3 * 2;
+	dstmfmoffset += gap_len;
+	drv->skipoffset = (gap_len * 8) / 3 * 2;
 	drv->tracklen = len * 2 * 8;
 
 	for (sec = 0; sec < drv->num_secs; sec++) {
@@ -2308,15 +2392,19 @@ static void decode_diskspare (drive *drv)
 		write_log (_T("diskspare read track %d\n"), tr);
 }
 
-static void drive_fill_bigbuf (drive * drv, int force)
+static void drive_fill_bigbuf(drive *drv, int tside, int force)
 {
-	int tr = drv->cyl * 2 + side;
+	int tr = drv->cyl * 2 + tside;
 	trackid *ti = drv->trackdata + tr;
 	bool retrytrack;
 	int rev = -1;
 
+#ifdef FLOPPYBRIDGE
 	if ((!drv->diskfile && !drv->catweasel && !drv->bridge) || tr >= drv->num_tracks) {
-		track_reset (drv);
+#else
+	if ((!drv->diskfile && !drv->catweasel) || tr >= drv->num_tracks) {
+#endif
+		track_reset(drv, true);
 		return;
 	}
 
@@ -2325,17 +2413,17 @@ static void drive_fill_bigbuf (drive * drv, int force)
 		return;
 	}
 
-	if (!force && drv->buffered_cyl == drv->cyl && drv->buffered_side == side)
+	if (!force && drv->buffered_cyl == drv->cyl && drv->buffered_side == tside)
 		return;
 	drv->indexoffset = 0;
 	drv->multi_revolution = 0;
 	drv->tracktiming[0] = 0;
 	drv->skipoffset = -1;
 	drv->revolutions = 1;
-	retrytrack = drv->lastdataacesstrack == drv->cyl * 2 + side;
+	retrytrack = drv->lastdataacesstrack == drv->cyl * 2 + tside;
 	if (!dskdmaen && !retrytrack)
 		drv->track_access_done = false;
-	//write_log (_T("%d:%d %d\n"), drv->cyl, side, retrytrack);
+	//write_log (_T("%d:%d %d\n"), drv->cyl, tside, retrytrack);
 
 	if (drv->writediskfile && drv->writetrackdata[tr].bitlen > 0) {
 		int i;
@@ -2355,7 +2443,7 @@ static void drive_fill_bigbuf (drive * drv, int force)
 		if (drv->bridge) {
 			drv->multi_revolution = 1;
 			drv->skipoffset = -1;
-			drv->bridge->setSurface(side); // force the correct disk side to be selected
+			drv->bridge->setSurface(tside); // force the correct disk side to be selected
 			drv->tracklen = drv->bridge->maxMFMBitPosition();
 			drv->tracktiming[0] = drv->bridge->getMFMSpeed(drv->mfmpos % drv->tracklen);
 			if (force < 0) {
@@ -2367,11 +2455,11 @@ static void drive_fill_bigbuf (drive * drv, int force)
 #ifdef CATWEASEL
 		drv->tracklen = 0;
 		if (!catweasel_disk_changed (drv->catweasel)) {
-			drv->tracklen = catweasel_fillmfm (drv->catweasel, drv->bigmfmbuf, side, drv->ddhd, 0);
+			drv->tracklen = catweasel_fillmfm (drv->catweasel, drv->bigmfmbuf, tside, drv->ddhd, 0);
 		}
 		drv->buffered_cyl = -1;
 		if (!drv->tracklen) {
-			track_reset (drv);
+			track_reset(drv, true);
 			return;
 		}
 #endif
@@ -2395,19 +2483,19 @@ static void drive_fill_bigbuf (drive * drv, int force)
 
 	} else if (ti->type == TRACK_PCDOS) {
 
-		decode_pcdos(drv);
+		decode_pcdos(drv, tside);
 
 	} else if (ti->type == TRACK_AMIGADOS) {
 
-		decode_amigados(drv);
+		decode_amigados(drv, tside);
 
 	} else if (ti->type == TRACK_DISKSPARE) {
 
-		decode_diskspare(drv);
+		decode_diskspare(drv, tside);
 
 	} else if (ti->type == TRACK_NONE) {
 
-		;
+		track_reset(drv, false);
 
 	} else {
 		int i;
@@ -2423,7 +2511,7 @@ static void drive_fill_bigbuf (drive * drv, int force)
 		if (disk_debug_logging > 2)
 			write_log (_T("rawtrack %d image offset=%x\n"), tr, ti->offs);
 	}
-	drv->buffered_side = side;
+	drv->buffered_side = tside;
 	drv->buffered_cyl = drv->cyl;
 	if (drv->tracklen == 0) {
 		drv->tracklen = FLOPPY_WRITE_LEN * drv->ddhd * 2 * 8;
@@ -2454,7 +2542,7 @@ static void diskfile_update (struct zfile *diskfile, trackid *ti, int len, image
 		memset (zerobuf, 0, ti->len);
 		zfile_fseek (diskfile, ti->offs, SEEK_SET);
 		zfile_fwrite (zerobuf, 1, ti->len, diskfile);
-		free (zerobuf);
+		xfree (zerobuf);
 	}
 	if (disk_debug_logging > 0)
 		write_log (_T("track %d, raw track length %d written (total size %d)\n"), ti->track, (ti->bitlen + 7) / 8, ti->len);
@@ -2506,9 +2594,13 @@ static int decode_buffer(drive *drv, uae_u16 *mbuf, int cyl, int drvsec, int ddh
 
 	memset (sectable, 0, MAX_SECTORS * sizeof (int));
 	mstart = mbuf;
+#ifdef FLOPPYBRIDGE
 	if (!drv->bridge) {
 		memcpy(mbuf + fwlen, mbuf, fwlen * sizeof(uae_u16));
 	}
+#else
+	memcpy(mbuf + fwlen, mbuf, fwlen * sizeof(uae_u16));
+#endif
 	mend -= (4 + 16 + 8 + 512);
 	while (secwritten < drvsec) {
 		int trackoffs;
@@ -2772,26 +2864,33 @@ static int drive_write_adf_amigados (drive *drv)
 }
 
 /* write raw track to disk file */
-static int drive_write_ext2 (uae_u16 *bigmfmbuf, struct zfile *diskfile, trackid *ti, int tracklen)
+static int drive_write_ext2(uae_u16 *bigmfmbuf, struct zfile *diskfile, trackid *ti, int tracklen)
 {
-	int len, i, offset;
-
-	offset = 0;
-	len = (tracklen + 7) / 8;
-	if (len > ti->len) {
-		write_log (_T("disk raw write: image file's track %d is too small (%d < %d)!\n"), ti->track, ti->len, len);
-		offset = (len - ti->len) / 2;
-		len = ti->len;
+	int len;
+	if (floppy_writemode <= 0) {
+		len = FLOPPY_WRITE_LEN * 2;
+		tracklen = len * 8;
+	} else {
+		len = (tracklen + 7) / 8;
+		if (len > ti->len) {
+			write_log(_T("disk raw write: image file's track %d is too small (%d < %d)!\n"), ti->track, ti->len, len);
+		}
 	}
-	diskfile_update (diskfile, ti, tracklen, TRACK_RAW);
-	for (i = 0; i < ti->len / 2; i++) {
-		uae_u16 *mfm = bigmfmbuf + ((i + offset) % MAXMFMBUF);
-		uae_u16 *mfmw = bigmfmbufw + ((i + offset) % MAXMFMBUF);
-		uae_u8 *data = (uae_u8 *) mfm;
-		*mfmw = 256 * *data + *(data + 1);
+	if (len > 0) {
+		if (len > ti->len) {
+			len = ti->len;
+		}
+		int maxlen = len > MAXMFMBUF ? MAXMFMBUF : len;
+		for (int i = 0; i < ti->len / 2; i++) {
+			uae_u16 *mfm = bigmfmbuf + (i % maxlen);
+			uae_u16 *mfmw = bigmfmbufw + (i % maxlen);
+			uae_u8 *data = (uae_u8*)mfm;
+			*mfmw = 256 * *data + *(data + 1);
+		}
+		diskfile_update(diskfile, ti, tracklen, TRACK_RAW);
+		zfile_fseek(diskfile, ti->offs, SEEK_SET);
+		zfile_fwrite(bigmfmbufw, 1, maxlen, diskfile);
 	}
-	zfile_fseek (diskfile, ti->offs, SEEK_SET);
-	zfile_fwrite (bigmfmbufw, 1, len, diskfile);
 	return 1;
 }
 
@@ -2844,12 +2943,12 @@ static bool convert_adf_to_ext2 (drive *drv, int mode)
 #ifdef RETROPLATFORM
 	rp_disk_image_change(drv->drvnum, name, false);
 #endif
-	drive_fill_bigbuf(drv, 1);
+	drive_fill_bigbuf(drv, side, 1);
 
 	return true;
 }
 
-static void drive_write_data (drive * drv)
+static void drive_write_data (drive *drv)
 {
 	int ret = -1;
 	int tr = drv->cyl * 2 + side;
@@ -2923,7 +3022,7 @@ static void drive_eject (drive * drv)
 #endif
 	if (drv->diskfile || drv->filetype >= 0)
 		statusline_add_message(STATUSTYPE_FLOPPY, _T("DF%d: -"), drv - floppy);
-	drive_image_free (drv);
+	drive_image_free(drv);
 	drv->dskeject = false;
 	drv->dskchange = true;
 	drv->ddhd = 1;
@@ -2932,11 +3031,15 @@ static void drive_eject (drive * drv)
 	drv->dskready_up_time = 0;
 	drv->dskready_down_time = 0;
 	drv->forcedwrprot = false;
+	drv->useturbo = 0;
 	drv->crc32 = 0;
+	drv->buffered_side = -1;
 	drive_settype_id (drv); /* Back to 35 DD */
 	if (disk_debug_logging > 0)
 		write_log (_T("eject drive %ld\n"), drv - &floppy[0]);
+#ifdef RETROPLATFORM
 	gui_disk_image_change(drv->drvnum, NULL, drv->wrprot);
+#endif
 	inprec_recorddiskchange (drv->drvnum, NULL, false);
 }
 
@@ -3199,9 +3302,10 @@ void disk_eject (int num)
 	update_drive_gui (num, true);
 }
 
-int DISK_history_add (const TCHAR *name, int idx, int type, int donotcheck)
+int DISK_history_add(const TCHAR *name, int idx, int type, int nopathfix)
 {
 	int i;
+	TCHAR path[MAX_DPATH];
 
 	if (idx >= MAX_PREVIOUS_IMAGES)
 		return 0;
@@ -3213,36 +3317,24 @@ int DISK_history_add (const TCHAR *name, int idx, int type, int donotcheck)
 	}
 	if (name[0] == 0)
 		return 0;
-#if 0
-	if (!donotcheck) {
-		if (!zfile_exists (name)) {
-			for (i = 0; i < MAX_PREVIOUS_IMAGES; i++) {
-				if (!_tcsicmp (dfxhistory[type][i], name)) {
-					while (i < MAX_PREVIOUS_IMAGES - 1) {
-						_tcscpy (dfxhistory[type][i], dfxhistory[type][i + 1]);
-						i++;
-					}
-					dfxhistory[type][MAX_PREVIOUS_IMAGES - 1][0] = 0;
-					break;
-				}
-			}
-			return 0;
-		}
+	_tcscpy(path, name);
+	if (!nopathfix) {
+		fullpath(path, sizeof(path) / sizeof(TCHAR));
 	}
-#endif
 	if (idx >= 0) {
 		if (idx >= MAX_PREVIOUS_IMAGES)
 			return 0;
 		dfxhistory[type][idx][0] = 0;
 		for (i = 0; i < MAX_PREVIOUS_IMAGES; i++) {
-			if (!_tcsicmp (dfxhistory[type][i], name))
+			if (!_tcsicmp (dfxhistory[type][i], path))
 				return 0;
 		}
-		_tcscpy (dfxhistory[type][idx], name);
+		_tcscpy (dfxhistory[type][idx], path);
 		return 1;
 	}
 	for (i = 0; i < MAX_PREVIOUS_IMAGES; i++) {
-		if (!_tcscmp (dfxhistory[type][i], name)) {
+		TCHAR *h = dfxhistory[type][i];
+		if (!_tcscmp(h, path)) {
 			while (i < MAX_PREVIOUS_IMAGES - 1) {
 				_tcscpy (dfxhistory[type][i], dfxhistory[type][i + 1]);
 				i++;
@@ -3253,7 +3345,7 @@ int DISK_history_add (const TCHAR *name, int idx, int type, int donotcheck)
 	}
 	for (i = MAX_PREVIOUS_IMAGES - 2; i >= 0; i--)
 		_tcscpy (dfxhistory[type][i + 1], dfxhistory[type][i]);
-	_tcscpy (dfxhistory[type][0], name);
+	_tcscpy (dfxhistory[type][0], path);
 	return 1;
 }
 
@@ -3285,6 +3377,9 @@ static void disk_insert_2 (int num, const TCHAR *name, bool forced, bool forcedw
 	} else if (!drive_empty(drv) || drv->dskchange_time > 0) {
 		// delay eject so that it is always called when emulation is active
 		drv->dskeject = true;
+	} else if (drv->dskchange) {
+		// eject + insert without exiting GUI
+		drv->dskeject = true;
 	} else {
 		setdskchangetime (drv, 1 * 312);
 	}
@@ -3310,6 +3405,7 @@ void disk_insert_force (int num, const TCHAR *name, bool forcedwriteprotect)
 
 static void floppybridge_getsetprofile(int i)
 {
+#ifdef FLOPPYBRIDGE
 	if (currprefs.floppyslots[i].dfxsubtype == 0 || currprefs.floppyslots[i].dfxsubtypeid[0] == 0) {
 		int sub = currprefs.floppyslots[i].dfxsubtype;
 		if (sub == 0) {
@@ -3324,6 +3420,7 @@ static void floppybridge_getsetprofile(int i)
 			_tcscpy(currprefs.floppyslots[i].dfxsubtypeid, changed_prefs.floppyslots[i].dfxsubtypeid);
 		}
 	}
+#endif
 }
 
 static void DISK_check_change (void)
@@ -3638,8 +3735,10 @@ uae_u8 DISK_status_ciaa(void)
 	for (int dr = 0; dr < MAX_FLOPPY_DRIVES; dr++) {
 		drive *drv = floppy + dr;
 		if (drv->amax) {
+#ifdef AMAX
 			if (amax_active())
 				st = amax_disk_status (st);
+#endif
 		} else if (!((selected | disabled) & (1 << dr))) {
 			if (drive_running (drv)) {
 				if (drv->catweasel) {
@@ -3778,9 +3877,9 @@ void dumpdisk (const TCHAR *name)
 		side, dskdmaen, bitoffset, word, dskpt, dsklen, dskbytr_val, adkcon, dsksync);
 }
 
-static void disk_dmafinished (void)
+static void disk_dmafinished(void)
 {
-	INTREQ_INT(1, 0);
+	INTREQ_INT(1, 1);
 	if (floppy_writemode > 0)
 		floppy_writemode = 0;
 	dskdmaen = DSKDMA_OFF;
@@ -3788,11 +3887,18 @@ static void disk_dmafinished (void)
 	dsklen = 0;
 	if (disk_debug_logging > 0) {
 		int dr;
-		write_log (_T("disk dma finished %08X MFMpos="), dskpt);
+		write_log (_T("disk dma finished %08X-%08X (%04X, %d) MFMpos="), dskpt_start, dskpt, (dskpt - dskpt_start) / 2, (dskpt - dskpt_start) / 2);
 		for (dr = 0; dr < MAX_FLOPPY_DRIVES; dr++)
 			write_log (_T("%d%s"), floppy[dr].mfmpos, dr < MAX_FLOPPY_DRIVES - 1 ? _T(",") : _T(""));
 		write_log (_T("\n"));
 	}
+	for (int i = 0; i < 3; i++) {
+		fifo_inuse[i] = false;
+	}
+	fifo_filled = 0;
+#if DISK_DEBUG_X
+	write_log("dma finished %d %08x\n", floppy[0].mfmpos, M68K_GETPC);
+#endif
 }
 
 static void fetchnextrevolution (drive *drv)
@@ -3834,6 +3940,56 @@ static void fetchnextrevolution (drive *drv)
 	}
 }
 
+STATIC_INLINE bool iswrite(void)
+{
+	return dskdmaen == DSKDMA_WRITE;
+}
+
+void DSKDAT(uae_u16 v)
+{
+	if (fifo_inuse[2]) {
+		write_log(_T("DSKDAT: FIFO overflow!\n"));
+		return;
+	}
+	fifo_inuse[2] = fifo_inuse[1];
+	fifo[2] = fifo[1];
+	fifo_inuse[1] = fifo_inuse[0];
+	fifo[1] = fifo[0];
+	fifo_inuse[0] = iswrite() ? 2 : 1;
+	fifo[0] = v;
+	fifo_filled = 1;
+	disk_strobe = false;
+}
+
+uae_u16 DSKDATR(int slot)
+{
+	int i;
+	uae_u16 v = 0;
+	
+	for (i = 2; i >= 0; i--) {
+		if (fifo_inuse[i]) {
+			fifo_inuse[i] = 0;
+			v = fifo[i];
+			break;
+		}
+	}
+
+#if DISK_DEBUG_X > 1
+	write_log("datr %d %d\n", dsklength, floppy[0].mfmpos);
+#endif
+
+	if (i < 0) {
+		write_log(_T("DSKDATR: FIFO underflow!\n"));
+	} else 	if (dskdmaen == DSKDMA_READ && dsklength == 0) {
+		// len==0 and (all slots empty or last slot read and one slot in use)
+		if (disk_fifostatus() < 0 || (slot == 2 && fifo_inuse[0] && !fifo_inuse[1] && !fifo_inuse[2])) {
+			disk_dmafinished();
+		}
+	}
+	disk_strobe = false;
+	return v;
+}
+
 static void do_disk_index (void)
 {
 #if REVOLUTION_DEBUG
@@ -3845,28 +4001,16 @@ static void do_disk_index (void)
 	}
 }
 
-void DISK_handler (uae_u32 data)
+void event_DISK_handler(uae_u32 data)
 {
 	int flag = data & 255;
-	int disk_sync_cycle = data >> 8;
-	int hpos = current_hpos ();
+	int hpos = current_hpos();
 
-	event2_remevent (ev2_disk);
-	DISK_update (disk_sync_cycle);
-	if (!dskdmaen) {
-		if (flag & (DISK_REVOLUTION << 0))
-			fetchnextrevolution (&floppy[0]);
-		if (flag & (DISK_REVOLUTION << 1))
-			fetchnextrevolution (&floppy[1]);
-		if (flag & (DISK_REVOLUTION << 2))
-			fetchnextrevolution (&floppy[2]);
-		if (flag & (DISK_REVOLUTION << 3))
-			fetchnextrevolution (&floppy[3]);
-	}
-	if (flag & DISK_WORDSYNC)
-		INTREQ_INT(12, 0);
-	if (flag & DISK_INDEXSYNC)
-		do_disk_index ();
+#if DISK_DEBUG_X > 0
+	write_log("disk event %02x %d %d\n", flag, hpos, disk_hpos >> 8);
+#endif
+	DISK_update(hpos);
+	DISK_update_predict();
 }
 
 static void loaddskbytr(int bits, int speed)
@@ -3892,7 +4036,7 @@ static bool canloaddskbytr(void)
 	return (bitoffset & 7) == 7;
 }
 
-static void disk_doupdate_write(int floppybits, int trackspeed)
+static int disk_doupdate_write(int floppybits, int trackspeed)
 {
 	int dr;
 	int drives[4];
@@ -3930,17 +4074,20 @@ static void disk_doupdate_write(int floppybits, int trackspeed)
 						dskpt += 2;
 					}
 				}
-				if (disk_fifostatus () >= 0) {
+				if (disk_fifostatus() >= 0) {
 #ifdef FLOPPYBRIDGE
 					bool wasBridge = false;
 #endif
-					uae_u16 w = DSKDATR ();
+					uae_u16 w = DSKDATR(0);
 					for (dr = 0; dr < MAX_FLOPPY_DRIVES; dr++) {
 						drive *drv2 = &floppy[dr];
 						if (drives[dr]) {
+							if (!drv2->writtento) {
+								drv2->bigmfmbuf[((drv2->mfmpos >> 4) - 1) % drv2->tracklen] = 0x5555;
+								drv2->writtento = 1;
+							}
 							drv2->bigmfmbuf[drv2->mfmpos >> 4] = w;
-							drv2->bigmfmbuf[(drv2->mfmpos >> 4) + 1] = 0x5555;
-							drv2->writtento = 1;
+							drv2->bigmfmbuf[((drv2->mfmpos >> 4) + 1) % drv2->tracklen] = 0x5555;
 #ifdef FLOPPYBRIDGE
 							if (drv2->bridge) {
 								wasBridge = true;
@@ -3955,11 +4102,13 @@ static void disk_doupdate_write(int floppybits, int trackspeed)
 					}
 					dsklength--;
 					if (dsklength <= 0) {
-						// delay write DMA finished state until bridge has all pending data written
 #ifdef FLOPPYBRIDGE
+						// delay write DMA finished state until bridge has all pending data written
 						if (!wasBridge) {
 							disk_dmafinished();
 						}
+#else
+						disk_dmafinished();
 #endif
 						for (int dr = 0; dr < MAX_FLOPPY_DRIVES ; dr++) {
 							drive *drv = &floppy[dr];
@@ -3969,16 +4118,17 @@ static void disk_doupdate_write(int floppybits, int trackspeed)
 							if ((selected | disabled) & (1 << dr))
 								continue;
 							drive_write_data(drv);
+							}
 						}
 					}
 				}
-			}
 			if (canloaddskbytr()) {
 				dskbytr_val = 0x8000;
 			}
 		}
 		floppybits -= trackspeed;
 	}
+	return floppybits;
 }
 
 static void update_jitter (void)
@@ -4011,34 +4161,41 @@ static void updatetrackspeed (drive *drv, int mfmpos)
 	}
 }
 
-static void disk_doupdate_predict (int startcycle)
+void DISK_update_predict(void)
 {
 	int finaleventcycle = maxhpos << 8;
 	int finaleventflag = 0;
 	bool noselected = true;
 
+	int startcycle = disk_hpos;
+
 	for (int dr = 0; dr < MAX_FLOPPY_DRIVES; dr++) {
 		drive *drv = &floppy[dr];
+		
 		if (drv->motoroff)
 			continue;
 		if (!drv->trackspeed)
 			continue;
 		if ((selected | disabled) & (1 << dr))
 			continue;
+		
 		bool isempty = drive_empty(drv);
 		bool isunformatted = unformatted(drv);
 		int mfmpos = drv->mfmpos;
+		bool tdsksync_on = dsksync_on;
 		if (drv->tracktiming[0])
 			updatetrackspeed (drv, mfmpos);
 		int diskevent_flag = 0;
 		uae_u32 tword = word;
 		noselected = false;
 		int countcycle = startcycle;
+		int tdsklength = dsklength;
+		int tbitoffset = bitoffset;
+
 		while (countcycle < (maxhpos << 8)) {
 			int inc = nextbit(drv);
 			if (drv->tracktiming[0])
 				updatetrackspeed (drv, mfmpos);
-			countcycle += drv->trackspeed;
 			if (dskdmaen != DSKDMA_WRITE || (dskdmaen == DSKDMA_WRITE && !dma_enable)) {
 				tword <<= 1;
 				if (!isempty) {
@@ -4047,8 +4204,13 @@ static void disk_doupdate_predict (int startcycle)
 					else
 						tword |= getonebit(drv, drv->bigmfmbuf, mfmpos, &inc);
 				}
-				if (dskdmaen != DSKDMA_READ && (tword & 0xffff) == dsksync && dsksync != 0)
+				if ((tword & 0xffff) != dsksync) {
+					tdsksync_on = false;
+				}
+				if ((tword & 0xffff) == dsksync && !tdsksync_on) {
 					diskevent_flag |= DISK_WORDSYNC;
+					tdsksync_on = true;
+				}
 			}
 			int pmfmpos = mfmpos;
 			mfmpos += inc;
@@ -4072,6 +4234,37 @@ static void disk_doupdate_predict (int startcycle)
 					}
 				}
 			}
+
+			bool skipbit = false;
+			// MSBSYNC
+			if (adkcon & 0x200) {
+				if ((tword & 0x0001) == 0 && tbitoffset == 0) {
+					tword = 0;
+					skipbit = true;
+				}
+				if ((tword & 0x0001) == 0 && tbitoffset == 8) {
+					tword >>= 1;
+					skipbit = true;
+				}
+			}
+
+			if (!skipbit) {
+				tbitoffset++;
+				tbitoffset &= 15;
+
+				if (dmaen(DMA_DISK) && tbitoffset == 0 && dskdmaen == DSKDMA_READ) {
+					tdsklength--;
+					if (tdsklength == 0) {
+#if DISK_DEBUG_X
+						write_log("word skip predicted %d %d->%d %d %d\n", countcycle >> 8, drv->mfmpos, mfmpos, tdsklength, disk_fifostatus());
+#endif
+						diskevent_flag |= DISK_DMAEND;
+					}
+				}
+			}
+
+			countcycle += drv->trackspeed;
+
 			if (diskevent_flag)
 				break;
 		}
@@ -4083,7 +4276,10 @@ static void disk_doupdate_predict (int startcycle)
 		}
 	}
 	if (finaleventflag && (finaleventcycle >> 8) < maxhpos) {
-		event2_newevent (ev2_disk, (finaleventcycle - startcycle) >> 8, ((finaleventcycle >> 8) << 8) | finaleventflag);
+		int dist = (finaleventcycle - startcycle) >> 8;
+		if (dist > 0) {
+			event2_newevent_x_replace(dist, finaleventflag, event_DISK_handler);
+		}
 	}
 }
 
@@ -4096,32 +4292,31 @@ int disk_fifostatus (void)
 	return 0;
 }
 
-static int doreaddma (void)
+static int doreaddma(void)
 {
-	if (dmaen(DMA_DISK) && dmaen(DMA_MASTER) && bitoffset == 15 && dma_enable && dskdmaen == DSKDMA_READ && dsklength >= 0) {
+	if (dmaen(DMA_DISK) && bitoffset == 15 && dma_enable && dskdmaen == DSKDMA_READ && dsklength >= 0) {
 		if (dsklength > 0) {
-			// DSKLEN == 1: finish without DMA transfer.
-			if (dsklength == 1 && dsklength2 == 1) {
-				disk_dmafinished ();
-				return 0;
-			}
 			// fast disk modes, just flush the fifo
 			if (currprefs.floppy_speed > 100 && fifo_inuse[0] && fifo_inuse[1] && fifo_inuse[2]) {
 				while (fifo_inuse[0]) {
-					uae_u16 w = DSKDATR ();
+					uae_u16 w = DSKDATR(0);
 					chipmem_wput_indirect (dskpt, w);
 					dskpt += 2;
 				}
 			}
-			if (disk_fifostatus () > 0) {
+			if (disk_fifostatus() > 0) {
 				return -1;
 			} else {
-				DSKDAT (word);
 				dsklength--;
-#if 0
-				if (dsklength < 1 && (adkcon & 0x200))
-					activate_debugger();
+				// Paula bug: when dsklength reaches zero, FIFO status is checked too early.
+				if (disk_fifostatus() < 0 && dsklength == 0) {
+					disk_dmafinished();
+				} else {
+					DSKDAT(word);
+#if DISK_DEBUG_X > 1
+					write_log("buffer load %d %d\n", floppy[0].mfmpos, dsklength);
 #endif
+				}
 			}
 		}
 		return 1;
@@ -4131,8 +4326,26 @@ static int doreaddma (void)
 
 static void wordsync_detected(bool startup)
 {
+	// wordsync interrupt is edge triggered
+	if (!dsksync_on) {
+		// wordsync interrupt is inhibited if writing is active.
+		if (dskdmaen != DSKDMA_WRITE) {
+			INTREQ_INT(12, 0);
+		}
+		dsksync_on = true;
+	}
+	// wordsync enables disk read if DMA is already active
 	if (dskdmaen != DSKDMA_OFF) {
-		if (disk_debug_logging && dma_enable == 0) {
+		int prev_dma_enabled = dma_enable;
+		if (!startup) {
+			if (!dma_enable) {
+				dma_enable = 1;
+				if (dsklength == 0) {
+					disk_dmafinished();
+				}
+			}
+		}
+		if (disk_debug_logging) {
 			int pos = -1;
 			for (int i = 0; i < MAX_FLOPPY_DRIVES; i++) {
 				drive *drv = &floppy[i];
@@ -4141,25 +4354,23 @@ static void wordsync_detected(bool startup)
 					break;
 				}
 			}
-			write_log(_T("Sync match %04x mfmpos %d enable %d wordsync %d\n"), dsksync, pos, dma_enable, (adkcon & 0x0400) != 0);
+			write_log(_T("Sync match %04x mfmpos %d enable %d->%d bcnt %d ADKCON %04x PC=%08x\n"),
+				dsksync, pos, prev_dma_enabled, dma_enable, bitoffset, adkcon, M68K_GETPC);
 			if (disk_debug_logging > 1)
 				dumpdisk(_T("SYNC"));
 		}
-		if (!startup)
-			dma_enable = 1;
-		if (!dsksync_on) {
-			INTREQ_INT(12, 0);
-			dsksync_on = true;
-		}
 	}
+	// wordsync match resets read shifter
 	if (adkcon & 0x0400) { // WORDSYNC
 		bitoffset = 15;
 	}
 }
 
-static void disk_doupdate_read_reallynothing(int floppybits, bool state)
+static void disk_doupdate_read_reallynothing(int floppybits)
 {
 	int speed = get_floppy_speed();
+	bool state = currprefs.cs_floppydatapullup;
+
 	while (floppybits >= speed) {
 		bool skipbit = false;
 		bool waszero = word == 0;
@@ -4196,10 +4407,15 @@ static void disk_doupdate_read_reallynothing(int floppybits, bool state)
 static void disk_doupdate_read_nothing(int floppybits)
 {
 	int speed = get_floppy_speed();
+	bool state = currprefs.cs_floppydatapullup;
 	while (floppybits >= speed) {
 		bool skipbit = false;
 		word <<= 1;
-		word |= (uaerand() & 0x1000) ? 1 : 0;
+		if (state) {
+			word |= 1;
+		} else {
+			word |= (uaerand() & 0x1000) ? 1 : 0;
+		}
 		doreaddma();
 		// MSBSYNC
 		if (adkcon & 0x200) {
@@ -4227,7 +4443,7 @@ static void disk_doupdate_read_nothing(int floppybits)
 	}
 }
 
-static void disk_doupdate_read (drive *drv, int floppybits)
+static int disk_doupdate_read(drive *drv, int floppybits)
 {
 	/*
 	uae_u16 *mfmbuf = drv->bigmfmbuf;
@@ -4247,6 +4463,7 @@ static void disk_doupdate_read (drive *drv, int floppybits)
 	mfmbuf[6] = 0x4444;
 	mfmbuf[7] = 0x4444;
 	*/
+
 	bool isempty = drive_empty(drv);
 	bool isunformatted = unformatted(drv);
 	while (floppybits >= drv->trackspeed) {
@@ -4266,9 +4483,9 @@ static void disk_doupdate_read (drive *drv, int floppybits)
 		}
 
 		//write_log (_T("%08X bo=%d so=%d mfmpos=%d dma=%d\n"), (word & 0xffffff), bitoffset, syncoffset, drv->mfmpos, dma_enable);
-		if (doreaddma () < 0) {
+		if (doreaddma() < 0) {
 			word >>= 1;
-			return;
+			return floppybits;
 		}
 		int pmfmpos = drv->mfmpos;
 		drv->mfmpos += inc;
@@ -4325,6 +4542,9 @@ static void disk_doupdate_read (drive *drv, int floppybits)
 		}
 		if (!(adkcon & 0x200) && word == dsksync) {
 			wordsync_detected(false);
+#if DISK_DEBUG_X
+			write_log("%d %d %08x\n", dskdmaen, drv->mfmpos, M68K_GETPC);
+#endif
 		}
 
 		if (!skipbit) {
@@ -4334,12 +4554,43 @@ static void disk_doupdate_read (drive *drv, int floppybits)
 
 		floppybits -= drv->trackspeed;
 	}
+	return floppybits;
 }
 
 static void disk_dma_debugmsg (void)
 {
 	write_log (_T("LEN=%04X (%d) SYNC=%04X PT=%08X ADKCON=%04X INTREQ=%04X PC=%08X\n"),
 		dsklength, dsklength, (adkcon & 0x400) ? dsksync : 0xffff, dskpt, adkcon, intreq, M68K_GETPC);
+}
+
+// fake raw read for draco
+uae_u16 DSKBYTR_fake(int num)
+{
+	drive *drv = &floppy[num];
+	uae_u16 ret;
+	uae_u16 ac = adkcon;
+	
+	adkcon |= 0x100;
+	int mfmpos = drv->mfmpos;
+	bool isempty = drive_empty(drv);
+	bool isunformatted = unformatted(drv);
+	int inc = 1;
+	int fword = 0;
+	for (int i = 0; i < 8; i++) {
+		fword <<= 1;
+		if (!isempty) {
+			if (isunformatted)
+				fword |= (uaerand() & 0x1000) ? 1 : 0;
+			else
+				fword |= getonebit(drv, drv->bigmfmbuf, mfmpos, &inc);
+		}
+		mfmpos += inc;
+		mfmpos %= drv->tracklen;
+	}
+	drv->mfmpos = mfmpos;
+	ret = 0x8000 | (fword & 0xff);
+	adkcon = ac;
+	return ret;
 }
 
 /* this is very unoptimized. DSKBYTR is used very rarely, so it should not matter. */
@@ -4349,6 +4600,7 @@ uae_u16 DSKBYTR(int hpos)
 	uae_u16 v;
 
 	DISK_update(hpos);
+	DISK_update_predict();
 	if (dskbytr_delay) {
 		v = dskbytr_val_prev;
 		dskbytr_val_prev &= ~0x8000;
@@ -4362,7 +4614,7 @@ uae_u16 DSKBYTR(int hpos)
 			dumpdisk(_T("DSKBYTR SYNC"));
 		}
 	}
-	if (dskdmaen != DSKDMA_OFF && dmaen(DMA_DISK) && dmaen(DMA_MASTER))
+	if (dskdmaen != DSKDMA_OFF && dmaen(DMA_DISK))
 		v |= 0x4000;
 	if (dsklen & 0x4000)
 		v |= 0x2000;
@@ -4383,7 +4635,9 @@ uae_u16 DSKBYTR(int hpos)
 				if (disk_debug_track < 0 || disk_debug_track == 2 * drv->cyl + side) {
 					disk_dma_debugmsg();
 					write_log(_T("DSKBYTR=%04X\n"), v);
+#ifdef DEBUGGER
 					activate_debugger();
+#endif
 					break;
 				}
 			}
@@ -4404,6 +4658,7 @@ static void DISK_start(void)
 		fifo_inuse[i] = false;
 	}
 	fifo_filled = 0;
+	dskpt_start = dskpt;
 
 	if (dskdmaen == DSKDMA_WRITE) {
 		word = 0;
@@ -4416,10 +4671,15 @@ static void DISK_start(void)
 			int tr = drv->cyl * 2 + side;
 			trackid *ti = drv->trackdata + tr;
 
+#if DISK_DEBUG_X
+			write_log("DMA start %d %08x %08x\n", drv->mfmpos, dskpt, M68K_GETPC);
+#endif
+
 			if (drv->dskchange_time == -1) {
 				drv->dskchange_time = -2;
 				write_log(_T("Accessing state restored non-existing disk '%s'!\n"), drv->newname);
-				if (gui_ask_disk(dr, drv->newname)) {
+				if (gui_ask_disk(dr, drv->newname,
+					sizeof drv->newname / sizeof drv->newname[0])) {
 					if (drive_insert(drv, &currprefs, dr, drv->newname, false, false)) {
 						write_log(_T("Replacement disk '%s' inserted.\n"), drv->newname);
 						drv->dskready_up_time = 0;
@@ -4444,13 +4704,13 @@ static void DISK_start(void)
 #ifdef CATWEASEL
 			if (drv->catweasel) {
 				word = 0;
-				drive_fill_bigbuf (drv, 1);
+				drive_fill_bigbuf (drv, side, 1);
 			}
 #endif
 #ifdef FLOPPYBRIDGE
 			if (drv->bridge && dskdmaen != DSKDMA_WRITE) {
 				word = 0;
-				drive_fill_bigbuf(drv, 1);
+				drive_fill_bigbuf(drv, side, 1);
 			}
 #endif
 		}
@@ -4503,7 +4763,7 @@ void DISK_hsync (void)
 
 #ifdef FLOPPYBRIDGE
 		if (drv->bridge && drv->writepending) {
-			// With bridge we wait for the disk to commit the data before fireing the DMA
+			// With bridge we wait for the disk to commit the data before firing the DMA
 			if (drv->bridge->isWriteComplete()) {
 				disk_dmafinished();
 				drv->writepending = false;
@@ -4513,15 +4773,18 @@ void DISK_hsync (void)
 
 
 	}
-	if (indexdecay)
+	if (indexdecay) {
 		indexdecay--;
+	}
 	if (linecounter) {
 		linecounter--;
-		if (! linecounter)
-			disk_dmafinished ();
+		if (! linecounter) {
+			disk_dmafinished();
+		}
 		return;
 	}
 	DISK_update (maxhpos);
+	DISK_update_predict();
 
 	// show insert disk in df0: when booting
 	if (initial_disk_statusline) {
@@ -4541,12 +4804,6 @@ void DISK_update (int tohpos)
 	}
 
 	cycles = (tohpos << 8) - disk_hpos;
-#if 0
-	if (tohpos == 228)
-		write_log (_T("x"));
-	if (tohpos != maxhpos || cycles / 256 != maxhpos)
-		write_log (_T("%d %d %d\n"), tohpos, cycles / 256, disk_hpos / 256);
-#endif
 	if (cycles <= 0) {
 		return;
 	}
@@ -4555,6 +4812,7 @@ void DISK_update (int tohpos)
 	if (disk_hpos >= (maxhpos << 8)) {
 		disk_hpos %= 1 << 8;
 	}
+
 	dskbytr_delay = false;
 
 	for (dr = 0; dr < MAX_FLOPPY_DRIVES; dr++) {
@@ -4571,11 +4829,11 @@ void DISK_update (int tohpos)
 			continue;
 		}
 		if (drv->diskfile) {
-			drive_fill_bigbuf(drv, 0);
+			drive_fill_bigbuf(drv, side, 0);
 		}
 #ifdef FLOPPYBRIDGE
 		if (drv->bridge) {
-			drive_fill_bigbuf(drv, 0);
+			drive_fill_bigbuf(drv, side, 0);
 		}
 #endif
 		drv->mfmpos %= drv->tracklen;
@@ -4594,12 +4852,11 @@ void DISK_update (int tohpos)
 		}
 		/* write dma and wordsync enabled: read until wordsync match found */
 		if (dskdmaen == DSKDMA_WRITE && dma_enable) {
-			disk_doupdate_write(drv->floppybitcounter, drv->trackspeed);
+			drv->floppybitcounter = disk_doupdate_write(drv->floppybitcounter, drv->trackspeed);
 		} else {
-			disk_doupdate_read(drv, drv->floppybitcounter);
+			drv->floppybitcounter = disk_doupdate_read(drv, drv->floppybitcounter);
 		}
 
-		drv->floppybitcounter %= drv->trackspeed;
 		didaccess = 1;
 	}
 	if (!didaccess) {
@@ -4614,45 +4871,41 @@ void DISK_update (int tohpos)
 		/* no floppy selected and no DMA */
 		if ((selected | disabled) == 15) {
 			if (dskdmaen < DSKDMA_WRITE) {
-				disk_doupdate_read_reallynothing(cycles, false);
+				disk_doupdate_read_reallynothing(cycles);
 			} else if (dskdmaen == DSKDMA_WRITE) {
 				disk_doupdate_write(cycles, get_floppy_speed());
 			}
 		}
 	}
-
-	/* instantly finish dma if dsklen==0 and wordsync detected */
-	if (dskdmaen != DSKDMA_OFF && dma_enable && dsklength2 == 0 && dsklength == 0)
-		disk_dmafinished ();
-
 	if (!done_jitter) {
 		update_jitter();
 		done_jitter = true;
 	}
-	disk_doupdate_predict (disk_hpos);
 }
 
-void DSKLEN (uae_u16 v, int hpos)
+static void DSKLEN_2(uae_u16 v, int hpos)
 {
 	int dr;
-	int prevlen = dsklen;
+	int prevlen = dsklen2;
 	int prevdatalen = dsklength;
 	int noselected = 0;
 	int motormask;
+	bool weirddma = false;
 
-	DISK_update (hpos);
-
-	dsklen = v;
+	dsklen2 = dsklen = v;
 	dsklength2 = dsklength = dsklen & 0x3fff;
 
 	if ((v & 0x8000) && (prevlen & 0x8000)) {
 		if (dskdmaen == DSKDMA_READ && !(v & 0x4000)) {
 			// update only currently active DMA length, don't change DMA state
-			write_log(_T("warning: Disk read DMA length rewrite %d -> %d. (%04x) PC=%08x\n"), prevlen & 0x3fff, v & 0x3fff, v, M68K_GETPC);
+			if ((prevlen & 0x3fff) != (v & 0x3fff)) {
+				write_log(_T("warning: Disk read DMA length rewrite %d -> %d. (%04x) PC=%08x\n"), prevlen & 0x3fff, v & 0x3fff, v, M68K_GETPC);
+			}
 			return;
 		}
 		dskdmaen = DSKDMA_READ;
-		DISK_start ();
+		DISK_start();
+		weirddma = dsklength < 544 * 11 + FLOPPY_GAP_LEN(1);
 	}
 	if (!(v & 0x8000)) {
 		if (dskdmaen != DSKDMA_OFF) {
@@ -4677,7 +4930,7 @@ void DSKLEN (uae_u16 v, int hpos)
 		return;
 
 	if (dsklength == 0 && dma_enable) {
-		disk_dmafinished ();
+		disk_dmafinished();
 		return;
 	}
 
@@ -4685,7 +4938,7 @@ void DSKLEN (uae_u16 v, int hpos)
 		if (dsklength == 0)
 			return;
 		if (dsklength == 1) {
-			disk_dmafinished ();
+			disk_dmafinished();
 			return;
 		}
 		if (dskdmaen == DSKDMA_WRITE) {
@@ -4721,7 +4974,9 @@ void DSKLEN (uae_u16 v, int hpos)
 			if (!(selected & (1 << dr))) {
 				if (disk_debug_track < 0 || disk_debug_track == 2 * drv->cyl + side) {
 					disk_dma_debugmsg ();
+#ifdef DEBUGGER
 					activate_debugger ();
+#endif
 					break;
 				}
 			}
@@ -4740,12 +4995,14 @@ void DSKLEN (uae_u16 v, int hpos)
 	}
 	if (dr == 4) {
 		if (!amax_enabled) {
+			write_log("\n");
 			write_log (_T("disk %s DMA started, drvmask=%x motormask=%x PC=%08x\n"),
 				dskdmaen == DSKDMA_WRITE ? _T("write") : _T("read"), selected ^ 15, motormask, M68K_GETPC);
 		}
 		noselected = 1;
 	} else {
 		if (disk_debug_logging > 0) {
+			write_log("\n");
 			write_log (_T("disk %s DMA started, drvmask=%x track %d mfmpos %d dmaen=%d PC=%08X\n"),
 				dskdmaen == DSKDMA_WRITE ? _T("write") : _T("read"), selected ^ 15,
 				floppy[dr].cyl * 2 + side, floppy[dr].mfmpos, dma_enable, M68K_GETPC);
@@ -4782,18 +5039,28 @@ void DSKLEN (uae_u16 v, int hpos)
 		int done = 0;
 		for (dr = 0; dr < MAX_FLOPPY_DRIVES; dr++) {
 			drive *drv = &floppy[dr];
+#ifdef FLOPPYBRIDGE
 			bool floppysupported = (drv->ddhd < 2) || (drv->ddhd > 1 && currprefs.floppyslots[dr].dfxtype == DRV_35_HD) || (drv->bridge);
+#else
+			bool floppysupported = (drv->ddhd < 2) || (drv->ddhd > 1 && currprefs.floppyslots[dr].dfxtype == DRV_35_HD);
+#endif
 			int pos, i;
 
 			if (drv->motoroff)
 				continue;
+#ifdef FLOPPYBRIDGE
 			if (!drv->useturbo && currprefs.floppy_speed > 0 && !drv->bridge)
+#else
+			if (!drv->useturbo && currprefs.floppy_speed > 0)
+#endif
 				continue;
 			if (selected & (1 << dr))
 				continue;
+			if (drv->useturbo && weirddma)
+				continue;
 
 			pos = drv->mfmpos & ~15;
-			drive_fill_bigbuf (drv, 0);
+			drive_fill_bigbuf (drv, side, 0);
 
 			if (dskdmaen == DSKDMA_READ) { /* TURBO read */
 
@@ -4909,22 +5176,21 @@ void DSKLEN (uae_u16 v, int hpos)
 	}
 }
 
-void DISK_update_adkcon (int hpos, uae_u16 v)
+void DSKLEN(uae_u16 v, int hpos)
 {
-	uae_u16 vold = adkcon;
-	uae_u16 vnew = adkcon;
-	if (v & 0x8000)
-		 vnew |= v & 0x7FFF;
-	else
-		vnew &= ~v;
-	if ((vnew & 0x400) && !(vold & 0x400))
-		bitoffset = 0;
+	DISK_update(hpos);
+	DSKLEN_2(v, hpos);
+	DISK_update_predict();
+}
+
+void DISK_update_adkcon(int hpos, uae_u16 v)
+{
 }
 
 void DSKSYNC(int hpos, uae_u16 v)
 {
+	DISK_update(hpos);
 	if (v != dsksync) {
-		DISK_update(hpos);
 		dsksync = v;
 		dsksync_on = false;
 	}
@@ -4932,45 +5198,7 @@ void DSKSYNC(int hpos, uae_u16 v)
 		INTREQ_INT(12, 0);
 		dsksync_on = true;
 	}
-}
-
-STATIC_INLINE bool iswrite(void)
-{
-	return dskdmaen == DSKDMA_WRITE;
-}
-
-void DSKDAT(uae_u16 v)
-{
-	if (fifo_inuse[2]) {
-		write_log(_T("DSKDAT: FIFO overflow!\n"));
-		return;
-	}
-	fifo_inuse[2] = fifo_inuse[1];
-	fifo[2] = fifo[1];
-	fifo_inuse[1] = fifo_inuse[0];
-	fifo[1] = fifo[0];
-	fifo_inuse[0] = iswrite() ? 2 : 1;
-	fifo[0] = v;
-	fifo_filled = 1;
-}
-
-uae_u16 DSKDATR(void)
-{
-	int i;
-	uae_u16 v = 0;
-	for (i = 2; i >= 0; i--) {
-		if (fifo_inuse[i]) {
-			fifo_inuse[i] = 0;
-			v = fifo[i];
-			break;
-		}
-	}
-	if (i < 0) {
-		write_log(_T("DSKDATR: FIFO underflow!\n"));
-	} else 	if (dskdmaen > 0 && dskdmaen < 3 && dsklength <= 0 && disk_fifostatus() < 0) {
-		disk_dmafinished();
-	}
-	return v;
+	DISK_update_predict();
 }
 
 uae_u16 disk_dmal(void)
@@ -4991,17 +5219,25 @@ uae_u16 disk_dmal(void)
 				dmal >>= 2;
 			}
 		} else {
-			dmal = 16 * (fifo_inuse[0] ? 1 : 0) + 4 * (fifo_inuse[1] ? 1 : 0) + 1 * (fifo_inuse[2] ? 1 : 0);
+			dmal = 32 * (fifo_inuse[0] ? 1 : 0) + 8 * (fifo_inuse[1] ? 1 : 0) + 2 * (fifo_inuse[2] ? 1 : 0);
 		}
 	}
+
+	// RW bits directly follow DSKLEN WRITE bit
+	bool write = (dsklen & 0x4000) != 0;
+	if (write) {
+		dmal |= 1 | 4 | 16;
+	}
+
+	disk_strobe = true;
 	return dmal;
 }
 
-uaecptr disk_getpt(void)
+uaecptr *disk_getpt(void)
 {
 	uaecptr pt = dskpt;
-	dskpt += 2;
-	return pt & ~1;
+	dskpt &= ~1;
+	return &dskpt;
 }
 
 void DSKPTH(uae_u16 v)
@@ -5022,6 +5258,7 @@ void DISK_free(void)
 	}
 }
 
+#ifdef FLOPPYBRIDGE
 static void floppybridge_read_track(drive *drv)
 {
 	int timeout;
@@ -5255,6 +5492,8 @@ void floppybridge_modified(int num)
 	}
 }
 
+#endif //FLOPPYBRIDGE
+
 void DISK_init (void)
 {
 	for (int dr = MAX_FLOPPY_DRIVES - 1; dr >= 0; dr--) {
@@ -5265,10 +5504,14 @@ void DISK_init (void)
 		if (!drive_insert (drv, &currprefs, dr, currprefs.floppyslots[dr].df, false, currprefs.floppyslots[dr].forcedwriteprotect))
 			disk_eject (dr);
 	}
+#ifdef FLOPPYBRIDGE
 	floppybridge_init2(&currprefs);
+#endif
 	if (disk_empty (0))
 		write_log (_T("No disk in drive 0.\n"));
+#ifdef AMAX
 	amax_init ();
+#endif
 }
 
 void DISK_reset (void)
@@ -5288,7 +5531,7 @@ void DISK_reset (void)
 	setamax ();
 }
 
-static void load_track (int num, int cyl, int side, int *sectable)
+static void load_track (int num, int cyl, int dside, int *sectable)
 {
 	int oldcyl, oldside, drvsec;
 
@@ -5297,9 +5540,9 @@ static void load_track (int num, int cyl, int side, int *sectable)
 	oldcyl = drv->cyl;
 	oldside = side;
 	drv->cyl = cyl;
-	side = 0;
+	side = dside;
 	drv->buffered_cyl = -1;
-	drive_fill_bigbuf (drv, -1);
+	drive_fill_bigbuf (drv, side, -1);
 	decode_buffer (drv, drv->bigmfmbuf, drv->cyl, 11, drv->ddhd, drv->filetype, &drvsec, sectable, 1);
 	drv->cyl = oldcyl;
 	side = oldside;
@@ -5440,6 +5683,7 @@ static void abrcheck(struct diskinfo *di)
 	}
 }
 
+#ifdef FLOPPYBRIDGE
 static void get_floppybridgeinfo(struct uae_prefs *prefs, TCHAR *infotext, int num)
 {
 	if (!infotext) {
@@ -5474,6 +5718,7 @@ static void get_floppybridgeinfo(struct uae_prefs *prefs, TCHAR *infotext, int n
 		p += _tcslen(p);
 	}
 }
+#endif
 
 int DISK_examine_image(struct uae_prefs *p, int num, struct diskinfo *di, bool deepcheck, TCHAR *infotext)
 {
@@ -5482,10 +5727,14 @@ int DISK_examine_image(struct uae_prefs *p, int num, struct diskinfo *di, bool d
 	drive *drv = &floppy[num];
 	uae_u32 dos, crc, crc2;
 	int wasdelayed = drv->dskchange_time;
-	int sectable[MAX_SECTORS];
-	int oldcyl, oldside;
+	int sectable[MAX_SECTORS] = { 0 };
+	int oldcyl, oldside, mfmpos, oldwp, oldwp2;
 	uae_u32 v = 0;
+#ifdef FLOPPYBRIDGE
 	bool fb = DISK_isfloppybridge(p, num);
+#else
+	bool fb = false;
+#endif
 
 	if (infotext) {
 		infotext[0] = 0;
@@ -5493,16 +5742,25 @@ int DISK_examine_image(struct uae_prefs *p, int num, struct diskinfo *di, bool d
 	ret = 0;
 	memset (di, 0, sizeof (struct diskinfo));
 
+#ifdef FLOPPYBRIDGE
 	if (fb) {
 		get_floppybridgeinfo(p, infotext, num);
 	}
+#endif
 
 	di->unreadable = true;
 	oldcyl = drv->cyl;
 	oldside = side;
+	oldwp2 = drv->forcedwrprot;
+	oldwp = drv->wrprot;
+	mfmpos = drv->mfmpos;
 	drv->cyl = 0;
 	side = 0;
-	if (!drive_insert (drv, p, num, p->floppyslots[num].df, true, true) || (!drv->diskfile && !drv->bridge)) {
+#ifdef FLOPPYBRIDGE
+	if (!drive_insert(drv, p, num, p->floppyslots[num].df, true, true) || (!drv->diskfile && !drv->bridge)) {
+#else
+	if (!drive_insert(drv, p, num, p->floppyslots[num].df, true, true)) {
+#endif
 		drv->cyl = oldcyl;
 		side = oldside;
 		return 1;
@@ -5516,6 +5774,8 @@ int DISK_examine_image(struct uae_prefs *p, int num, struct diskinfo *di, bool d
 	di->hd = drv->ddhd == 2;
 	drv->cyl = oldcyl;
 	side = oldside;
+	drv->wrprot = oldwp;
+	drv->forcedwrprot = oldwp2;
 	if (sectable[0] == 0 || sectable[1] == 0) {
 		ret = 2;
 		di->unreadable = true;
@@ -5586,13 +5846,13 @@ end:
 	}
 end2:
 	load_track(num, oldcyl, oldside, sectable);
-	drive_image_free (drv);
 	if (wasdelayed > 1) {
 		drive_eject (drv);
 		currprefs.floppyslots[num].df[0] = 0;
 		drv->dskchange_time = wasdelayed;
 		disk_insert (num, drv->newname);
 	}
+	drv->mfmpos = mfmpos;
 	return ret;
 }
 
@@ -6087,6 +6347,12 @@ void disk_reserved_setinfo(int num, int cyl, int head, int motor)
 		drv->cyl = cyl;
 		drv->state = motor != 0;
 		update_drive_gui(i, false);
+		drive_fill_bigbuf(drv, head, 0);
+		// for some reason draco does not like it if data read starts from beginning of gap
+		drv->mfmpos = 8 * 16;
+		while ((drv->bigmfmbuf[drv->mfmpos / 16] == 0xaaaa || drv->bigmfmbuf[drv->mfmpos / 16] == 0x5555) && drv->mfmpos < 2048 && drv->mfmpos < drv->tracklen / 4) {
+			drv->mfmpos += 16;
+		}
 	}
 }
 
@@ -6105,7 +6371,7 @@ bool disk_reserved_getinfo(int num, struct floppy_reserved *fr)
 			if (z) {
 				bool ok = false;
 				drv->num_secs = 21; // max possible
-				drive_fill_bigbuf(drv, true);
+				drive_fill_bigbuf(drv, side, true);
 				int secs = drive_write_pcdos(drv, z, 1);
 				if (secs >= 8) {
 					ok = true;
@@ -6113,7 +6379,7 @@ bool disk_reserved_getinfo(int num, struct floppy_reserved *fr)
 					for (int i = 0; i < drv->num_tracks; i++) {
 						drv->cyl = i / 2;
 						side = i & 1;
-						drive_fill_bigbuf(drv, true);
+						drive_fill_bigbuf(drv, side, true);
 						drive_write_pcdos(drv, z, 0);
 					}
 				}

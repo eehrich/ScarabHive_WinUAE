@@ -18,6 +18,8 @@ int no_rawinput = 0;
 int no_directinput = 0;
 int no_windowsmouse = 0;
 int winekeyboard = 0;
+int key_swap_hack = 0;
+int key_swap_end_pgup = 0;
 
 #define _WIN32_WINNT 0x501 /* enable RAWINPUT support */
 
@@ -32,38 +34,29 @@ int winekeyboard = 0;
 #include "sysconfig.h"
 
 #include <stdlib.h>
-#include <stdarg.h>
-#include <signal.h>
 
 #include <windows.h>
 #include <dinput.h>
 
 #include "sysdeps.h"
 #include "options.h"
-#include "traps.h"
 #include "rp.h"
 #include "inputdevice.h"
-#include "keybuf.h"
+#include "od-generic/input_defaults.h"
 #include "xwin.h"
 #include "uae.h"
 #include "catweasel.h"
 #include "keyboard.h"
-#include "custom.h"
 #include "render.h"
-#include "akiko.h"
 #include "clipboard.h"
 #include "tabletlibrary.h"
 #include "gui.h"
 
-#include <winioctl.h>
 #include <ntddkbd.h>
 #include <ntddpar.h>
 #include <setupapi.h>
 #include <devguid.h>
 #include <cfgmgr32.h>
-#include <wbemidl.h>
-#include <oleauto.h>
-
 
 extern "C" 
 {
@@ -409,9 +402,8 @@ static void fixthings_mouse (struct didata *did)
 
 static int rawinput_available;
 static bool rawinput_registered;
-static int rawinput_reg;
 
-static int doregister_rawinput (bool add)
+static int doregister_rawinput(void)
 {
 	struct AmigaMonitor *mon = &AMonitors[0];
 	int num;
@@ -420,37 +412,27 @@ static int doregister_rawinput (bool add)
 	if (!rawinput_available)
 		return 0;
 
-	rawinput_registered = add;
-
 	memset (rid, 0, sizeof rid);
 	num = 0;
 	/* mouse */
 	rid[num].usUsagePage = 1;
 	rid[num].usUsage = 2;
-	if (!add) {
-		rid[num].dwFlags = RIDEV_REMOVE;
-	} else {
-		if (mon->hMainWnd) {
-			rid[num].dwFlags = RIDEV_INPUTSINK;
-			rid[num].hwndTarget = mon->hMainWnd;
-		}
-		rid[num].dwFlags |= RIDEV_DEVNOTIFY;
+	if (mon->hMainWnd) {
+		rid[num].dwFlags = RIDEV_INPUTSINK;
+		rid[num].hwndTarget = mon->hMainWnd;
 	}
+	rid[num].dwFlags |= RIDEV_DEVNOTIFY;
 	num++;
 
 	/* keyboard */
 	if (!rp_isactive()) {
 		rid[num].usUsagePage = 1;
 		rid[num].usUsage = 6;
-		if (!add) {
-			rid[num].dwFlags = RIDEV_REMOVE;
-		} else {
-			if (mon->hMainWnd) {
-				rid[num].dwFlags = RIDEV_INPUTSINK;
-				rid[num].hwndTarget = mon->hMainWnd;
-			}
-			rid[num].dwFlags |= RIDEV_NOHOTKEYS | RIDEV_DEVNOTIFY;
+		if (mon->hMainWnd) {
+			rid[num].dwFlags = RIDEV_INPUTSINK;
+			rid[num].hwndTarget = mon->hMainWnd;
 		}
+		rid[num].dwFlags |= RIDEV_NOHOTKEYS | RIDEV_DEVNOTIFY;
 		num++;
 
 		/* joystick */
@@ -459,29 +441,21 @@ static int doregister_rawinput (bool add)
 		// game pad
 		rid[num].usUsagePage = 1;
 		rid[num].usUsage = 4;
-		if (!add) {
-			rid[num].dwFlags = RIDEV_REMOVE;
-		} else {
-			if (mon->hMainWnd) {
-				rid[num].dwFlags = RIDEV_INPUTSINK;
-				rid[num].hwndTarget = mon->hMainWnd;
-			}
-			rid[num].dwFlags |= RIDEV_DEVNOTIFY;
+		if (mon->hMainWnd) {
+			rid[num].dwFlags = RIDEV_INPUTSINK;
+			rid[num].hwndTarget = mon->hMainWnd;
 		}
+		rid[num].dwFlags |= RIDEV_DEVNOTIFY;
 		num++;
 
 		// joystick
 		rid[num].usUsagePage = 1;
 		rid[num].usUsage = 5;
-		if (!add) {
-			rid[num].dwFlags = RIDEV_REMOVE;
-		} else {
-			if (mon->hMainWnd) {
-				rid[num].dwFlags = RIDEV_INPUTSINK;
-				rid[num].hwndTarget = mon->hMainWnd;
-			}
-			rid[num].dwFlags |= RIDEV_DEVNOTIFY;
+		if (mon->hMainWnd) {
+			rid[num].dwFlags = RIDEV_INPUTSINK;
+			rid[num].hwndTarget = mon->hMainWnd;
 		}
+		rid[num].dwFlags |= RIDEV_DEVNOTIFY;
 		num++;
 	}
 
@@ -521,22 +495,52 @@ static int doregister_rawinput (bool add)
 	write_log (_T("RegisterRawInputDevices: NUM=%d HWND=%p\n"), num, hMainWnd);
 #endif
 
-	rawinput_reg = num;
 	if (RegisterRawInputDevices (rid, num, sizeof(RAWINPUTDEVICE)) == FALSE) {
-		write_log (_T("RAWINPUT %sregistration failed %d\n"),
-			add ? _T("") : _T("un"), GetLastError ());
+		write_log (_T("RAWINPUT %sregistration failed %d\n"), GetLastError());
 		return 0;
 	}
 
+	rawinput_registered = 1;
 	return 1;
 }
 
 void rawinput_alloc(void)
 {
-	doregister_rawinput(true);
+	if (!rawinput_registered) {
+		doregister_rawinput();;
+		//write_log("RAWINPUT ALLOC\n");
+	}
 }
 void rawinput_release(void)
 {
+	if (rp_isactive()) {
+		return;
+	}
+
+	UINT num = 0;
+	int cnt = 0;
+	int v = GetRegisteredRawInputDevices(NULL, &num, sizeof(RAWINPUTDEVICE));
+	if ((v >= 0 || (v == -1 && GetLastError() == ERROR_INSUFFICIENT_BUFFER)) && num > 0) {
+		PRAWINPUTDEVICE devs = xcalloc(RAWINPUTDEVICE, num);
+		if (devs) {
+			int v = GetRegisteredRawInputDevices(devs, &num, sizeof(RAWINPUTDEVICE));
+			if (v >= 0) {
+				for (int i = 0; i < num; i++) {
+					PRAWINPUTDEVICE dev = devs + i;
+					dev->dwFlags = RIDEV_REMOVE;
+					dev->hwndTarget = NULL;
+					cnt++;
+
+				}
+				if (!RegisterRawInputDevices(devs, num, sizeof(RAWINPUTDEVICE))) {
+					write_log("RegisterRawInputDevices RIDEV_REMOVE error %08x\n", GetLastError());
+				}
+			}
+			xfree(devs);
+		}
+	}
+	rawinput_registered = false;
+	//write_log("RAWINPUT FREE %d\n", cnt);
 }
 
 static void cleardid (struct didata *did)
@@ -586,6 +590,7 @@ static int keyhack (int scancode, int pressed, int num)
 		return -1;
 	}
 
+#if 0
 	if (!keyboard_german)
 		return scancode;
 
@@ -648,6 +653,7 @@ static int keyhack (int scancode, int pressed, int num)
 			}
 		}
 	}
+#endif
 	return scancode;
 }
 
@@ -1153,7 +1159,7 @@ static void rawinputfriendlynames (void)
 				if (SetupDiGetDeviceInstanceId (di, &dd, devpath, sizeof devpath / sizeof(TCHAR), &size)) {
 					DEVINST devinst = dd.DevInst;
 
-					TCHAR *cg = outGUID (&guid[ii]);
+					const TCHAR *cg = outGUID (&guid[ii]);
 					for (;;) {
 						TCHAR devname[MAX_DPATH];
 						ULONG size2;
@@ -1543,6 +1549,7 @@ static bool initialize_rawinput (void)
 	TCHAR *bufp, *buf1, *buf2;
 	int rmouse = 0, rkb = 0, rhid = 0;
 	TCHAR tmp[100];
+	bool rdp_bug = false;
 
 	bufsize = 10000 * sizeof (TCHAR);
 	bufp = xmalloc (TCHAR, 2 * bufsize / sizeof (TCHAR));
@@ -1598,14 +1605,21 @@ static bool initialize_rawinput (void)
 
 		if (raw_handles < MAX_RAW_HANDLES)
 			rawinputhandles[raw_handles++] = h;
-		if (GetRawInputDeviceInfo (h, RIDI_DEVICENAME, NULL, &vtmp) == 1)
+		if (GetRawInputDeviceInfo (h, RIDI_DEVICENAME, NULL, &vtmp) == 1) {
+			write_log(_T("%d: %d %p RIDI_DEVICENAME (1) failed %08x\n"), rawcnt, type, h, GetLastError());
 			continue;
-		if (vtmp >= bufsize)
+		}
+		if (vtmp >= bufsize) {
+			write_log(_T("%d: %d %p RIDI_DEVICENAME (1) buffer too small %d >= %d\n"), rawcnt, type, h, vtmp, bufsize);
 			continue;
-		if (GetRawInputDeviceInfo (h, RIDI_DEVICENAME, buf1, &vtmp) == -1)
+		}
+		if (GetRawInputDeviceInfo (h, RIDI_DEVICENAME, buf1, &vtmp) == -1) {
 			continue;
-		if (rdpdevice (buf1))
+		}
+		if (rdpdevice (buf1)) {
+			write_log(_T("%d: %d %p RIDI_DEVICENAME (1) is RDP device ('%s'), skipping\n"), rawcnt, type, h, buf1);
 			continue;
+		}
 		if (type == RIM_TYPEMOUSE)
 			rnum_mouse++;
 		else if (type == RIM_TYPEKEYBOARD)
@@ -1616,7 +1630,7 @@ static bool initialize_rawinput (void)
 	if (MAX_RAW_KEYBOARD > 0 && rnum_kb > MAX_RAW_KEYBOARD)
 		rnum_kb = MAX_RAW_KEYBOARD;
 
-	write_log (_T("HID device check:\n"));
+	write_log (_T("HID device check (%d devices):\n"), gotnum);
 	for (int rawcnt = 0; rawcnt < gotnum; rawcnt++) {
 		HANDLE h = ridl[rawcnt].hDevice;
 		int type = ridl[rawcnt].dwType;
@@ -1629,36 +1643,48 @@ static bool initialize_rawinput (void)
 
 			if (rawinput_decided) {
 				// must not enable rawinput later, even if rawinput capable device was plugged in
-				if (type == RIM_TYPEKEYBOARD && !rawinput_enabled_keyboard)
+				if (type == RIM_TYPEKEYBOARD && !rawinput_enabled_keyboard) {
 					continue;
-				if (type == RIM_TYPEMOUSE && !rawinput_enabled_mouse)
+				}
+				if (type == RIM_TYPEMOUSE && !rawinput_enabled_mouse) {
 					continue;
-				if (type == RIM_TYPEHID && !rawinput_enabled_hid)
+				}
+				if (type == RIM_TYPEHID && !rawinput_enabled_hid) {
 					continue;
+				}
 			}
 			if (type == RIM_TYPEKEYBOARD) {
-				if (num_keyboard >= rnum_kb)
+				if (num_keyboard >= rnum_kb) {
 					continue;
+				}
 				did = di_keyboard;
 			} else if (type == RIM_TYPEMOUSE) {
 				did = di_mouse;
 			} else if (type == RIM_TYPEHID) {
-				if (!rawinput_enabled_hid)
+				if (!rawinput_enabled_hid) {
 					continue;
+				}
 				did = di_joystick;
 			} else
 				continue;
 
 			if (GetRawInputDeviceInfo (h, RIDI_DEVICENAME, NULL, &vtmp) == -1) {
-				write_log (_T("%p RIDI_DEVICENAME failed\n"), h);
+				write_log (_T("%d: %d %p RIDI_DEVICENAME (2) failed %08x\n"), rawcnt, type, h, GetLastError());
 				continue;
 			}
 			if (vtmp >= bufsize) {
-				write_log (_T("%p RIDI_DEVICENAME too big %d\n"), h, vtmp);
+				write_log (_T("%d: %d %p RIDI_DEVICENAME (2) too big %d >= %d\n"), rawcnt, type, h, vtmp, bufsize);
 				continue;
 			}
 			if (GetRawInputDeviceInfo (h, RIDI_DEVICENAME, buf1, &vtmp) == -1) {
-				write_log (_T("%p RIDI_DEVICENAME %d failed\n"), h, vtmp);
+				DWORD err = GetLastError();
+				write_log (_T("%d: %d %p RIDI_DEVICENAME (2) %d failed %08x\n"), rawcnt, type, h, vtmp, err);
+				if (vtmp == 1 && type == RIM_TYPEMOUSE && err == ERROR_INVALID_HANDLE) {
+					// Strange bug where RIDI_DEVICENAME with NULL does not return error and returns buffer size = 1.
+					// But following RIDI_DEVICENAME with buffer returns ERROR_INVALID_HANDLE.
+					// Seems to only happen when using RDP.
+					rdp_bug = true;
+				}
 				continue;
 			}
 
@@ -1666,19 +1692,19 @@ static bool initialize_rawinput (void)
 			memset (rdi, 0, sizeof (RID_DEVICE_INFO));
 			rdi->cbSize = sizeof (RID_DEVICE_INFO);
 			if (GetRawInputDeviceInfo (h, RIDI_DEVICEINFO, NULL, &vtmp) == -1) {
-				write_log (_T("%p RIDI_DEVICEINFO failed\n"), h);
+				write_log (_T("%d: %d %p RIDI_DEVICEINFO (3) failed %08x\n"), rawcnt, type, h, GetLastError());
 				continue;
 			}
 			if (vtmp >= bufsize) {
-				write_log (_T("%p RIDI_DEVICEINFO too big %d\n"), h, vtmp);
+				write_log (_T("%d: %d %p RIDI_DEVICEINFO (3) too big %d >= %d\n"), rawcnt, type, h, vtmp, bufsize);
 				continue;
 			}
 			if (GetRawInputDeviceInfo (h, RIDI_DEVICEINFO, buf2, &vtmp) == -1) {
-				write_log (_T("%p RIDI_DEVICEINFO %d failed\n"), h, vtmp);
+				write_log (_T("%d: %d %p RIDI_DEVICEINFO (3) %d failed %08x\n"), rawcnt, type, h, vtmp, GetLastError());
 				continue;
 			}
 
-			write_log (_T("%p %d %04X/%04X (%d/%d)\n"), h, type, rdi->hid.dwVendorId, rdi->hid.dwProductId, rdi->hid.usUsage, rdi->hid.usUsagePage);
+			write_log (_T("%d: %d %p %04X/%04X (%d/%d)\n"), rawcnt, type, h, rdi->hid.dwVendorId, rdi->hid.dwProductId, rdi->hid.usUsage, rdi->hid.usUsagePage);
 
 			if (type == RIM_TYPEMOUSE) {
 				if (rdpdevice (buf1))
@@ -1705,20 +1731,14 @@ static bool initialize_rawinput (void)
 			} else if (type == RIM_TYPEHID) {
 				if (rdpdevice (buf1))
 					continue;
+				if (rdi->hid.usUsagePage != 0x01) {
+					write_log(_T("RAWHID: UsagePage not 1 (%04x)\n"), rdi->hid.usUsagePage);
+					continue;
+				}
 				if (rdi->hid.usUsage != 4 && rdi->hid.usUsage != 5) {
 					write_log (_T("RAWHID: Usage not 4 or 5 (%04X)\n"), rdi->hid.usUsage);
 					continue;
 				}
-				if (rdi->hid.usUsagePage >= 0x80) {
-					write_log(_T("RAWHID: Usage %d, reserved page %04X\n"), rdi->hid.usUsage, rdi->hid.usUsagePage);
-					continue;
-				}
-#if 0
-				if (rdi->hid.usUsagePage >= 0xff00) { // vendor specific
-					write_log (_T("RAWHID: Ignored vendor specific %04X\n"), rdi->hid.usUsagePage);
-					continue;
-				}
-#endif
 				for (i = 0; hidnorawinput[i].vid; i++) {
 					if (rdi->hid.dwProductId == hidnorawinput[i].pid && rdi->hid.dwVendorId == hidnorawinput[i].vid)
 						break;
@@ -2040,7 +2060,12 @@ static bool initialize_rawinput (void)
 	for (int i = 0; i < num_joystick; i++)
 		sortobjects (&di_joystick[i]);
 
-	rawinput_alloc();
+	if (rdp_bug && rnum_kb == 0 && !(no_rawinput & 1)) {
+		// if rdp_bug and no keyboards found: disable rawinput keyboard and use directinput to read keyboard.
+		no_rawinput |= 1;
+		write_log(_T("RDP RAWINPUT bug detected, disabling RAWINPUT keyboard support. Using DirectInput to read keyboard.\n"));
+	}
+
 	return 1;
 
 error2:
@@ -2109,6 +2134,118 @@ static void initialize_windowsmouse (void)
 
 static uae_u8 rawkeystate[256];
 static int rawprevkey;
+static int key_lshift, key_lwin, key_pgup;
+
+static void sendscancode(int num, int scancode, int pressed)
+{
+	scancode = keyhack(scancode, pressed, num);
+#if DEBUG_SCANCODE
+	write_log(_T("%02X %d %d\n"), scancode, pressed, isfocus());
+#endif
+	if (scancode < 0) {
+		return;
+	}
+	if (!isfocus()) {
+		return;
+	}
+	if (isfocus() < 2 && currprefs.input_tablet >= TABLET_MOUSEHACK && (currprefs.input_mouse_untrap & MOUSEUNTRAP_MAGIC)) {
+		return;
+	}
+	if (!mouseactive && !(currprefs.host_active_input & 1)) {
+		if ((currprefs.host_guikey <= 0 && scancode == DIK_F12) || (scancode == currprefs.host_guikey)) {
+			inputdevice_add_inputcode(AKS_ENTERGUI, 1, NULL);
+		}
+		return;
+	}
+	if (pressed) {
+		di_keycodes[num][scancode] = 1;
+	} else {
+		if ((di_keycodes[num][scancode] & 1) && pause_emulation) {
+			di_keycodes[num][scancode] = 2;
+		}
+		else {
+			di_keycodes[num][scancode] = 0;
+		}
+	}
+	if (stopoutput == 0) {
+		my_kbd_handler(num, scancode, pressed, false);
+	}
+}
+
+static int key_swap_end(int num, int scancode, int pressed, bool *repress)
+{
+	if (key_pgup) {
+		int sc = scancode;
+		switch (scancode) {
+		case DIK_PRIOR:
+			scancode = DIK_END;
+			key_pgup = pressed;
+			return scancode;
+		case DIK_NEXT: // PGUP -> PGDN (Freeze button)
+			scancode = DIK_PRIOR;
+			break;
+		// numpad emulation
+		case DIK_7:
+			scancode = DIK_F14;
+			break;
+		case DIK_8:
+			scancode = DIK_F15;
+			break;
+		case DIK_9:
+			scancode = DIK_DIVIDE;
+			break;
+		case DIK_0:
+			scancode = DIK_MULTIPLY;
+			break;
+		case DIK_U:
+			scancode = DIK_NUMPAD7;
+			break;
+		case DIK_I:
+			scancode = DIK_NUMPAD8;
+			break;
+		case DIK_O:
+			scancode = DIK_NUMPAD9;
+			break;
+		case DIK_P:
+			scancode = DIK_SUBTRACT;
+			break;
+		case DIK_J:
+			scancode = DIK_NUMPAD1;
+			break;
+		case DIK_K:
+			scancode = DIK_NUMPAD2;
+			break;
+		case DIK_L:
+			scancode = DIK_NUMPAD3;
+			break;
+		case DIK_SEMICOLON:
+			scancode = DIK_NUMPADENTER;
+			break;
+		case DIK_M:
+			scancode = DIK_NUMPAD0;
+			break;
+		case DIK_COMMA:
+			scancode = DIK_DECIMAL;
+			break;
+		case DIK_PERIOD:
+			scancode = DIK_NUMPADENTER;
+			break;
+		}
+		if (sc != scancode) {
+			sendscancode(num, DIK_END, 0);
+			*repress = true;
+		}
+	} else {
+		if (scancode == DIK_END) {
+			scancode = DIK_PRIOR;
+		} else if (scancode == DIK_PRIOR) {
+			scancode = DIK_END;
+			key_pgup = pressed;
+		}
+	}
+	return scancode;
+}
+
 static void handle_rawinput_2 (RAWINPUT *raw, LPARAM lParam)
 {
 	int i, num;
@@ -2289,6 +2426,10 @@ static void handle_rawinput_2 (RAWINPUT *raw, LPARAM lParam)
 		if (rp_isactive ())
 			return;
 #endif
+		if (!istest && !mouseactive && !(currprefs.host_active_input & 4)) {
+			return;
+		}
+
 		if (num < num_joystick) {
 
 			rawdata = (PCHAR)hid->bRawData;
@@ -2462,6 +2603,14 @@ static void handle_rawinput_2 (RAWINPUT *raw, LPARAM lParam)
 		if (rp_isactive ())
 			return;
 #endif
+		if (key_swap_hack == 1) {
+			if (scancode == DIK_F11) {
+				scancode = DIK_EQUALS;
+			} else if (scancode == DIK_EQUALS) {
+				scancode = DIK_F11;
+			}
+		}
+
 		// eat E1 extended keys
 		if (rk->Flags & (RI_KEY_E1))
 			return;
@@ -2548,6 +2697,49 @@ static void handle_rawinput_2 (RAWINPUT *raw, LPARAM lParam)
 		if (!pressed)
 			return;
 #endif
+		bool key_endswap_repress = false;
+		if (key_swap_end_pgup) {
+			scancode = key_swap_end(num, scancode, pressed, &key_endswap_repress);
+		}
+		// quick hack to support copilot+ key as right amiga key
+		bool key_lx_repress = false;
+		if (scancode == DIK_LWIN) {
+			if (pressed) {
+				if (key_lwin < 2) {
+					key_lwin++;
+				}
+			} else {
+				if (key_lwin > 0) {
+					key_lwin--;
+				}
+			}
+		}
+		if (scancode == DIK_LSHIFT) {
+			if (pressed) {
+				if (key_lshift < 2) {
+					key_lshift++;
+				}
+			} else {
+				if (key_lshift > 0) {
+					key_lshift--;
+				}
+			}
+		}
+		if (scancode == 0x6e && key_lwin > 0 && key_lshift > 0) {
+			if (pressed) {
+				if (key_lwin == 1) {
+					sendscancode(num, DIK_LWIN, 0);
+				}
+				if (key_lshift == 1) {
+					sendscancode(num, DIK_LSHIFT, 0);
+				}
+				scancode = DIK_RWIN;
+			} else {
+				key_lx_repress = true;
+				scancode = DIK_RWIN;
+			}
+			rawprevkey = -1;
+		}
 
 		if (pressed) {
 			// previously pressed key and current press is same key? Repeat. Ignore it.
@@ -2586,27 +2778,17 @@ static void handle_rawinput_2 (RAWINPUT *raw, LPARAM lParam)
 				inputdevice_testrecord (IDTYPE_KEYBOARD, num, IDEV_WIDGET_BUTTON, scancode, pressed, -1);
 			}
 		} else {
-			scancode = keyhack (scancode, pressed, num);
-#if DEBUG_SCANCODE
-			write_log (_T("%02X %d %d\n"), scancode, pressed, isfocus ());
-#endif
-			if (scancode < 0)
-				return;
-			if (!isfocus ())
-				return;
-			if (isfocus () < 2 && currprefs.input_tablet >= TABLET_MOUSEHACK && (currprefs.input_mouse_untrap & MOUSEUNTRAP_MAGIC))
-				return;
-			if (pressed) {
-				di_keycodes[num][scancode] = 1;
-			} else {
-				if ((di_keycodes[num][scancode] & 1) && pause_emulation) {
-					di_keycodes[num][scancode] = 2;
-				} else {
-					di_keycodes[num][scancode] = 0;
+			sendscancode(num, scancode, pressed);
+			if (key_lx_repress) {
+				if (key_lwin == 1) {
+					sendscancode(num, DIK_LWIN, 1);
+				}
+				if (key_lshift == 1) {
+					sendscancode(num, DIK_LSHIFT, 1);
 				}
 			}
-			if (stopoutput == 0) {
-				my_kbd_handler (num, scancode, pressed, false);
+			if (key_endswap_repress) {
+				sendscancode(num, DIK_END, 1);
 			}
 		}
 	}
@@ -2719,28 +2901,30 @@ bool handle_rawinput_change(LPARAM lParam, WPARAM wParam)
 	return ret;
 }
 
-void handle_rawinput (LPARAM lParam)
+void handle_rawinput(LPARAM lParam)
 {
-	UINT dwSize;
+	UINT dwSize = 0;
 	BYTE lpb[1000];
 	RAWINPUT *raw;
 
 	if (!rawinput_available)
 		return;
-	if (GetRawInputData ((HRAWINPUT)lParam, RID_INPUT, NULL, &dwSize, sizeof (RAWINPUTHEADER)) >= 0) {
-		if (dwSize <= sizeof (lpb)) {
-			if (GetRawInputData ((HRAWINPUT)lParam, RID_INPUT, lpb, &dwSize, sizeof (RAWINPUTHEADER)) == dwSize) {
+	if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, NULL, &dwSize, sizeof(RAWINPUTHEADER)) >= 0) {
+		if (dwSize <= sizeof(lpb)) {
+			if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, lpb, &dwSize, sizeof(RAWINPUTHEADER)) == dwSize) {
 				raw = (RAWINPUT*)lpb;
 				if (!isguiactive() || (inputdevice_istest() && isguiactive())) {
 					handle_rawinput_2 (raw, lParam);
 				}
-				DefRawInputProc (&raw, 1, sizeof (RAWINPUTHEADER));
+				DefRawInputProc(&raw, 1, sizeof(RAWINPUTHEADER));
 			} else {
-				write_log (_T("GetRawInputData(%d) failed, %d\n"), dwSize, GetLastError ());
+				write_log(_T("GetRawInputData(%d) failed, %d\n"), dwSize, GetLastError ());
 			}
+		} else {
+			write_log(_T("GetRawInputData() too large buffer %d\n"), dwSize);
 		}
 	}  else {
-		write_log (_T("GetRawInputData(-1) failed, %d\n"), GetLastError ());
+		write_log(_T("GetRawInputData(-1) failed, %d\n"), GetLastError ());
 	}
 }
 
@@ -3210,14 +3394,17 @@ static int di_do_init (void)
 #endif
 
 	write_log (_T("RawInput enumeration..\n"));
-	if (!initialize_rawinput ())
+	if (!initialize_rawinput ()) {
 		rawinput_enabled_hid = 0;
+	}
 
 	if (!rawinput_decided) {
-		if (!(no_rawinput & 1))
+		if (!(no_rawinput & 1)) {
 			rawinput_enabled_keyboard = true;
-		if (!(no_rawinput & 2))
+		}
+		if (!(no_rawinput & 2)) {
 			rawinput_enabled_mouse = true;
+		}
 		rawinput_decided = true;
 	}
 	if (!rawhid_found) {
@@ -3227,7 +3414,7 @@ static int di_do_init (void)
 	}
 
 	if (!no_directinput || !rawinput_enabled_keyboard || !rawinput_enabled_mouse) {
-		hr = DirectInput8Create (hInst, DIRECTINPUT_VERSION, IID_IDirectInput8, (LPVOID *)&g_lpdi, NULL);
+		hr = DirectInput8Create (hInst, DIRECTINPUT_VERSION, IID_IDirectInput8, (LPVOID*)&g_lpdi, NULL);
 		if (FAILED (hr)) {
 			write_log (_T("DirectInput8Create failed, %s\n"), DXError (hr));
 		} else {
@@ -3716,12 +3903,10 @@ int ispressed (int key)
 	return 0;
 }
 
-static void release_keys (void)
+void release_keys(void)
 {
-	int i, j;
-
-	for (j = 0; j < MAX_INPUT_DEVICES; j++) {
-		for (i = 0; i < MAX_KEYCODES; i++) {
+	for (int j = 0; j < MAX_INPUT_DEVICES; j++) {
+		for (int i = 0; i < MAX_KEYCODES; i++) {
 			if (di_keycodes[j][i]) {
 #if DEBUG_SCANCODE
 				write_log(_T("release %d:%02x:%02x\n"), j, di_keycodes[j][i], i);
@@ -3733,6 +3918,8 @@ static void release_keys (void)
 	}
 	memset (rawkeystate, 0, sizeof rawkeystate);
 	rawprevkey = -1;
+	key_lwin = key_lshift = 0;
+	key_pgup = 0;
 }
 
 static void flushmsgpump (void)
@@ -4090,6 +4277,9 @@ static void read_joystick (void)
 	if (rp_isactive ())
 		return;
 #endif
+	if (!istest && !mouseactive && !(currprefs.host_active_input & 4)) {
+		return;
+	}
 
 	for (i = 0; i < MAX_INPUT_DEVICES; i++) {
 		struct didata *did = &di_joystick[i];
@@ -4178,7 +4368,7 @@ static void read_joystick (void)
 			continue;
 		elements = DI_BUFFER;
 		hr = IDirectInputDevice8_GetDeviceData (lpdi, sizeof (DIDEVICEOBJECTDATA), didod, &elements, 0);
-		if ((SUCCEEDED (hr) || hr == DI_BUFFEROVERFLOW) && (isfocus () || istest || (currprefs.win32_inactive_input & 4))) {
+		if ((SUCCEEDED (hr) || hr == DI_BUFFEROVERFLOW) && (isfocus () || istest || (currprefs.host_inactive_input & 4))) {
 			for (j = 0; j < elements; j++) {
 				int dimofs = didod[j].dwOfs;
 				int data = didod[j].dwData;
@@ -4418,195 +4608,50 @@ int input_get_default_keyboard (int i)
 	return 0;
 }
 
-static void setid (struct uae_input_device *uid, int i, int slot, int sub, int port, int evt, bool gp)
+static bool default_button(void *context, int button)
 {
-	if (gp)
-		inputdevice_sparecopy (&uid[i], slot, 0);
-	uid[i].eventid[slot][sub] = evt;
-	uid[i].port[slot][sub] = port + 1;
+ return isrealbutton((didata *)context, button);
 }
-static void setid (struct uae_input_device *uid, int i, int slot, int sub, int port, int evt, int af, bool gp)
+static bool default_hat(void *context, int axis)
 {
-	setid (uid, i, slot, sub, port, evt, gp);
-	uid[i].flags[slot][sub] &= ~ID_FLAG_AUTOFIRE_MASK;
-	if (af >= JPORT_AF_NORMAL)
-		uid[i].flags[slot][sub] |= ID_FLAG_AUTOFIRE;
-	if (af == JPORT_AF_TOGGLE)
-		uid[i].flags[slot][sub] |= ID_FLAG_TOGGLE;
-	if (af == JPORT_AF_ALWAYS)
-		uid[i].flags[slot][sub] |= ID_FLAG_INVERTTOGGLE;
+ return ((didata *)context)->axistype[axis] == AXISTYPE_POV_X;
 }
-
 int input_get_default_mouse (struct uae_input_device *uid, int i, int port, int af, bool gp, bool wheel, bool joymouseswap)
 {
-	struct didata *did = NULL;
-
-	if (!joymouseswap) {
-		if (i >= num_mouse)
-			return 0;
-		did = &di_mouse[i];
-	} else {
-		if (i >= num_joystick)
-			return 0;
-		did = &di_joystick[i];
-	}
-	setid (uid, i, ID_AXIS_OFFSET + 0, 0, port, port ? INPUTEVENT_MOUSE2_HORIZ : INPUTEVENT_MOUSE1_HORIZ, gp);
-	setid (uid, i, ID_AXIS_OFFSET + 1, 0, port, port ? INPUTEVENT_MOUSE2_VERT : INPUTEVENT_MOUSE1_VERT, gp);
-	if (wheel)
-		setid (uid, i, ID_AXIS_OFFSET + 2, 0, port, port ? 0 : INPUTEVENT_MOUSE1_WHEEL, gp);
-	setid (uid, i, ID_BUTTON_OFFSET + 0, 0, port, port ? INPUTEVENT_JOY2_FIRE_BUTTON : INPUTEVENT_JOY1_FIRE_BUTTON, af, gp);
-	setid (uid, i, ID_BUTTON_OFFSET + 1, 0, port, port ? INPUTEVENT_JOY2_2ND_BUTTON : INPUTEVENT_JOY1_2ND_BUTTON, gp);
-	setid (uid, i, ID_BUTTON_OFFSET + 2, 0, port, port ? INPUTEVENT_JOY2_3RD_BUTTON : INPUTEVENT_JOY1_3RD_BUTTON, gp);
-	if (wheel && port == 0) { /* map back and forward to ALT+LCUR and ALT+RCUR */
-		if (isrealbutton (did, 3)) {
-			setid (uid, i, ID_BUTTON_OFFSET + 3, 0, port, INPUTEVENT_KEY_ALT_LEFT, gp);
-			setid (uid, i, ID_BUTTON_OFFSET + 3, 1, port, INPUTEVENT_KEY_CURSOR_LEFT, gp);
-			if (isrealbutton (did, 4)) {
-				setid (uid, i, ID_BUTTON_OFFSET + 4, 0, port, INPUTEVENT_KEY_ALT_LEFT, gp);
-				setid (uid, i, ID_BUTTON_OFFSET + 4, 1, port, INPUTEVENT_KEY_CURSOR_RIGHT, gp);
-			}
-		}
-	}
-	if (i == 0)
-		return 1;
-	return 0;
+ bool mouse = !joymouseswap;
+ if (i < 0 || i >= (mouse ? num_mouse : num_joystick))
+  return 0;
+ host_input_device device = { mouse ? &di_mouse[i] : &di_joystick[i], default_button, default_hat, MAX_MAPPINGS, true, false };
+ return input_default_mouse(uid, i, port, af, gp, wheel, joymouseswap, device);
 }
 
 int input_get_default_lightpen (struct uae_input_device *uid, int i, int port, int af, bool gp, bool joymouseswap, int submode)
 {
-	struct didata *did = NULL;
-
-	if (!joymouseswap) {
-		if (i >= num_mouse)
-			return 0;
-		did = &di_mouse[i];
-	} else {
-		if (i >= num_joystick)
-			return 0;
-		did = &di_joystick[i];
-	}
-	setid (uid, i, ID_AXIS_OFFSET + 0, 0, port, INPUTEVENT_LIGHTPEN_HORIZ, gp);
-	setid (uid, i, ID_AXIS_OFFSET + 1, 0, port, INPUTEVENT_LIGHTPEN_VERT, gp);
-	int button = port ? INPUTEVENT_JOY2_3RD_BUTTON : INPUTEVENT_JOY1_3RD_BUTTON;
-	switch (submode)
-	{
-	case 1:
-		button = port ? INPUTEVENT_JOY2_LEFT : INPUTEVENT_JOY1_LEFT;
-		break;
-	}
-	setid (uid, i, ID_BUTTON_OFFSET + 0, 0, port, button, gp);
-	if (i == 0)
-		return 1;
-	return 0;
+ bool mouse = !joymouseswap;
+ if (i < 0 || i >= (mouse ? num_mouse : num_joystick))
+  return 0;
+ host_input_device device = { mouse ? &di_mouse[i] : &di_joystick[i], default_button, default_hat, MAX_MAPPINGS, true, false };
+ return input_default_lightpen(uid, i, port, af, gp, joymouseswap, submode, device);
 }
 
-int input_get_default_joystick (struct uae_input_device *uid, int i, int port, int af, int mode, bool gp, bool joymouseswap)
+int input_get_default_joystick (struct uae_input_device *uid, int i, int port, int af, int mode, bool gp, bool joymouseswap, bool default_osk)
 {
-	int j;
-	struct didata *did = NULL;
-	int h, v;
-
-	if (joymouseswap) {
-		if (i >= num_mouse)
-			return 0;
-		did = &di_mouse[i];
-	} else {
-		if (i >= num_joystick)
-			return 0;
-		did = &di_joystick[i];
-	}
-	if (mode == JSEM_MODE_MOUSE_CDTV) {
-		h = INPUTEVENT_MOUSE_CDTV_HORIZ;
-		v = INPUTEVENT_MOUSE_CDTV_VERT;
-	} else if (port >= 2) {
-		h = port == 3 ? INPUTEVENT_PAR_JOY2_HORIZ : INPUTEVENT_PAR_JOY1_HORIZ;
-		v = port == 3 ? INPUTEVENT_PAR_JOY2_VERT : INPUTEVENT_PAR_JOY1_VERT;
-	} else {
-		h = port ? INPUTEVENT_JOY2_HORIZ : INPUTEVENT_JOY1_HORIZ;;
-		v = port ? INPUTEVENT_JOY2_VERT : INPUTEVENT_JOY1_VERT;
-	}
-	setid (uid, i, ID_AXIS_OFFSET + 0, 0, port, h, gp);
-	setid (uid, i, ID_AXIS_OFFSET + 1, 0, port, v, gp);
-
-	if (port >= 2) {
-		setid (uid, i, ID_BUTTON_OFFSET + 0, 0, port, port == 3 ? INPUTEVENT_PAR_JOY2_FIRE_BUTTON : INPUTEVENT_PAR_JOY1_FIRE_BUTTON, af, gp);
-	} else {
-		setid (uid, i, ID_BUTTON_OFFSET + 0, 0, port, port ? INPUTEVENT_JOY2_FIRE_BUTTON : INPUTEVENT_JOY1_FIRE_BUTTON, af, gp);
-		if (isrealbutton (did, 1))
-			setid (uid, i, ID_BUTTON_OFFSET + 1, 0, port, port ? INPUTEVENT_JOY2_2ND_BUTTON : INPUTEVENT_JOY1_2ND_BUTTON, gp);
-		if (mode != JSEM_MODE_JOYSTICK) {
-			if (isrealbutton (did, 2))
-				setid (uid, i, ID_BUTTON_OFFSET + 2, 0, port, port ? INPUTEVENT_JOY2_3RD_BUTTON : INPUTEVENT_JOY1_3RD_BUTTON, gp);
-		}
-	}
-
-	for (j = 2; j < MAX_MAPPINGS - 1; j++) {
-		int type = did->axistype[j];
-		if (type == AXISTYPE_POV_X) {
-			setid (uid, i, ID_AXIS_OFFSET + j + 0, 0, port, h, gp);
-			setid (uid, i, ID_AXIS_OFFSET + j + 1, 0, port, v, gp);
-			j++;
-		}
-	}
-
-	if (mode == JSEM_MODE_JOYSTICK_CD32) {
-		setid (uid, i, ID_BUTTON_OFFSET + 0, 0, port, port ? INPUTEVENT_JOY2_CD32_RED : INPUTEVENT_JOY1_CD32_RED, af, gp);
-		if (isrealbutton (did, 1)) {
-			setid (uid, i, ID_BUTTON_OFFSET + 1, 0, port, port ? INPUTEVENT_JOY2_CD32_BLUE : INPUTEVENT_JOY1_CD32_BLUE, gp);
-		}
-		if (isrealbutton (did, 2))
-			setid (uid, i, ID_BUTTON_OFFSET + 2, 0, port, port ? INPUTEVENT_JOY2_CD32_GREEN : INPUTEVENT_JOY1_CD32_GREEN, gp);
-		if (isrealbutton (did, 3))
-			setid (uid, i, ID_BUTTON_OFFSET + 3, 0, port, port ? INPUTEVENT_JOY2_CD32_YELLOW : INPUTEVENT_JOY1_CD32_YELLOW, gp);
-		if (isrealbutton (did, 4))
-			setid (uid, i, ID_BUTTON_OFFSET + 4, 0, port, port ? INPUTEVENT_JOY2_CD32_RWD : INPUTEVENT_JOY1_CD32_RWD, gp);
-		if (isrealbutton (did, 5))
-			setid (uid, i, ID_BUTTON_OFFSET + 5, 0, port, port ? INPUTEVENT_JOY2_CD32_FFW : INPUTEVENT_JOY1_CD32_FFW, gp);
-		if (isrealbutton (did, 6))
-			setid (uid, i, ID_BUTTON_OFFSET + 6, 0, port, port ? INPUTEVENT_JOY2_CD32_PLAY :  INPUTEVENT_JOY1_CD32_PLAY, gp);
-	}
-	if (i == 0)
-		return 1;
-	return 0;
+ bool mouse = joymouseswap;
+ if (i < 0 || i >= (mouse ? num_mouse : num_joystick))
+  return 0;
+ host_input_device device = { mouse ? &di_mouse[i] : &di_joystick[i], default_button, default_hat, MAX_MAPPINGS, true, false };
+ return input_default_joystick(uid, i, port, af, mode, gp, joymouseswap, default_osk, device);
 }
 
-int input_get_default_joystick_analog (struct uae_input_device *uid, int i, int port, int af, bool gp, bool joymouseswap)
+int input_get_default_joystick_analog (struct uae_input_device *uid, int i, int port, int af, bool gp, bool joymouseswap, bool default_osk)
 {
-	int j;
-	struct didata *did;
-
-	if (joymouseswap) {
-		if (i >= num_mouse)
-			return 0;
-		did = &di_mouse[i];
-	} else {
-		if (i >= num_joystick)
-			return 0;
-		did = &di_joystick[i];
-	}
-	setid (uid, i, ID_AXIS_OFFSET + 0, 0, port, port ? INPUTEVENT_JOY2_HORIZ_POT : INPUTEVENT_JOY1_HORIZ_POT, gp);
-	setid (uid, i, ID_AXIS_OFFSET + 1, 0, port, port ? INPUTEVENT_JOY2_VERT_POT : INPUTEVENT_JOY1_VERT_POT, gp);
-	setid (uid, i, ID_BUTTON_OFFSET + 0, 0, port, port ? INPUTEVENT_JOY2_LEFT : INPUTEVENT_JOY1_LEFT, af, gp);
-	if (isrealbutton (did, 1))
-		setid (uid, i, ID_BUTTON_OFFSET + 1, 0, port, port ? INPUTEVENT_JOY2_RIGHT : INPUTEVENT_JOY1_RIGHT, gp);
-	if (isrealbutton (did, 2))
-		setid (uid, i, ID_BUTTON_OFFSET + 2, 0, port, port ? INPUTEVENT_JOY2_UP : INPUTEVENT_JOY1_UP, gp);
-	if (isrealbutton (did, 3))
-		setid (uid, i, ID_BUTTON_OFFSET + 3, 0, port, port ? INPUTEVENT_JOY2_DOWN : INPUTEVENT_JOY1_DOWN, gp);
-
-	for (j = 2; j < MAX_MAPPINGS - 1; j++) {
-		int type = did->axistype[j];
-		if (type == AXISTYPE_POV_X) {
-			setid (uid, i, ID_AXIS_OFFSET + j + 0, 0, port, port ? INPUTEVENT_JOY2_HORIZ_POT : INPUTEVENT_JOY1_HORIZ_POT, gp);
-			setid (uid, i, ID_AXIS_OFFSET + j + 1, 0, port, port ? INPUTEVENT_JOY2_VERT_POT : INPUTEVENT_JOY1_VERT_POT, gp);
-			j++;
-		}
-	}
-
-	if (i == 0)
-		return 1;
-	return 0;
+ bool mouse = joymouseswap;
+ if (i < 0 || i >= (mouse ? num_mouse : num_joystick))
+  return 0;
+ host_input_device device = { mouse ? &di_mouse[i] : &di_joystick[i], default_button, default_hat, MAX_MAPPINGS, true, false };
+ return input_default_joystick_analog(uid, i, port, af, gp, joymouseswap, default_osk, device);
 }
+
 
 #ifdef RETROPLATFORM
 #include "cloanto/RetroPlatformIPC.h"

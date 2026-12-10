@@ -14,6 +14,16 @@
 #define UAE_TRAPS_H
 
 #include "uae/types.h"
+#include <atomic>
+
+/* uaeboard indirect traps: host threads and the emulation thread hand trap parameters, results and
+ * registers over through plain rtarea memory and signal with a status byte. On a weakly ordered host
+ * (arm64) the status byte can become visible before the data written ahead of it, and the reader can
+ * load the data ahead of the status byte, so both sides fence around the hand-over. */
+static inline void trap_fence(void)
+{
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+}
 
 
 #define TRAPCMD_MULTI 0
@@ -83,6 +93,7 @@ extern uae_u32 CallFunc (TrapContext *context, uaecptr func);
  */
 void init_traps(void);
 void free_traps(void);
+void reset_traps(void);
 void init_extended_traps(void);
 
 #define deftrap(f) define_trap((f), 0, _T(#f))

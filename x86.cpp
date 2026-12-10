@@ -10,6 +10,7 @@
 *
 * 2018: Replaced Fake86 and DOSBox with PCem v14.
 * 2020: PCem v16.
+* 2026: 86Box.
 *
 */
 
@@ -19,7 +20,7 @@
 #define X86_DEBUG_BRIDGE_IRQ 0
 #define X86_IO_PORT_DEBUG 0
 #define X86_DEBUG_SPECIAL_IO 0
-#define FLOPPY_DEBUG 0
+#define FLOPPY_DEBUG 1
 #define EMS_DEBUG 0
 
 #define DEBUG_DMA 0
@@ -28,6 +29,8 @@
 
 #include "sysconfig.h"
 #include "sysdeps.h"
+
+#ifdef WITH_X86
 
 #include "options.h"
 #include "custom.h"
@@ -47,38 +50,54 @@
 #include "devices.h"
 #include "audio.h"
 
-#include "pcem/ibm.h"
-#include "pcem/pic.h"
-#include "pcem/pit.h"
-#include "pcem/timer.h"
-#include "pcem/pcemglue.h"
-#include "pcem/model.h"
-#include "pcem/mem.h"
-#include "pcem/codegen.h"
-#include "pcem/x86.h"
-#include "pcem/nvr.h"
-#include "pcem/keyboard_at.h"
-#include "pcem/keyboard.h"
-#include "pcem/dma.h"
-#include "pcem/sound_speaker.h"
-#include "pcem/sound.h"
-#include "pcem/sound_cms.h"
-#include "pcem/mouse.h"
-#include "pcem/mouse_serial.h"
-#include "pcem/serial.h"
-extern int cpu;
-extern int nvrmask;
-void keyboard_at_write(uint16_t port, uint8_t val, void *priv);
+#include "86box_glue.h"
+#include <86box/86box.h>
+#include <86box/device.h>
+#include <86box/timer.h>
+#include <86box/mem.h>
+#include <86box/io.h>
+#include <86box/pic.h>
+#include <86box/pit.h>
+#include <86box/dma.h>
+#include <86box/nmi.h>
+#include <86box/nvr.h>
+#include <86box/keyboard.h>
+#include <86box/mouse.h>
+#include <86box/serial.h>
+#include <86box/sound.h>
+#include <86box/snd_speaker.h>
+#include <86box/snd_sb.h>
+#include <86box/midi.h>
+#include <86box/port_6x.h>
+#include "86box/cpu/cpu.h"
 
 #define MAX_IO_PORT 0x400
 
-static uint8_t(*port_inb[MAX_IO_PORT])(uint16_t addr, void *priv);
-static uint16_t(*port_inw[MAX_IO_PORT])(uint16_t addr, void *priv);
-static uint32_t(*port_inl[MAX_IO_PORT])(uint16_t addr, void *priv);
-static void(*port_outb[MAX_IO_PORT])(uint16_t addr, uint8_t  val, void *priv);
-static void(*port_outw[MAX_IO_PORT])(uint16_t addr, uint16_t val, void *priv);
-static void(*port_outl[MAX_IO_PORT])(uint16_t addr, uint32_t val, void *priv);
-static void *port_priv[MAX_IO_PORT];
+// Like 86Box's io.c, a port can have several handlers (devices register
+// overlapping ranges) and removing a handler only removes the matching one.
+struct port_handler
+{
+	uint8_t(*inb)(uint16_t addr, void *priv);
+	uint16_t(*inw)(uint16_t addr, void *priv);
+	uint32_t(*inl)(uint16_t addr, void *priv);
+	void(*outb)(uint16_t addr, uint8_t  val, void *priv);
+	void(*outw)(uint16_t addr, uint16_t val, void *priv);
+	void(*outl)(uint16_t addr, uint32_t val, void *priv);
+	void *priv;
+	struct port_handler *next;
+};
+static struct port_handler *port_handlers[MAX_IO_PORT];
+
+static void port_handlers_free(void)
+{
+	for (int i = 0; i < MAX_IO_PORT; i++) {
+		while (port_handlers[i]) {
+			struct port_handler *ph = port_handlers[i];
+			port_handlers[i] = ph->next;
+			xfree(ph);
+		}
+	}
+}
 
 static float x86_base_event_clock;
 static int x86_sndbuffer_playpos;
@@ -107,15 +126,51 @@ int x86_cmos_bank;
 static uae_u8 *xtiderom;
 static uae_u8 *rt1000rom;
 
-int GAMEBLASTER = 1;
 int sound_pos_global;
-int SOUNDBUFLEN = 8192;
-static int32_t outbuffer1[MAXSOUNDBUFLEN * 2];
-static int32_t outbuffer2[MAXSOUNDBUFLEN * 2];
+static int32_t outbuffer1[SOUNDBUFLEN * 2];
+static int32_t outbuffer2[SOUNDBUFLEN * 2];
 static int x86_sndbuffer_index;
 static int32_t *x86_sndbuffer[2];
 static bool x86_sndbuffer_filled[2];
-bool ps2_mouse_supported;
+
+// PC BIOS and option ROMs
+static uint8_t romext[32768];
+static mem_mapping_t x86_bios_mapping[7];
+static mem_mapping_t x86_bios_high_mapping[4];
+
+static uint8_t mem_read_bios(uint32_t addr, void *priv)
+{
+	return rom[addr & biosmask];
+}
+static uint16_t mem_read_biosw(uint32_t addr, void *priv)
+{
+	return *(uint16_t *)&rom[addr & biosmask];
+}
+static uint32_t mem_read_biosl(uint32_t addr, void *priv)
+{
+	return *(uint32_t *)&rom[addr & biosmask];
+}
+static uint8_t mem_read_romext(uint32_t addr, void *priv)
+{
+	return romext[addr & 0x7fff];
+}
+static uint16_t mem_read_romextw(uint32_t addr, void *priv)
+{
+	return *(uint16_t *)&romext[addr & 0x7fff];
+}
+static uint32_t mem_read_romextl(uint32_t addr, void *priv)
+{
+	return *(uint32_t *)&romext[addr & 0x7fff];
+}
+static void mem_write_null(uint32_t addr, uint8_t val, void *priv)
+{
+}
+static void mem_write_nullw(uint32_t addr, uint16_t val, void *priv)
+{
+}
+static void mem_write_nulll(uint32_t addr, uint32_t val, void *priv)
+{
+}
 
 struct membase
 {
@@ -182,8 +237,8 @@ struct x86_bridge
 	bool sound_emu;
 	bool sound_initialized;
 	void *sb_base;
-	void *cms_base;
 	void *mouse_base;
+	nvr_t *nvr;
 	int mouse_type;
 	int mouse_port;
 	bool video_initialized;
@@ -199,6 +254,8 @@ struct x86_bridge
 	bool vlsi_config;
 	int a2386flipper;
 	bool a2386_amigapcdrive;
+
+	X86_INTERRUPT_CALLBACK irq_callback;
 };
 static int x86_found;
 
@@ -249,6 +306,10 @@ uint8_t x86_get_jumpers(void)
 {
 	struct x86_bridge *xb = bridges[0];
 	uint8_t v = 0;
+
+	if (!xb) {
+		return v;
+	}
 
 	if (xb->type >= TYPE_2286) {
 		if (xb->pc_maxbaseram > 512 * 1024)
@@ -522,21 +583,29 @@ static void set_interrupt(struct x86_bridge *xb, int bit)
 
 void x86_ack_keyboard(void)
 {
-	set_interrupt(bridges[0], 4);
+	if (bridges[0]) {
+		set_interrupt(bridges[0], 4);
+	}
 }
 
 void x86_clearirq(uint8_t irqnum)
 {
 	struct x86_bridge *xb = bridges[0];
-
-	picintc(1 << irqnum);
+	if (xb->irq_callback) {
+		xb->irq_callback(irqnum, false);
+	} else {
+		picintc(1 << irqnum);
+	}
 }
 
 void x86_doirq(uint8_t irqnum)
 {
 	struct x86_bridge *xb = bridges[0];
-
-	picint(1 << irqnum);
+	if (xb->irq_callback) {
+		xb->irq_callback(irqnum, true);
+	} else {
+		picint(1 << irqnum);
+	}
 }
 
 struct pc_floppy
@@ -546,13 +615,14 @@ struct pc_floppy
 	int cyl;
 	uae_u8 sector;
 	uae_u8 head;
+	bool disk_changed;
 };
 
 static struct pc_floppy floppy_pc[4];
 static uae_u8 floppy_dpc;
 static uae_s8 floppy_idx;
 static uae_u8 floppy_dir;
-static uae_u8 floppy_cmd_len;
+static uae_s8 floppy_cmd_len;
 static uae_u8 floppy_cmd[16];
 static uae_u8 floppy_result[16];
 static uae_u8 floppy_status[4];
@@ -562,6 +632,9 @@ static uae_u8 floppy_seekcyl[4];
 static int floppy_delay_hsync;
 static bool floppy_did_reset;
 static bool floppy_irq;
+static bool floppy_specify_pio;
+static uae_u8 *floppy_pio_buffer;
+static int floppy_pio_len, floppy_pio_cnt, floppy_pio_active;
 static uae_s8 floppy_rate;
 
 #define PC_SEEK_DELAY 50
@@ -576,6 +649,20 @@ static void floppy_reset(void)
 	floppy_idx = 0;
 	floppy_dir = 0;
 	floppy_did_reset = true;
+	floppy_specify_pio = false;
+	floppy_pio_active = 0;
+	floppy_dpc = 0;
+	floppy_cmd_len = 0;
+	floppy_num = 0;
+	floppy_delay_hsync = 0;
+	floppy_irq = false;
+	floppy_pio_len = 0;
+	floppy_pio_cnt = 0;
+	for (int i = 0; i < 4; i++) {
+		floppy_seeking[i] = 0;
+		floppy_seekcyl[i] = 0;
+	}
+
 	if (xb->type == TYPE_2286) {
 		// apparently A2286 BIOS AT driver assumes
 		// floppy reset also resets IDE.
@@ -587,7 +674,12 @@ static void floppy_reset(void)
 
 static void floppy_hardreset(void)
 {
-	floppy_rate = -1;
+	struct x86_bridge *xb = bridges[0];
+	if (xb->type >= TYPE_2286 || xb->type < 0) {
+		floppy_rate = 0;
+	} else {
+		floppy_rate = -1;
+	}
 	floppy_reset();
 }
 
@@ -613,13 +705,16 @@ static void do_floppy_irq(void)
 
 static void do_floppy_seek(int num, int error)
 {
-	struct pc_floppy *pcf = &floppy_pc[floppy_num];
+	struct pc_floppy *pcf = &floppy_pc[num];
 
 	disk_reserved_reset_disk_change(num);
 	if (!error) {
 		struct floppy_reserved fr = { 0 };
-		bool valid_floppy = disk_reserved_getinfo(floppy_num, &fr);
+		bool valid_floppy = disk_reserved_getinfo(num, &fr);
 		if (floppy_seekcyl[num] != pcf->phys_cyl) {
+
+			pcf->disk_changed = false;
+
 			if (floppy_seekcyl[num] > pcf->phys_cyl)
 				pcf->phys_cyl++;
 			else if (pcf->phys_cyl > 0)
@@ -630,14 +725,14 @@ static void do_floppy_seek(int num, int error)
 				driveclick_click(fr.num, pcf->phys_cyl);
 #endif
 #if FLOPPY_DEBUG
-			write_log(_T("Floppy%d seeking.. %d\n"), floppy_num, pcf->phys_cyl);
+			write_log(_T("Floppy%d seeking.. %d\n"), num, pcf->phys_cyl);
 #endif
 			if (pcf->phys_cyl - pcf->seek_offset <= 0) {
 				pcf->phys_cyl = 0;
 				if (pcf->seek_offset) {
 					floppy_seekcyl[num] = 0;
 #if FLOPPY_DEBUG
-					write_log(_T("Floppy%d early track zero\n"), floppy_num);
+					write_log(_T("Floppy%d early track zero\n"), num);
 #endif
 					pcf->seek_offset = 0;
 				}
@@ -649,7 +744,7 @@ static void do_floppy_seek(int num, int error)
 				pcf->cyl = pcf->phys_cyl;
 
 			floppy_seeking[num] = PC_SEEK_DELAY;
-			disk_reserved_setinfo(floppy_num, pcf->cyl, pcf->head, 1);
+			disk_reserved_setinfo(num, pcf->cyl, pcf->head, 1);
 			return;
 		}
 
@@ -670,7 +765,7 @@ static void do_floppy_seek(int num, int error)
 
 done:
 #if FLOPPY_DEBUG
-	write_log(_T("Floppy%d seek done err=%d. pcyl=%d cyl=%d h=%d\n"), floppy_num, error, pcf->phys_cyl,pcf->cyl, pcf->head);
+	write_log(_T("Floppy%d seek done err=%d. pcyl=%d cyl=%d h=%d\n"), num, error, pcf->phys_cyl,pcf->cyl, pcf->head);
 #endif
 	floppy_status[0] = 0;
 	floppy_status[0] |= 0x20; // seek end
@@ -704,6 +799,21 @@ static int floppy_selected(void)
 	return -1;
 }
 
+static void floppy_clear_irq(void)
+{
+	if (floppy_irq) {
+		x86_clearirq(6);
+		floppy_irq = false;
+	}
+}
+
+static bool floppy_valid_format(struct floppy_reserved *fr)
+{
+	if (fr->secs == 11 || fr->secs == 22)
+		return false;
+	return true;
+}
+
 static bool floppy_valid_rate(struct floppy_reserved *fr)
 {
 	struct x86_bridge *xb = bridges[0];
@@ -712,6 +822,203 @@ static bool floppy_valid_rate(struct floppy_reserved *fr)
 	if (xb->type == TYPE_2386 && fr->rate == 0 && (floppy_rate == 1 || floppy_rate == 2))
 		return true;
 	return fr->rate == floppy_rate || floppy_rate < 0;
+}
+
+static void floppy_format(struct x86_bridge *xb, bool real)
+{
+	uae_u8 cmd = floppy_cmd[0];
+	struct pc_floppy *pcf = &floppy_pc[floppy_num];
+	struct floppy_reserved fr = { 0 };
+	bool valid_floppy = disk_reserved_getinfo(floppy_num, &fr);
+
+#if FLOPPY_DEBUG
+	write_log(_T("Floppy%d %s format MF=%d N=%d:SC=%d:GPL=%d:D=%d\n"),
+		floppy_num, real ? _T("real") : _T("sim"), (floppy_cmd[0] & 0x40) ? 1 : 0,
+		floppy_cmd[2], floppy_cmd[3], floppy_cmd[4], floppy_cmd[5]);
+	write_log(_T("DMA addr %08x len %04x\n"), dma[2].page | dma[2].ac, dma[2].cb);
+	write_log(_T("IMG: Secs=%d Heads=%d\n"), fr.secs, fr.heads);
+#endif
+	int secs = floppy_cmd[3];
+	int sector = pcf->sector;
+	int head = pcf->head;
+	int cyl = pcf->cyl;
+	if (valid_floppy && fr.img) {
+		// TODO: CHRN values totally ignored
+		pcf->head = (floppy_cmd[1] & 4) ? 1 : 0;
+		uae_u8 buf[512];
+		memset(buf, floppy_cmd[5], sizeof buf);
+		uae_u8 *pioptr = floppy_pio_buffer;
+		for (int i = 0; i < secs && i < fr.secs && !fr.wrprot; i++) {
+			uae_u8 cx = 0, hx = 0, rx = 0, nx = 0;
+			if (floppy_specify_pio) {
+				if (real) {
+					floppy_pio_cnt += 4;
+					if (floppy_pio_cnt <= floppy_pio_len) {
+						cx = *pioptr++;
+						hx = *pioptr++;
+						rx = *pioptr++;
+						nx = *pioptr++;
+					}
+				} else {
+					floppy_pio_len += 4;
+				}
+			} else {
+				if (real) {
+					cx = dma_channel_read(2);
+					hx = dma_channel_read(2);
+					rx = dma_channel_read(2);
+					nx = dma_channel_read(2);
+				}
+			}
+			pcf->sector = rx - 1;
+#if FLOPPY_DEBUG
+			write_log(_T("Floppy%d %d/%d: C=%d H=%d R=%d N=%d\n"), floppy_num, i, fr.secs, cx, hx, rx, nx);
+#endif
+			if (real) {
+				zfile_fseek(fr.img, (pcf->cyl * fr.secs * fr.heads + pcf->head * fr.secs + pcf->sector) * 512, SEEK_SET);
+				zfile_fwrite(buf, 1, 512, fr.img);
+			}
+			pcf->sector++;
+		}
+	} else {
+		floppy_status[0] |= 0x40; // abnormal termination
+		floppy_status[0] |= 0x10; // equipment check
+	}
+	floppy_cmd_len = 7;
+	if (fr.wrprot) {
+		floppy_status[0] |= 0x40; // abnormal termination
+		floppy_status[1] |= 0x02; // not writable
+	}
+	floppy_result[0] = floppy_status[0];
+	floppy_result[1] = floppy_status[1];
+	floppy_result[2] = floppy_status[2];
+	floppy_result[3] = pcf->cyl;
+	floppy_result[4] = pcf->head;
+	floppy_result[5] = pcf->sector + 1;
+	floppy_result[6] = floppy_cmd[2];
+	if (real) {
+		floppy_delay_hsync = 10;
+		disk_reserved_setinfo(floppy_num, pcf->cyl, pcf->head, 1);
+	} else {
+		pcf->cyl = cyl;
+		pcf->sector = sector;
+		pcf->head = head;
+	}
+}
+
+static void floppy_write(struct x86_bridge *xb, bool real)
+{
+	uae_u8 cmd = floppy_cmd[0];
+	struct pc_floppy *pcf = &floppy_pc[floppy_num];
+	struct floppy_reserved fr = { 0 };
+	bool valid_floppy = disk_reserved_getinfo(floppy_num, &fr);
+
+#if FLOPPY_DEBUG
+	write_log(_T("Floppy%d %s write MT=%d MF=%d C=%d:H=%d:R=%d:N=%d:EOT=%d:GPL=%d:DTL=%d\n"),
+		floppy_num, real ? _T("real") : _T("sim"), (floppy_cmd[0] & 0x80) ? 1 : 0, (floppy_cmd[0] & 0x40) ? 1 : 0,
+		floppy_cmd[2], floppy_cmd[3], floppy_cmd[4], floppy_cmd[5],
+		floppy_cmd[6], floppy_cmd[7], floppy_cmd[8]);
+	write_log(_T("DMA addr %08x len %04x\n"), dma[2].page | dma[2].ac, dma[2].ab);
+#endif
+	floppy_delay_hsync = 50;
+	int eot = floppy_cmd[6];
+	bool mt = (floppy_cmd[0] & 0x80) != 0;
+	int sector = pcf->sector;
+	int head = pcf->head;
+	int cyl = pcf->cyl;
+	if (valid_floppy) {
+		if (fr.img && pcf->cyl != floppy_cmd[2]) {
+			floppy_status[0] |= 0x40; // abnormal termination
+			floppy_status[2] |= 0x20; // wrong cylinder
+		} else if (fr.img) {
+			int end = 0;
+			pcf->sector = floppy_cmd[4] - 1;
+			pcf->head = (floppy_cmd[1] & 4) ? 1 : 0;
+			uae_u8 *pioptr = floppy_pio_buffer;
+			while (!end && !fr.wrprot) {
+				int len = 128 << floppy_cmd[5];
+				uae_u8 buf[512] = { 0 };
+				if (floppy_specify_pio) {
+					for (int i = 0; i < 512 && i < len; i++) {
+						if (real) {
+							if (floppy_pio_cnt >= floppy_pio_len) {
+								end = 1;
+								break;
+							}
+							int v = *pioptr++;
+							buf[i] = v;
+							floppy_pio_cnt++;
+						} else {
+							floppy_pio_len++;
+						}
+					}
+				} else {
+					for (int i = 0; i < 512 && i < len; i++) {
+						if (real) {
+							int v = dma_channel_read(2);
+							if (v < 0) {
+								end = -1;
+								break;
+							}
+							buf[i] = v;
+							if (v >= 0x10000) {
+								end = 1;
+								break;
+							}
+						}
+					}
+				}
+#if FLOPPY_DEBUG
+				write_log(_T("LEN=%d END=%d C=%d H=%d S=%d. IMG S=%d H=%d\n"), len, end, pcf->cyl, pcf->head, pcf->sector, fr.secs, fr.heads);
+#endif
+				if (end < 0)
+					break;
+				if (real) {
+					zfile_fseek(fr.img, (pcf->cyl * fr.secs * fr.heads + pcf->head * fr.secs + pcf->sector) * 512, SEEK_SET);
+					zfile_fwrite(buf, 1, 512, fr.img);
+				}
+				pcf->sector++;
+				if (pcf->sector == eot) {
+					if (mt) {
+						pcf->sector = 0;
+						if (pcf->head)
+							pcf->cyl++;
+						pcf->head ^= 1;
+					} else {
+						break;
+					}
+				}
+				if (pcf->sector >= fr.secs) {
+					pcf->sector = 0;
+					pcf->head ^= 1;
+					break;
+				}
+			}
+			floppy_result[3] = cyl;
+			floppy_result[4] = pcf->head;
+			floppy_result[5] = pcf->sector + 1;
+			floppy_result[6] = floppy_cmd[5];
+		} else {
+			floppy_status[0] |= 0x40; // abnormal termination
+			floppy_status[0] |= 0x10; // equipment check
+		}
+	}
+	floppy_cmd_len = 7;
+	if (fr.wrprot) {
+		floppy_status[0] |= 0x40; // abnormal termination
+		floppy_status[1] |= 0x02; // not writable
+	}
+	floppy_result[0] = floppy_status[0];
+	floppy_result[1] = floppy_status[1];
+	floppy_result[2] = floppy_status[2];
+	if (real) {
+		floppy_delay_hsync = 10;
+		disk_reserved_setinfo(floppy_num, pcf->cyl, pcf->head, 1);
+	} else {
+		pcf->cyl = cyl;
+		pcf->sector = sector;
+		pcf->head = head;
+	}
 }
 
 static void floppy_do_cmd(struct x86_bridge *xb)
@@ -724,7 +1031,7 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 	valid_floppy = disk_reserved_getinfo(floppy_num, &fr);
 
 #if FLOPPY_DEBUG
-	if (floppy_cmd_len) {
+	if (floppy_cmd_len > 0) {
 		write_log(_T("Command: "));
 		for (int i = 0; i < floppy_cmd_len; i++) {
 			write_log(_T("%02x "), floppy_cmd[i]);
@@ -751,8 +1058,7 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 			// 0xc0 status after reset.
 			floppy_status[0] = 0xc0;
 		}
-		x86_clearirq(6);
-		floppy_irq = false;
+		floppy_clear_irq();
 		floppy_result[0] = floppy_status[0];
 		floppy_result[1] = pcf->phys_cyl;
 		floppy_status[0] = 0;
@@ -782,6 +1088,10 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 		write_log(_T("Floppy%d Specify SRT=%d HUT=%d HLT=%d ND=%d\n"), floppy_num, floppy_cmd[1] >> 4, floppy_cmd[1] & 0x0f, floppy_cmd[2] >> 1, floppy_cmd[2] & 1);
 #endif
 		floppy_delay_hsync = -5;
+		floppy_specify_pio = (floppy_cmd[2] & 1) != 0;
+		if (floppy_specify_pio && !floppy_pio_buffer) {
+			floppy_pio_buffer = xcalloc(uae_u8, 512 * 36);
+		}
 		break;
 
 		case 4:
@@ -795,83 +1105,7 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 
 		case 5:
 		{
-#if FLOPPY_DEBUG
-			write_log(_T("Floppy%d write MT=%d MF=%d C=%d:H=%d:R=%d:N=%d:EOT=%d:GPL=%d:DTL=%d\n"),
-				floppy_num, (floppy_cmd[0] & 0x80) ? 1 : 0, (floppy_cmd[0] & 0x40) ? 1 : 0,
-				floppy_cmd[2], floppy_cmd[3], floppy_cmd[4], floppy_cmd[5],
-				floppy_cmd[6], floppy_cmd[7], floppy_cmd[8]);
-			write_log(_T("DMA addr %08x len %04x\n"), dma[2].page | dma[2].ac, dma[2].ab);
-#endif
-			floppy_delay_hsync = 50;
-			int eot = floppy_cmd[6];
-			bool mt = (floppy_cmd[0] & 0x80) != 0;
-			int cyl = pcf->cyl;
-			if (valid_floppy) {
-				if (fr.img && pcf->cyl != floppy_cmd[2]) {
-					floppy_status[0] |= 0x40; // abnormal termination
-					floppy_status[2] |= 0x20; // wrong cylinder
-				} else if (fr.img) {
-					int end = 0;
-					pcf->sector = floppy_cmd[4] - 1;
-					pcf->head = (floppy_cmd[1] & 4) ? 1 : 0;
-					while (!end && !fr.wrprot) {
-						int len = 128 << floppy_cmd[5];
-						uae_u8 buf[512] = { 0 };
-						for (int i = 0; i < 512 && i < len; i++) {
-							int v = dma_channel_read(2);
-							if (v < 0) {
-								end = -1;
-								break;
-							}
-							buf[i] = v;
-							if (v >= 0x10000) {
-								end = 1;
-								break;
-							}
-						}
-#if FLOPPY_DEBUG
-						write_log(_T("LEN=%d END=%d C=%d H=%d S=%d. IMG S=%d H=%d\n"), len, end, pcf->cyl, pcf->head, pcf->sector, fr.secs, fr.heads);
-#endif
-						if (end < 0)
-							break;
-						zfile_fseek(fr.img, (pcf->cyl * fr.secs * fr.heads + pcf->head * fr.secs + pcf->sector) * 512, SEEK_SET);
-						zfile_fwrite(buf, 1, 512, fr.img);
-						pcf->sector++;
-						if (pcf->sector == eot) {
-							if (mt) {
-								pcf->sector = 0;
-								if (pcf->head)
-									pcf->cyl++;
-								pcf->head ^= 1;
-							} else {
-								break;
-							}
-						}
-						if (pcf->sector >= fr.secs) {
-							pcf->sector = 0;
-							pcf->head ^= 1;
-							break;
-						}
-					}
-					floppy_result[3] = cyl;
-					floppy_result[4] = pcf->head;
-					floppy_result[5] = pcf->sector + 1;
-					floppy_result[6] = floppy_cmd[5];
-				} else {
-					floppy_status[0] |= 0x40; // abnormal termination
-					floppy_status[0] |= 0x10; // equipment check
-				}
-			}
-			floppy_cmd_len = 7;
-			if (fr.wrprot) {
-				floppy_status[0] |= 0x40; // abnormal termination
-				floppy_status[1] |= 0x02; // not writable
-			}
-			floppy_result[0] = floppy_status[0];
-			floppy_result[1] = floppy_status[1];
-			floppy_result[2] = floppy_status[2];
-			floppy_delay_hsync = 10;
-			disk_reserved_setinfo(floppy_num, pcf->cyl, pcf->head, 1);
+			floppy_write(xb, true);
 		}
 		break;
 
@@ -891,7 +1125,7 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 			int cyl = pcf->cyl;
 			bool nodata = false;
 			if (valid_floppy) {
-				if (!floppy_valid_rate(&fr)) {
+				if (!floppy_valid_rate(&fr) || !floppy_valid_format(&fr)) {
 					nodata = true;
 				} else if (pcf->head && fr.heads == 1) {
 					nodata = true;
@@ -902,15 +1136,25 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 					bool end = false;
 					pcf->sector = floppy_cmd[4] - 1;
 					pcf->head = (floppy_cmd[1] & 4) ? 1 : 0;
+					floppy_pio_len = 0;
+					floppy_pio_cnt = 0;
+					uae_u8 *pioptr = floppy_pio_buffer;
 					while (!end) {
 						int len = 128 << floppy_cmd[5];
 						uae_u8 buf[512];
 						zfile_fseek(fr.img, (pcf->cyl * fr.secs * fr.heads + pcf->head * fr.secs + pcf->sector) * 512, SEEK_SET);
 						zfile_fread(buf, 1, 512, fr.img);
-						for (int i = 0; i < 512 && i < len; i++) {
-							int v = dma_channel_write(2, buf[i]);
-							if (v < 0 || v > 65535)
-								end = true;
+						if (floppy_specify_pio) {
+							memcpy(pioptr, buf, 512);
+							pioptr += 512;
+							floppy_pio_len += 512;
+							floppy_pio_active = 1;
+						} else {
+							for (int i = 0; i < 512 && i < len; i++) {
+								int v = dma_channel_write(2, buf[i]);
+								if (v < 0 || v > 65535)
+									end = true;
+							}
 						}
 						pcf->sector++;
 						if (pcf->sector == eot) {
@@ -920,13 +1164,13 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 									pcf->cyl++;
 								pcf->head ^= 1;
 							} else {
-								break;
+								end = true;
 							}
 						}
 						if (pcf->sector >= fr.secs) {
 							pcf->sector = 0;
 							pcf->head ^= 1;
-							break;
+							end = true;
 						}
 					}
 					floppy_result[3] = cyl;
@@ -966,7 +1210,7 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 #if FLOPPY_DEBUG
 		write_log(_T("Floppy read ID\n"));
 #endif
-		if (!valid_floppy || !fr.img || !floppy_valid_rate(&fr) || (pcf->head && fr.heads == 1)) {
+		if (!valid_floppy || !fr.img || !floppy_valid_rate(&fr) || (pcf->head && fr.heads == 1) || !floppy_valid_format(&fr)) {
 			floppy_status[0] |= 0x40; // abnormal termination
 			floppy_status[1] |= 0x04; // no data
 		}
@@ -984,56 +1228,13 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 			pcf->sector %= fr.secs;
 		}
 
-		floppy_delay_hsync = 10;
+		floppy_delay_hsync = maxvpos * 20;
 		disk_reserved_setinfo(floppy_num, pcf->cyl, pcf->head, 1);
 		break;
 
 		case 13:
 		{
-#if FLOPPY_DEBUG
-			write_log(_T("Floppy%d format MF=%d N=%d:SC=%d:GPL=%d:D=%d\n"),
-				floppy_num, (floppy_cmd[0] & 0x40) ? 1 : 0,
-				floppy_cmd[2], floppy_cmd[3], floppy_cmd[4], floppy_cmd[5]);
-			write_log(_T("DMA addr %08x len %04x\n"), dma[2].page | dma[2].ac, dma[2].cb);
-			write_log(_T("IMG: Secs=%d Heads=%d\n"), fr.secs, fr.heads);
-#endif
-			int secs = floppy_cmd[3];
-			if (valid_floppy && fr.img) {
-				// TODO: CHRN values totally ignored
-				pcf->head = (floppy_cmd[1] & 4) ? 1 : 0;
-				uae_u8 buf[512];
-				memset(buf, floppy_cmd[5], sizeof buf);
-				for (int i = 0; i < secs && i < fr.secs && !fr.wrprot; i++) {
-					uae_u8 cx = dma_channel_read(2);
-					uae_u8 hx = dma_channel_read(2);
-					uae_u8 rx = dma_channel_read(2);
-					uae_u8 nx = dma_channel_read(2);
-					pcf->sector = rx - 1;
-#if FLOPPY_DEBUG
-					write_log(_T("Floppy%d %d/%d: C=%d H=%d R=%d N=%d\n"), floppy_num, i, fr.secs, cx, hx, rx, nx);
-#endif
-					zfile_fseek(fr.img, (pcf->cyl * fr.secs * fr.heads + pcf->head * fr.secs + pcf->sector) * 512, SEEK_SET);
-					zfile_fwrite(buf, 1, 512, fr.img);
-					pcf->sector++;
-				}
-			} else {
-				floppy_status[0] |= 0x40; // abnormal termination
-				floppy_status[0] |= 0x10; // equipment check
-			}
-			floppy_cmd_len = 7;
-			if (fr.wrprot) {
-				floppy_status[0] |= 0x40; // abnormal termination
-				floppy_status[1] |= 0x02; // not writable
-			}
-			floppy_result[0] = floppy_status[0];
-			floppy_result[1] = floppy_status[1];
-			floppy_result[2] = floppy_status[2];
-			floppy_result[3] = pcf->cyl;
-			floppy_result[4] = pcf->head;
-			floppy_result[5] = pcf->sector + 1;
-			floppy_result[6] = floppy_cmd[2];
-			floppy_delay_hsync = 10;
-			disk_reserved_setinfo(floppy_num, pcf->cyl, pcf->head, 1);
+			floppy_format(xb, true);
 		}
 		break;
 
@@ -1049,14 +1250,20 @@ static void floppy_do_cmd(struct x86_bridge *xb)
 		}
 		break;
 
+		case 16:
+		floppy_status[0] = 0x90;
+		floppy_cmd_len = 1;
+		break;
+
 		default:
 		floppy_status[0] = 0x80;
 		floppy_cmd_len = 1;
 		break;
+
 	}
 
 end:
-	if (floppy_cmd_len) {
+	if (floppy_cmd_len > 0) {
 		floppy_idx = -1;
 		floppy_dir = 1;
 #if FLOPPY_DEBUG
@@ -1072,8 +1279,14 @@ end:
 	}
 }
 
+static int draco_force_irq;
+
 static void outfloppy(struct x86_bridge *xb, int portnum, uae_u8 v)
 {
+#if FLOPPY_IO_DEBUG
+	write_log(_T("out floppy port %04x %02x\n"), portnum, v);
+#endif
+
 	switch (portnum)
 	{
 		case 0x3f2: // dpc
@@ -1096,52 +1309,105 @@ static void outfloppy(struct x86_bridge *xb, int portnum, uae_u8 v)
 		}
 #endif
 		floppy_dpc = v;
+		if (xb->type < 0) {
+			floppy_dpc |= 8;
+		}
 		floppy_num = v & 3;
 		for (int i = 0; i < 2; i++) {
-			disk_reserved_setinfo(0, floppy_pc[i].cyl, floppy_pc[i].head, floppy_selected() == i);
+			disk_reserved_setinfo(i, floppy_pc[i].cyl, floppy_pc[i].head, floppy_selected() == i);
 		}
 		break;
 		case 0x3f5: // data reg
-		floppy_cmd[floppy_idx] = v;
-		if (floppy_idx == 0) {
-			switch(v & 31)
-			{
-				case 3: // specify
-				floppy_cmd_len = 3;
-				break;
-				case 4: // sense drive status
-				floppy_cmd_len = 2;
-				break;
-				case 5: // write data
-				floppy_cmd_len = 9;
-				break;
-				case 6: // read data
-				floppy_cmd_len = 9;
-				break;
-				case 7: // recalibrate
-				floppy_cmd_len = 2;
-				break;
-				case 8: // sense interrupt status
-				floppy_cmd_len = 1;
-				break;
-				case 10: // read id
-				floppy_cmd_len = 2;
-				break;
-				case 13: // format track
-				floppy_cmd_len = 6;
-				break;
-				case 15: // seek
-				floppy_cmd_len = 3;
-				break;
-				default:
-				write_log(_T("Floppy unimplemented command %02x\n"), v);
-				floppy_cmd_len = 1;
-				break;
+		if (floppy_pio_len > 0 && floppy_pio_cnt < floppy_pio_len && floppy_pio_active) {
+			floppy_pio_buffer[floppy_pio_cnt++] = v;
+			if (floppy_pio_cnt >= floppy_pio_len) {
+				floppy_pio_cnt = 0;
+				floppy_pio_active = 0;
+				floppy_clear_irq();
+				floppy_do_cmd(xb);
+				floppy_pio_cnt = 0;
+				floppy_pio_len = 0;
 			}
-		}
-		floppy_idx++;
-		if (floppy_idx >= floppy_cmd_len) {
-			floppy_do_cmd(xb);
+		} else {
+			floppy_cmd[floppy_idx] = v;
+			if (floppy_idx == 0) {
+				floppy_cmd_len = -1;
+				switch(v & 31)
+				{
+					case 3: // specify
+					floppy_cmd_len = 3;
+					break;
+					case 4: // sense drive status
+					floppy_cmd_len = 2;
+					break;
+					case 5: // write data
+					floppy_cmd_len = 9;
+					break;
+					case 6: // read data
+					floppy_cmd_len = 9;
+					break;
+					case 7: // recalibrate
+					floppy_cmd_len = 2;
+					break;
+					case 8: // sense interrupt status
+					floppy_cmd_len = 1;
+					break;
+					case 10: // read id
+					floppy_cmd_len = 2;
+					break;
+					case 12: // perpendiculaor mode
+					if (xb->type < 0) {
+						floppy_cmd_len = 2;
+					}
+					break;
+					case 13: // format track
+					floppy_cmd_len = 6;
+					break;
+					case 15: // seek
+					floppy_cmd_len = 3;
+					break;
+					case 16: // get versionm
+					if (xb->type < 0) {
+						floppy_cmd_len = 1;
+					}
+					break;
+					case 19: // configure
+					if (xb->type < 0) {
+						floppy_cmd_len = 4;
+					}
+					break;
+				}
+				if (floppy_cmd_len < 0) {
+					write_log(_T("Floppy unimplemented command %02x\n"), v);
+					floppy_cmd_len = 1;
+				}
+			}
+			floppy_idx++;
+			if (floppy_idx >= floppy_cmd_len) {
+				if (floppy_specify_pio && (floppy_cmd[0] & 31) == 5) {
+					floppy_write(xb, false);
+					floppy_pio_cnt = 0;
+					floppy_pio_active = 0;
+					if (floppy_pio_len > 0) {
+						floppy_delay_hsync = 10;
+						floppy_pio_active = 1;
+					} else {
+						floppy_write(xb, true);
+					}
+				} else if (floppy_specify_pio && (floppy_cmd[0] & 31) == 13) {
+					floppy_format(xb, false);
+					floppy_pio_cnt = 0;
+					floppy_pio_active = 0;
+					if (floppy_pio_len > 0) {
+						floppy_delay_hsync = 10;
+						floppy_pio_active = 1;
+					} else {
+						floppy_format(xb, true);
+					}
+				} else {
+					floppy_do_cmd(xb);
+				}
+			}
 		}
 		break;
 		case 0x3f7: // configuration control
@@ -1158,9 +1424,6 @@ static void outfloppy(struct x86_bridge *xb, int portnum, uae_u8 v)
 		write_log(_T("Unknown FDC %04x write %02x\n"), portnum, v);
 		break;
 	}
-#if FLOPPY_IO_DEBUG
-	write_log(_T("out floppy port %04x %02x\n"), portnum, v);
-#endif
 }
 
 static uae_u8 infloppy(struct x86_bridge *xb, int portnum)
@@ -1168,12 +1431,39 @@ static uae_u8 infloppy(struct x86_bridge *xb, int portnum)
 	uae_u8 v = 0;
 	switch (portnum)
 	{
+		case 0x3f0: // PS/2 status A (draco)
+		if (xb->type < 0) {
+			struct floppy_reserved fr = { 0 };
+			bool valid_floppy = disk_reserved_getinfo(floppy_num, &fr);
+			v |= floppy_irq ? 0x80 : 0x00; // INT PENDING
+			v |= 0x40; // nDRV2
+			v |= fr.wrprot ? 0 : 2; // nWP
+			v |= fr.cyl == 0 ? 0 : 16; // nTRK0
+		}
+		break;
+		case 0x3f1: // PS/2 status B (draco)
+		if (xb->type < 0) {
+			v |= 0x80 | 0x40;
+			if (floppy_dpc & 1)
+				v |= 0x20;
+			if ((floppy_dpc >> 4) & 1)
+				v |= 0x01;
+			if ((floppy_dpc >> 4) & 2)
+				v |= 0x02;
+		}
+		break;
+		case 0x3f2:
+			v = floppy_dpc;
+			break;
 		case 0x3f4: // main status
 		v = 0;
 		if (!floppy_delay_hsync && (floppy_dpc & 4))
 			v |= 0x80;
-		if (floppy_idx || floppy_delay_hsync)
+		if (floppy_idx || floppy_delay_hsync || floppy_pio_active) {
 			v |= 0x10;
+			if (floppy_pio_active)
+				v |= 0x20;
+		}
 		if ((v & 0x80) && floppy_dir)
 			v |= 0x40;
 		for (int i = 0; i < 4; i++) {
@@ -1182,7 +1472,15 @@ static uae_u8 infloppy(struct x86_bridge *xb, int portnum)
 		}
 		break;
 		case 0x3f5: // data reg
-		if (floppy_cmd_len && floppy_dir) {
+		if (floppy_pio_len > 0 && floppy_pio_cnt < floppy_pio_len) {
+			v = floppy_pio_buffer[floppy_pio_cnt++];
+			if (floppy_pio_cnt >= floppy_pio_len) {
+				floppy_pio_len = 0;
+				floppy_pio_active = 0;
+				floppy_clear_irq();
+				floppy_delay_hsync = 50;
+			}
+		} else if (floppy_cmd_len && floppy_dir) {
 			int idx = (-floppy_idx) - 1;
 			if (idx < sizeof floppy_result) {
 				v = floppy_result[idx];
@@ -1192,17 +1490,23 @@ static uae_u8 infloppy(struct x86_bridge *xb, int portnum)
 					floppy_cmd_len = 0;
 					floppy_dir = 0;
 					floppy_idx = 0;
+					floppy_clear_irq();
 				}
 			}
 		}
 		break;
 		case 0x3f7: // digital input register
-		if (xb->type >= TYPE_2286) {
+		if (xb->type >= TYPE_2286 || xb->type < 0) {
+			struct pc_floppy *pcf = &floppy_pc[floppy_num];
 			struct floppy_reserved fr = { 0 };
 			bool valid_floppy = disk_reserved_getinfo(floppy_num, &fr);
 			v = 0x00;
-			if (valid_floppy && fr.disk_changed)
+			if (valid_floppy && fr.disk_changed && (floppy_dpc >> 4) & (1 << floppy_num)) {
+				pcf->disk_changed = true;
+			}
+			if (pcf->disk_changed) {
 				v = 0x80;
+			}
 		}
 		break;
 		default:
@@ -1215,13 +1519,23 @@ static uae_u8 infloppy(struct x86_bridge *xb, int portnum)
 	return v;
 }
 
+uae_u16 floppy_get_raw_data(int *rate)
+{
+	struct floppy_reserved fr = { 0 };
+	bool valid_floppy = disk_reserved_getinfo(floppy_num, &fr);
+	*rate = fr.rate;
+	if (valid_floppy) {
+		return DSKBYTR_fake(fr.num);
+	}
+	return 0x8000;
+}
+
 static void set_cpu_turbo(struct x86_bridge *xb)
 {
-	cpu_multiplier = (int)currprefs.x86_speed_throttle;
-	cpu_set();
+	x86pc_set_speed_throttle((int)currprefs.x86_speed_throttle);
 	cpu_update_waitstates();
-	cpu_set_turbo(0);
-	cpu_set_turbo(1);
+	x86pc_set_turbo(0);
+	x86pc_set_turbo(1);
 }
 
 static void set_initial_cpu_turbo(struct x86_bridge *xb)
@@ -1331,6 +1645,18 @@ static uae_u8 get0x3da(struct x86_bridge *xb)
 #define EMS_BANK 0x4000
 #define EMS_MASK 0x3fff
 
+// Memory the PC can execute from that is written past 86Box's RAM
+// handlers (shadow RAM, EMS, the shared Amiga buffers): drop the
+// recompiler's translations of it.
+static void x86_code_written(uint32_t addr, int size)
+{
+#ifdef USE_DYNAREC
+	if (cpu_use_dynarec && (addr >> 12) < pages_sz && pages[addr >> 12].code_present_mask) {
+		mem_invalidate_range(addr, addr + size - 1);
+	}
+#endif
+}
+
 static uint8_t mem_read_emsb(uint32_t addr, void *priv)
 {
 	uint8_t *p = (uint8_t*)priv;
@@ -1350,16 +1676,19 @@ static void mem_write_emsb(uint32_t addr, uint8_t val, void *priv)
 {
 	uint8_t *p = (uint8_t*)priv;
 	p[addr & EMS_MASK] = val;
+	x86_code_written(addr, 1);
 }
 static void mem_write_emsw(uint32_t addr, uint16_t val, void *priv)
 {
 	uint8_t *p = (uint8_t*)priv;
 	((uint16_t*)&p[addr & EMS_MASK])[0] = val;
+	x86_code_written(addr, 2);
 }
 static void mem_write_emsl(uint32_t addr, uint32_t val, void *priv)
 {
 	uint8_t *p = (uint8_t*)priv;
 	((uint32_t*)&p[addr & EMS_MASK])[0] = val;
+	x86_code_written(addr, 4);
 }
 
 static uint8_t mem_read_shadowb(uint32_t addr, void *priv)
@@ -1381,16 +1710,19 @@ static void mem_write_shadowb(uint32_t addr, uint8_t val, void *priv)
 {
 	struct scamp_shadow *m = (struct scamp_shadow*)priv;
 	ram[addr] = val;
+	x86_code_written(addr, 1);
 }
 static void mem_write_shadoww(uint32_t addr, uint16_t val, void *priv)
 {
 	struct scamp_shadow *m = (struct scamp_shadow*)priv;
 	((uint16_t*)&ram[addr])[0] = val;
+	x86_code_written(addr, 2);
 }
 static void mem_write_shadowl(uint32_t addr, uint32_t val, void *priv)
 {
 	struct scamp_shadow *m = (struct scamp_shadow*)priv;
 	((uint32_t*)&ram[addr])[0] = val;
+	x86_code_written(addr, 4);
 }
 
 static const uae_u32 shadow_bases[] = { 0xa0000, 0xc0000, 0xd0000, 0xe0000 };
@@ -1454,6 +1786,7 @@ static void vlsi_set_ems(struct x86_bridge *xb, bool all)
 			mem_mapping_set_p(m, paddr);
 			mem_mapping_set_addr(m, baseaddr, EMS_BANK);
 			mem_mapping_set_exec(m, paddr);
+			x86_code_written(baseaddr, EMS_BANK);
 		}	else {
 #if EMS_DEBUG
 			if (m->enable)
@@ -1510,11 +1843,12 @@ static void vlsi_init_mapping(struct x86_bridge *xb)
 			mem_mapping_add(&m->r_map, b, s,
 				mem_read_shadowb, mem_read_shadoww, mem_read_shadowl,
 				NULL, NULL, NULL,
-				ram + b, MEM_READ_INTERNAL, m);
+				ram + b, MEM_MAPPING_EXTERNAL, m);
+			// Writes to shadow RAM must leave instruction fetches on the ROM.
 			mem_mapping_add(&m->w_map, b, s,
 				NULL, NULL, NULL,
 				mem_write_shadowb, mem_write_shadoww, mem_write_shadowl,
-				ram + b, MEM_WRITE_INTERNAL, m);
+				NULL, MEM_MAPPING_EXTERNAL, m);
 			mem_mapping_disable(&m->r_map);
 			mem_mapping_disable(&m->w_map);
 			b += s;
@@ -1527,7 +1861,7 @@ static void vlsi_init_mapping(struct x86_bridge *xb)
 		mem_mapping_add(&xb->ems[i], addr, EMS_BANK,
 			mem_read_emsb, mem_read_emsw, mem_read_emsl,
 			mem_write_emsb, mem_write_emsw, mem_write_emsl,
-			ram + addr, MEM_READ_INTERNAL | MEM_WRITE_INTERNAL, NULL);
+			ram + addr, MEM_MAPPING_EXTERNAL, NULL);
 		mem_mapping_disable(&xb->ems[i]);
 	}
 	// EMS backfill
@@ -1536,7 +1870,7 @@ static void vlsi_init_mapping(struct x86_bridge *xb)
 		mem_mapping_add(&xb->ems[i], addr, EMS_BANK,
 			mem_read_emsb, mem_read_emsw, mem_read_emsl,
 			mem_write_emsb, mem_write_emsw, mem_write_emsl,
-			ram + addr, MEM_READ_INTERNAL | MEM_WRITE_INTERNAL, NULL);
+			ram + addr, MEM_MAPPING_EXTERNAL, NULL);
 		mem_mapping_disable(&xb->ems[i]);
 	}
 	xb->vlsi_regs[2] = 0xff;
@@ -1705,9 +2039,74 @@ static uae_u8 vlsi_in(struct x86_bridge *xb, int portnum)
 	return v;
 }
 
+// Defined in atonce.cpp: routes x86 I/O to the ATonce 286 trap mechanism when
+// no PC bridgeboard (A2088/A2286/...) owns the x86 side, i.e. bridges[0]==NULL.
+extern uint32_t atonce_x86_io(uint16_t port, int dir, uint32_t val, int size);
+
+static bool port_out_handler(uint16_t portnum, uint8_t v)
+{
+	bool found = false;
+	for (struct port_handler *ph = port_handlers[portnum]; ph; ph = ph->next) {
+		if (ph->outb) {
+			ph->outb(portnum, v, ph->priv);
+			found = true;
+		}
+	}
+	return found;
+}
+
+static bool port_out_handler16(uint16_t portnum, uint16_t v)
+{
+	bool found = false;
+	for (struct port_handler *ph = port_handlers[portnum]; ph; ph = ph->next) {
+		if (ph->outw) {
+			ph->outw(portnum, v, ph->priv);
+			found = true;
+		}
+	}
+	return found;
+}
+
+static bool port_in_handler_found(uint16_t portnum, uint8_t *v)
+{
+	bool found = false;
+	*v = 0xff;
+	for (struct port_handler *ph = port_handlers[portnum]; ph; ph = ph->next) {
+		if (ph->inb) {
+			*v &= ph->inb(portnum, ph->priv);
+			found = true;
+		}
+	}
+	return found;
+}
+
+static uint8_t port_in_handler(uint16_t portnum)
+{
+	uint8_t v;
+	port_in_handler_found(portnum, &v);
+	return v;
+}
+
+static bool port_in_handler16(uint16_t portnum, uint16_t *v)
+{
+	bool found = false;
+	*v = 0xffff;
+	for (struct port_handler *ph = port_handlers[portnum]; ph; ph = ph->next) {
+		if (ph->inw) {
+			*v &= ph->inw(portnum, ph->priv);
+			found = true;
+		}
+	}
+	return found;
+}
+
 void portout(uint16_t portnum, uint8_t v)
 {
 	struct x86_bridge *xb = bridges[0];
+	if (!xb) {
+		atonce_x86_io(portnum, 0, v, 1);
+		return;
+	}
 	uae_u8 *io = xb->io_ports;
 	int aio = -1;
 	uae_u8 enables = xb->amiga_io[IO_MODE_REGISTER];
@@ -1731,7 +2130,7 @@ void portout(uint16_t portnum, uint8_t v)
 	{
 		case 0x60:
 		if (xb->type >= TYPE_2286) {
-			keyboard_at_write(portnum, v, &pit);
+			port_out_handler(portnum, v);
 		} else {
 			aio = 0x41f;
 		}
@@ -1739,16 +2138,15 @@ void portout(uint16_t portnum, uint8_t v)
 		case 0x61:
 		//write_log(_T("OUT Port B %02x\n"), v);
 		if (xb->type >= TYPE_2286) {
-			keyboard_at_write(portnum, v, &pit);
+			port_out_handler(portnum, v);
 		} else {
 			timer_process();
-			//timer_update_outstanding();
 			speaker_update();
 			speaker_gated = v & 1;
 			speaker_enable = v & 2;
 			if (speaker_enable)
 				was_speaker_enable = 1;
-			pit_set_gate(&pit, 2, v & 1);
+			pit_devs[0].set_gate(pit_devs[0].data, 2, v & 1);
 			aio = 0x5f;
 		}
 		break;
@@ -1780,15 +2178,15 @@ void portout(uint16_t portnum, uint8_t v)
 				{
 				case 0:
 					write_log(_T("A2088T: 4.77MHz\n"));
-					cpu_set_turbo(0);
+					x86pc_set_turbo(0);
 					break;
 				case 1:
 					write_log(_T("A2088T: 7.15MHz\n"));
-					cpu_set_turbo(1);
+					x86pc_set_turbo(1);
 					break;
 				case 2:
 					write_log(_T("A2088T: 9.54MHz\n"));
-					cpu_set_turbo(1);
+					x86pc_set_turbo(1);
 					break;
 				}
 			}
@@ -1796,7 +2194,7 @@ void portout(uint16_t portnum, uint8_t v)
 		break;
 		case 0x64:
 		if (xb->type >= TYPE_2286) {
-			keyboard_at_write(portnum, v, &pit);
+			port_out_handler(portnum, v);
 		}
 		break;
 
@@ -2042,9 +2440,7 @@ void portout(uint16_t portnum, uint8_t v)
 		break;
 
 		default:
-		if (port_outb[portnum]) {
-			port_outb[portnum](portnum, v, port_priv[portnum]);
-		} else {
+		if (!port_out_handler(portnum, v)) {
 			write_log(_T("X86_OUT unknown %02x %02x\n"), portnum, v);
 			return;
 		}
@@ -2062,6 +2458,10 @@ end:
 void portout16(uint16_t portnum, uint16_t value)
 {
 	struct x86_bridge *xb = bridges[0];
+	if (!xb) {
+		atonce_x86_io(portnum, 0, value, 2);
+		return;
+	}
 
 	if (portnum >= MAX_IO_PORT)
 		return;
@@ -2079,9 +2479,7 @@ void portout16(uint16_t portnum, uint16_t value)
 		x86_ide_hd_put(portnum, value, 1);
 		break;
 		default:
-		if (port_outw[portnum]) {
-			port_outw[portnum](portnum, value, port_priv[portnum]);
-		} else {
+		if (!port_out_handler16(portnum, value)) {
 			portout(portnum, (uae_u8)value);
 			portout(portnum + 1, value >> 8);
 		}
@@ -2091,6 +2489,10 @@ void portout16(uint16_t portnum, uint16_t value)
 
 void portout32(uint16_t portnum, uint32_t value)
 {
+	if (!bridges[0]) {
+		atonce_x86_io(portnum, 0, value, 4);
+		return;
+	}
 	if (portnum >= MAX_IO_PORT)
 		return;
 
@@ -2111,6 +2513,9 @@ void portout32(uint16_t portnum, uint32_t value)
 uint8_t portin(uint16_t portnum)
 {
 	struct x86_bridge *xb = bridges[0];
+	if (!xb) {
+		return (uint8_t)atonce_x86_io(portnum, 1, 0, 1);
+	}
 	int aio = -1;
 	uae_u8 enables = xb->amiga_io[IO_MODE_REGISTER];
 	bool mda_emu = (enables & 8) != 0;
@@ -2324,14 +2729,12 @@ uint8_t portin(uint16_t portnum)
 
 		case 0x60:
 		if (xb->type >= TYPE_2286) {
-			v = keyboard_at_read(portnum, NULL);
-			//write_log(_T("PC read keycode %02x\n"), v);
+			v = port_in_handler(portnum);
 		}
 		break;
 		case 0x61:
 		if (xb->type >= TYPE_2286) {
-			// bios test hack
-			v = keyboard_at_read(portnum, NULL);
+			v = port_in_handler(portnum);
 		} else {
 			v = xb->amiga_io[0x5f];
 		}
@@ -2366,7 +2769,7 @@ uint8_t portin(uint16_t portnum)
 			}
 			v &= ~0x20;
 			if (!(xb->amiga_io[0x5f] & 1)) {
-				bool timer2gate = pit.gate[2] == 0;
+				bool timer2gate = (xb->io_ports[0x61] & 1) == 0;
 				if (timer2gate)
 					v |= 0x20;
 			}
@@ -2378,7 +2781,7 @@ uint8_t portin(uint16_t portnum)
 		break;
 		case 0x64:
 		if (xb->type >= TYPE_2286) {
-			v = keyboard_at_read(portnum, NULL);
+			v = port_in_handler(portnum);
 		}
 		break;
 
@@ -2439,9 +2842,7 @@ uint8_t portin(uint16_t portnum)
 			break;
 
 		default:
-		if (port_inb[portnum]) {
-			v = port_inb[portnum](portnum, port_priv[portnum]);
-		} else {
+		if (!port_in_handler_found(portnum, &v)) {
 			write_log(_T("X86_IN unknown %02x\n"), portnum);
 			return 0;
 		}
@@ -2461,6 +2862,9 @@ end:
 uint16_t portin16(uint16_t portnum)
 {
 	struct x86_bridge *xb = bridges[0];
+	if (!xb) {
+		return (uint16_t)atonce_x86_io(portnum, 1, 0, 2);
+	}
 	uae_u16 v = 0;
 
 	if (portnum >= MAX_IO_PORT)
@@ -2478,9 +2882,7 @@ uint16_t portin16(uint16_t portnum)
 		v = x86_ide_hd_get(portnum, 1);
 		break;
 		default:
-		if (port_inw[portnum]) {
-			v = port_inw[portnum](portnum, port_priv[portnum]);
-		} else {
+		if (!port_in_handler16(portnum, &v)) {
 			v = (portin(portnum) << 0) | (portin(portnum + 1) << 8);
 		}
 		break;
@@ -2492,6 +2894,9 @@ uint32_t portin32(uint16_t portnum)
 {
 	uint32_t v = 0;
 
+	if (!bridges[0]) {
+		return atonce_x86_io(portnum, 1, 0, 4);
+	}
 	if (portnum >= MAX_IO_PORT)
 		return v;
 
@@ -2512,6 +2917,7 @@ uint32_t portin32(uint16_t portnum)
 
 static uaecptr get_x86_address(struct x86_bridge *xb, uaecptr addr, int *mode, uae_u8 **base)
 {
+	*base = NULL;
 	addr -= xb->baseaddress;
 	if (!xb->baseaddress || addr >= 0x80000) {
 		*mode = -1;
@@ -2519,6 +2925,13 @@ static uaecptr get_x86_address(struct x86_bridge *xb, uaecptr addr, int *mode, u
 	}
 	*mode = addr >> 17;
 	addr &= 0x1ffff;
+	// The IO registers are only decoded in the IO access window and the
+	// memory windows only in the others. Anything else is ignored, the
+	// callers would use an unset base or index amiga_io out of bounds.
+	if ((addr >= 0x1e000) != (*mode == ACCESS_MODE_IO)) {
+		*mode = -1;
+		return 0;
+	}
 	if (addr < 0x10000) {
 		*base = xb->amiga_buffer + addr;
 		return get_shared_io(xb) + addr;
@@ -2699,6 +3112,7 @@ static void REGPARAM2 x86_bridge_wput(uaecptr addr, uae_u32 b)
 		case ACCESS_MODE_WORD:
 		base[0] = b;
 		base[1] = b >> 8;
+		x86_code_written(a, 2);
 		break;
 		case ACCESS_MODE_GFX:
 		// does not seem to be used
@@ -2707,6 +3121,7 @@ static void REGPARAM2 x86_bridge_wput(uaecptr addr, uae_u32 b)
 		default:
 		base[1] = b;
 		base[0] = b >> 8;
+		x86_code_written(a, 2);
 		break;
 	}
 }
@@ -2757,6 +3172,7 @@ static void REGPARAM2 x86_bridge_bput(uaecptr addr, uae_u32 b)
 		break;
 		case ACCESS_MODE_WORD:
 		base[(a ^ 1) & 1] = b;
+		x86_code_written(a, 1);
 		break;
 		case ACCESS_MODE_GFX:
 		// does not seem to be used
@@ -2764,6 +3180,7 @@ static void REGPARAM2 x86_bridge_bput(uaecptr addr, uae_u32 b)
 		break;
 		default:
 		base[0] = b;
+		x86_code_written(a, 1);
 		break;
 	}
 }
@@ -2797,18 +3214,21 @@ static void mem_write_sharedb(uint32_t addr, uint8_t val, void *priv)
 	struct membase *mb = (struct membase*)priv;
 	set_pc_address_access(bridges[0], addr);
 	mb->base[addr & mb->mask] = val;
+	x86_code_written(addr, 1);
 }
 static void mem_write_sharedw(uint32_t addr, uint16_t val, void *priv)
 {
 	struct membase *mb = (struct membase*)priv;
 	set_pc_address_access(bridges[0], addr);
 	((uae_u16*)(mb->base + (addr & mb->mask)))[0] = val;
+	x86_code_written(addr, 2);
 }
 static void mem_write_sharedl(uint32_t addr, uint32_t val, void *priv)
 {
 	struct membase *mb = (struct membase*)priv;
 	set_pc_address_access(bridges[0], addr);
 	((uae_u32*)(mb->base + (addr & mb->mask)))[0] = val;
+	x86_code_written(addr, 4);
 }
 
 static uint8_t vga_readb(uint32_t addr, void *priv)
@@ -3002,9 +3422,9 @@ static void x86_bridge_reset(int hardreset)
 			xfree(xb->ne2000_isa_board_state);
 			xb->ne2000_isa_board_state = NULL;
 		}
-		if (xb->cmosfile) {
+		if (xb->cmosfile && xb->nvr) {
 			zfile_fseek(xb->cmosfile, 0, SEEK_SET);
-			zfile_fwrite(nvrram, 1, xb->cmossize, xb->cmosfile);
+			zfile_fwrite(xb->nvr->regs, 1, xb->cmossize, xb->cmosfile);
 		}
 		if (xb->audstream) {
 			audio_enable_stream(false, xb->audstream, 0, NULL, NULL);
@@ -3018,17 +3438,10 @@ static void x86_bridge_reset(int hardreset)
 		xtiderom = NULL;
 		xfree(rt1000rom);
 		rt1000rom = NULL;
-		xfree(xb->mouse_base);
-		xfree(xb->cms_base);
-		xfree(xb->sb_base);
-		mem_free();
+		x86pc_close_devices();
+		x86pc_mem_free();
 		bridges[i] = NULL;
-		memset(port_inb, 0, sizeof(port_inb));
-		memset(port_inw, 0, sizeof(port_inw));
-		memset(port_inl, 0, sizeof(port_inl));
-		memset(port_outb, 0, sizeof(port_outb));
-		memset(port_outw, 0, sizeof(port_outw));
-		memset(port_outl, 0, sizeof(port_outl));
+		port_handlers_free();
 	}
 }
 
@@ -3070,14 +3483,22 @@ static void x86_cpu_execute(int cycs)
 		if (x86_sndbuffer_filled[x86_sndbuffer_index])
 			return;
 
-		if (AT)
-			exec386(cycs);
-		else
-			execx86(cycs);
+		cpu_exec(cycs);
 	}
 
 	// BIOS has CPU loop delays in floppy driver...
 	check_floppy_delay();
+}
+
+// Time between two PC sound samples. Without sound output the sound clock
+// isn't calculated (x86_update_sound() isn't called), use the chipset's.
+static int x86_audio_event_time(void)
+{
+	float clk = x86_base_event_clock;
+	if (clk <= 0) {
+		clk = (float)maxhpos * maxvpos * vblank_hz;
+	}
+	return (int)(clk * CYCLE_UNIT / currprefs.sound_freq + 1);
 }
 
 static bool audio_state_sndboard_x86(int streamid, void *param)
@@ -3133,7 +3554,7 @@ static void x86_bridge_vsync(void)
 	if (rc) {
 		xb->mouse_port = (rc->device_settings & 3) + 1;
 	}
-	xb->audeventtime = (int)(x86_base_event_clock * CYCLE_UNIT / currprefs.sound_freq + 1);
+	xb->audeventtime = x86_audio_event_time();
 }
 
 static void x86_bridge_hsync(void)
@@ -3148,7 +3569,7 @@ static void x86_bridge_hsync(void)
 		xb->sound_initialized = true;
 		if (xb->sound_emu) {
 			write_log(_T("x86 sound init\n"));
-			xb->audeventtime = (int)(x86_base_event_clock * CYCLE_UNIT / currprefs.sound_freq + 1);
+			xb->audeventtime = x86_audio_event_time();
 			timer_add(&sound_poll_timer, sound_poll, NULL, 0);
 			xb->audstream = audio_enable_stream(true, -1, 2, audio_state_sndboard_x86, NULL);
 			sound_speed_changed(true);
@@ -3161,7 +3582,7 @@ static void x86_bridge_hsync(void)
 		xb->ne2000_isa->hsync(xb->ne2000_isa_board_state);
 
 	if (!xb->x86_reset) {
-		float cycles_to_run = (float)cpu_get_speed() / (vblank_hz * maxvpos);
+		float cycles_to_run = (float)x86pc_get_cpu_speed() / (vblank_hz * maxvpos);
 		totalcycles += cycles_to_run;
 		int cycs = (int)totalcycles;
 		x86_cpu_execute(cycs);
@@ -3218,7 +3639,7 @@ static void bridge_reset(struct x86_bridge *xb)
 
 	x86_bridge_sync_change();
 	floppy_hardreset();
-	pcem_close();
+	midi_reset();
 }
 
 int is_x86_cpu(struct uae_prefs *p)
@@ -3233,7 +3654,8 @@ int is_x86_cpu(struct uae_prefs *p)
 			is_device_rom(p, ROMTYPE_A2088, 0) < 0 &&
 			is_device_rom(p, ROMTYPE_A2088T, 0) < 0 &&
 			is_device_rom(p, ROMTYPE_A2286, 0) < 0 &&
-			is_device_rom(p, ROMTYPE_A2386, 0) < 0) {
+			is_device_rom(p, ROMTYPE_A2386, 0) < 0 &&
+			is_device_rom(p, ROMTYPE_ATONCE, 0) < 0) {
 			if (p == &currprefs)
 				x86_found = -1;
 			return X86_STATE_INACTIVE;
@@ -3244,6 +3666,8 @@ int is_x86_cpu(struct uae_prefs *p)
 	}
 	if (!xb || xb->x86_reset)
 		return X86_STATE_STOP;
+	if (xb && xb->type < 0)
+		return X86_STATE_INACTIVE;
 	return X86_STATE_ACTIVE;
 }
 
@@ -3265,7 +3689,7 @@ void x86_rt1000_bios(struct zfile *z, struct romconfig *rc)
 	addr = (rc->device_settings & 7) * 0x4000 + 0xc8000;
 	rt1000rom = xcalloc(uae_u8, 0x2000 + 1);
 	zfile_fread(rt1000rom, 1, 0x2000, z);
-	mem_mapping_add(&bios_mapping[6], addr, 0x4000, mem_read_romext3, mem_read_romextw3, mem_read_romextl3, mem_write_romext3, mem_write_romextw3, mem_write_romextl3, rt1000rom, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
+	mem_mapping_add(&x86_bios_mapping[6], addr, 0x4000, mem_read_romext3, mem_read_romextw3, mem_read_romextl3, mem_write_romext3, mem_write_romextw3, mem_write_romextl3, rt1000rom, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
 }
 
 void x86_xt_ide_bios(struct zfile *z, struct romconfig *rc)
@@ -3289,54 +3713,16 @@ void x86_xt_ide_bios(struct zfile *z, struct romconfig *rc)
 	}
 	xtiderom = xcalloc(uae_u8, 0x4000);
 	zfile_fread(xtiderom, 1, 0x4000, z);
-	mem_mapping_add(&bios_mapping[5], addr, 0x4000, mem_read_romext2, mem_read_romextw2, mem_read_romextl2, mem_write_null, mem_write_nullw, mem_write_nulll, xtiderom, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
+	mem_mapping_add(&x86_bios_mapping[5], addr, 0x4000, mem_read_romext2, mem_read_romextw2, mem_read_romextl2, mem_write_null, mem_write_nullw, mem_write_nulll, xtiderom, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
 }
 
-void *sb_1_init();
-void *sb_15_init();
-void *sb_2_init();
-void *sb_pro_v1_init();
-void *sb_pro_v2_init();
-void *sb_16_init();
-void *cms_init();
+static int x86_global_settings = -1;
 
-static int x86_global_settings;
-
-int device_get_config_int(const char *s)
+static int x86_device_config_int(const char *s)
 {
-	if (!strcmp(s, "bilinear")) {
-		return 1;
-	}
-	if (!strcmp(s, "dithering")) {
-		return 1;
-	}
-	if (!strcmp(s, "dacfilter")) {
-		return 1;
-	}
-	if (!strcmp(s, "recompiler")) {
-		return 1;
-	}
-	if (!strcmp(s, "memory")) {
-		return pcem_getvramsize() >> 20;
-	}
-	if (!strcmp(s, "render_threads")) {
-#ifdef _WIN32
-		SYSTEM_INFO si;
-		GetSystemInfo(&si);
-		if (si.dwNumberOfProcessors >= 8)
-			return 4;
-		if (si.dwNumberOfProcessors >= 4)
-			return 2;
-		return 1;
-#else
-		return 4;
-#endif
-	}
-
-
 	if (x86_global_settings < 0)
 		return 0;
-	if (!strcmp(s, "addr")) {
+	if (!strcmp(s, "base")) {
 		int io = 0x210 + ((x86_global_settings >> 3) & 7) * 0x10;
 		return io;
 	} else if (!strcmp(s, "irq")) {
@@ -3355,48 +3741,55 @@ int device_get_config_int(const char *s)
 	} else if (!strcmp(s, "dma")) {
 		int irq = (x86_global_settings >> 9) & 1;
 		return irq ? 3 : 1;
-	} else if (!strcmp(s, "opl_emu")) {
-		int opl = (x86_global_settings >> 10) & 1;
-		return opl ? 1 : 0;
 	}
 	return 0;
+}
+
+bool x86_device_config(const device_t *dev, const char *s, int *value)
+{
+	struct x86_bridge *xb = bridges[0];
+
+	if (dev == &mouse_ps2_device && !strcmp(s, "buttons") && xb) {
+		*value = xb->mouse_type == 2 ? 4 : 2;
+		return true;
+	}
+	if (x86_global_settings >= 0) {
+		// Sound Blaster
+		if (!strcmp(s, "base") || !strcmp(s, "irq") || !strcmp(s, "dma")) {
+			*value = x86_device_config_int(s);
+			return true;
+		}
+		if (!strcmp(s, "opl")) {
+			*value = 1;
+			return true;
+		}
+		if (!strcmp(s, "cms")) {
+			// SB 1.x and 2.0 come with the C/MS chips
+			*value = (x86_global_settings & 7) <= 2;
+			return true;
+		}
+		return false;
+	}
+	return false;
 }
 
 static void set_sb_emu(struct x86_bridge *xb)
 {
 	if (!is_board_enabled(&currprefs, ROMTYPE_SBISA, 0))
 		return;
-	void *p = NULL, *c = NULL;
+	static const device_t *const sb_models[] = {
+		&sb_1_device, &sb_15_device, &sb_2_device,
+		&sb_pro_v1_device, &sb_pro_v2_device, &sb_16_device
+	};
 	struct romconfig *rc = get_device_romconfig(&currprefs, ROMTYPE_SBISA, 0);
 	x86_global_settings = rc->device_settings;
 	int model = (x86_global_settings >> 0) & 7;
-	switch (model)
-	{
-	case 0:
-		c = cms_init();
-		p = sb_1_init();
-		break;
-	case 1:
-		c = cms_init();
-		p = sb_15_init();
-		break;
-	case 2:
-		c = cms_init();
-		p = sb_2_init();
-		break;
-	case 3:
-		p = sb_pro_v1_init();
-		break;
-	case 4:
-		p = sb_pro_v2_init();
-		break;
-	case 5:
-		p = sb_16_init();
-		break;
+	void *p = NULL;
+	if (model < sizeof sb_models / sizeof sb_models[0]) {
+		p = device_add(sb_models[model]);
 	}
 	x86_global_settings = -1;
 	xb->sb_base = p;
-	xb->cms_base = c;
 	xb->sound_emu = true;
 }
 
@@ -3491,7 +3884,7 @@ static void load_vga_bios(void)
 		int size = (int)zfile_fread(romext, 1, 32768, zf);
 		write_log(_T("X86 VGA BIOS '%s' loaded, %08x %d bytes\n"), zfile_getname(zf), 0xc0000, size);
 		zfile_fclose(zf);
-		mem_mapping_add(&bios_mapping[4], 0xc0000, 0x8000, mem_read_romext, mem_read_romextw, mem_read_romextl, mem_write_null, mem_write_nullw, mem_write_nulll, romext, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_mapping[4], 0xc0000, 0x8000, mem_read_romext, mem_read_romextw, mem_read_romextl, mem_write_null, mem_write_nullw, mem_write_nulll, romext, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
 	}
 }
 
@@ -3513,34 +3906,32 @@ static void set_vga(struct x86_bridge *xb)
 	}
 }
 
-void mouse_serial_poll(int x, int y, int z, int b, void *p);
-void mouse_ps2_poll(int x, int y, int z, int b, void *p);
-
-void x86_mouse(int port, int x, int y, int z, int b)
+bool x86_mouse(int port, int x, int y, int z, int b)
 {
 	struct x86_bridge *xb = bridges[0];
 	if (!xb || !xb->mouse_port || !xb->mouse_base || xb->mouse_port != port + 1)
-		return;
-	switch (xb->mouse_type)
-	{
-		case 0:
-		default:
-		mouse_serial_poll(x, y, z, b, xb->mouse_base);
-		break;
-		case 1:
-		case 2:
-		mouse_ps2_poll(x, y, z, b, xb->mouse_base);
-		break;
+		return false;
+	if (b < 0) {
+		return true;
 	}
+	x86pc_mouse_input(x, y, z, b);
+	return true;
 }
 
-void *mouse_serial_init();
-void *mouse_ps2_init();
-void *mouse_intellimouse_init();
+static int get_mouse_type(struct x86_bridge *xb)
+{
+	if (!is_board_enabled(&currprefs, ROMTYPE_X86MOUSE, 0)) {
+		return -1;
+	}
+	struct romconfig *rc = get_device_romconfig(&currprefs, ROMTYPE_X86MOUSE, 0);
+	if (!rc) {
+		return -1;
+	}
+	return (rc->device_settings >> 2) & 3;
+}
 
 static void set_mouse(struct x86_bridge *xb)
 {
-	ps2_mouse_supported = false;
 	if (!is_board_enabled(&currprefs, ROMTYPE_X86MOUSE, 0))
 		return;
 	struct romconfig *rc = get_device_romconfig(&currprefs, ROMTYPE_X86MOUSE, 0);
@@ -3551,17 +3942,13 @@ static void set_mouse(struct x86_bridge *xb)
 		{
 			case 0:
 			default:
-			serial1_init(0x3f8, 4, 1);
-			serial_reset();
-			xb->mouse_base = mouse_serial_init();
+			// serial mouse on COM1
+			x86pc_add_serial(0);
+			xb->mouse_base = x86pc_add_serial_mouse(0);
 			break;
 			case 1:
-			ps2_mouse_supported = true;
-			xb->mouse_base = mouse_ps2_init();
-			break;
 			case 2:
-			ps2_mouse_supported = true;
-			xb->mouse_base = mouse_intellimouse_init();
+			xb->mouse_base = device_add(&mouse_ps2_device);
 			break;
 		}
 	}
@@ -3643,77 +4030,46 @@ bool x86_bridge_init(struct autoconfig_info *aci, uae_u32 romtype, int type)
 		break;
 	}
 
-	romset = ROM_GENXT;
-	enable_sync = 1;
-	fpu_type = 0;
-
+	int pctype, cpuindex;
 	switch (xb->type)
 	{
 	case TYPE_SIDECAR:
-		model = 0;
-		cpu_manufacturer = 0;
-		cpu = 0; // 4.77MHz
-		fpu_type = (xb->settings  & (1 << 19)) ? FPU_8087 : FPU_NONE;
-		break;
 	case TYPE_2088:
-		model = 0;
-		cpu_manufacturer = 0;
-		cpu = 0; // 4.77MHz
-		fpu_type = (xb->settings & (1 << 19)) ? FPU_8087 : FPU_NONE;
-		break;
 	case TYPE_2088T:
-		model = 0;
-		cpu_manufacturer = 0;
-		cpu = 0; // 4.77MHz
+	default:
+		pctype = X86PC_XT;
+		cpuindex = 0; // 4.77MHz
 		fpu_type = (xb->settings & (1 << 19)) ? FPU_8087 : FPU_NONE;
 		break;
 	case TYPE_2286:
-		model = 1;
-		cpu_manufacturer = 0;
-		cpu = 1; // 8MHz
+		pctype = X86PC_AT286;
+		cpuindex = 1; // 8MHz
 		fpu_type = (xb->settings & (1 << 19)) ? FPU_287 : FPU_NONE;
 		break;
 	case TYPE_2386:
-		model = 2;
-		cpu_manufacturer = 0;
-		cpu = 2; // 25MHz
+		pctype = X86PC_AT386SX;
+		cpuindex = 2; // 25MHz
 		fpu_type = (xb->settings & (1 << 19)) ? FPU_387 : FPU_NONE;
 		break;
 	}
-	if (rc->configtext[0]) {
-		MODEL *m = &models[model];
-		int mannum = 0;
-		while (m->cpu[mannum].cpus) {
-			CPU *cpup = m->cpu[mannum].cpus;
-			int cpunum = 0;
-			while (cpup[cpunum].cpu_type >= 0) {
-				TCHAR *cpuname = au(cpup[cpunum].name);
-				if (_tcsstr(rc->configtext, cpuname)) {
-					int cputype = cpup[cpunum].cpu_type;
-					cpu_manufacturer = mannum;
-					cpu = cpunum;
-					if (cputype == CPU_i486SX) {
-						fpu_type = FPU_NONE;
-					} else if (cputype == CPU_i486DX) {
-						fpu_type = FPU_BUILTIN;
-					} else if ((cputype == CPU_386DX || cputype == CPU_386SX) && fpu_type != FPU_NONE) {
-						fpu_type = FPU_387;
-					} else if (cputype == CPU_286 && fpu_type != FPU_NONE) {
-						fpu_type = FPU_287;
-					} else if (cputype == CPU_8088 && fpu_type != FPU_NONE) {
-						fpu_type = FPU_8087;
-					}
-					write_log(_T("CPU override = %s\n"), cpuname);
-				}
-				xfree(cpuname);
-				cpunum++;
-			}
-			mannum++;
-		}
-	}
 
-	cpu_multiplier = (int)currprefs.x86_speed_throttle;
-	cpu_set();
+	x86pc_close_devices();
+	x86pc_set_serial_irq_hook(NULL);
+
+	x86pc_set_machine(pctype, cpuindex);
+	if (rc->configtext[0]) {
+		char *cpuname = ua(rc->configtext);
+		int fpu = x86pc_select_cpu(cpuname, fpu_type);
+		if (fpu >= 0) {
+			fpu_type = fpu;
+		}
+		xfree(cpuname);
+	}
+	x86pc_set_ps2(get_mouse_type(xb) >= 1);
+	// also does cpu_set()
+	x86pc_set_speed_throttle((int)currprefs.x86_speed_throttle);
+	x86pc_timer_init();
+
 	if (xb->type >= TYPE_2286) {
 		mem_size = (1024 * 1024) << ((xb->settings >> 16) & 7);
 	} else {
@@ -3721,29 +4077,33 @@ bool x86_bridge_init(struct autoconfig_info *aci, uae_u32 romtype, int type)
 	}
 	mem_size /= 1024;
 	mem_init();
-	mem_alloc();
+	mem_reset();
+	x86pc_codegen_init();
 	xb->pc_ram = ram;
-	if (xb->type < TYPE_2286) {
-		mem_set_704kb();
-	}
 
 	bridge_reset(xb);
 
-	timer_reset();
-
-	// SB setup must come before DMA init
 	sound_reset();
-	speaker_init();
+
+	pic_init();
+	dma_init();
+	pit_common_init(xb->type >= TYPE_2286 ? PIT_8254 : PIT_8253, pit_irq0_timer, NULL);
+	device_add(&speaker_device);
+
 	set_sb_emu(xb);
 	sound_pos_global = xb->sound_emu ? 0 : -1;
-
-	dma_init();
-	pit_init();
-	pic_init();
+	music_pos_global = sound_pos_global;
 
 	if (xb->type >= TYPE_2286) {
-		AT = 1;
-		nvr_device.init();
+		refresh_at_enable = 1;
+		pit_devs[0].set_out_func(pit_devs[0].data, 1, pit_refresh_timer_at);
+		pic2_init();
+		dma16_init();
+		device_add(&port_6x_device);
+		device_add_params(&kbc_at_device, (void *)(uintptr_t)KBC_VEN_GENERIC);
+		device_add(&keyboard_at_device);
+
+		xb->nvr = (nvr_t *)device_add_params(&nvr_at_device, (void *)(uintptr_t)NVR_AT);
 		TCHAR path[MAX_DPATH];
 		cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
 		xb->cmossize = xb->type == TYPE_2386 ? 192 : 64;
@@ -3751,26 +4111,28 @@ bool x86_bridge_init(struct autoconfig_info *aci, uae_u32 romtype, int type)
 		if (!xb->cmosfile) {
 			xb->cmosfile = zfile_fopen(path, _T("wb"));
 		}
-		memset(nvrram, 0, sizeof nvrram);
-		if (xb->cmosfile) {
-			zfile_fread(nvrram, 1, xb->cmossize, xb->cmosfile);
+		if (xb->cmosfile && xb->nvr) {
+			uint8_t temp[256];
+			if (zfile_fread(temp, 1, xb->cmossize, xb->cmosfile) == xb->cmossize) {
+				memcpy(xb->nvr->regs, temp, xb->cmossize);
+				xb->nvr->is_new = 0;
+			}
+			if (xb->nvr->start)
+				xb->nvr->start(xb->nvr);
+			// register A: a saved CMOS with the divider stopped would keep the clock stopped
+			if ((xb->nvr->regs[10] & 0x70) == 0x00)
+				xb->nvr->regs[10] = (xb->nvr->regs[10] & 0x8f) | 0x20;
+			if (nvr_at_device.reset)
+				nvr_at_device.reset(xb->nvr);
+			if (nvr_at_device.speed_changed)
+				nvr_at_device.speed_changed(xb->nvr);
 		}
-		loadnvr();
-		nvrmask = 127;
-		pit_set_out_func(&pit, 1, pit_refresh_timer_at);
-		keyboard_at_init();
-		keyboard_at_init_ps2();
-		dma16_init();
-		pic2_init();
 	} else {
-		AT = 0;
-		pit_set_out_func(&pit, 1, pit_refresh_timer_xt);
+		pit_devs[0].set_out_func(pit_devs[0].data, 1, pit_refresh_timer_xt);
+		nmi_init();
 	}
-	pic_reset();
-	dma_reset();
-	cpu_set_turbo(0);
-	cpu_set_turbo(1);
-	codegen_init();
+	x86pc_set_turbo(0);
+	x86pc_set_turbo(1);
 
 	// load bios
 	if (!load_rom_rc(rc, romtype, xb->bios_size, 0, xb->pc_rom, xb->bios_size, LOADROM_FILL)) {
@@ -3782,18 +4144,18 @@ bool x86_bridge_init(struct autoconfig_info *aci, uae_u32 romtype, int type)
 	rom = xb->pc_rom;
 	biosmask = xb->bios_size - 1;
 	if (xb->type < TYPE_2286) {
-		mem_mapping_add(&bios_mapping[0], 0xf8000, 0x04000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x8000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
-		mem_mapping_add(&bios_mapping[1], 0xfc000, 0x04000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0xc000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_mapping[0], 0xf8000, 0x04000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x8000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_mapping[1], 0xfc000, 0x04000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0xc000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
 	} else {
-		mem_mapping_add(&bios_mapping[0], 0xe0000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
-		mem_mapping_add(&bios_mapping[1], 0xe8000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x8000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
-		mem_mapping_add(&bios_mapping[2], 0xf0000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x10000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
-		mem_mapping_add(&bios_mapping[3], 0xf8000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x18000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_mapping[0], 0xe0000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_mapping[1], 0xe8000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x8000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_mapping[2], 0xf0000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x10000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_mapping[3], 0xf8000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x18000 & biosmask), MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, 0);
 		
-		mem_mapping_add(&bios_high_mapping[0], (AT && cpu_16bitbus) ? 0xfe0000 : 0xfffe0000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom, MEM_MAPPING_ROM, 0);
-		mem_mapping_add(&bios_high_mapping[1], (AT && cpu_16bitbus) ? 0xfe8000 : 0xfffe8000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x8000 & biosmask), MEM_MAPPING_ROM, 0);
-		mem_mapping_add(&bios_high_mapping[2], (AT && cpu_16bitbus) ? 0xff0000 : 0xffff0000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x10000 & biosmask), MEM_MAPPING_ROM, 0);
-		mem_mapping_add(&bios_high_mapping[3], (AT && cpu_16bitbus) ? 0xff8000 : 0xffff8000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x18000 & biosmask), MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_high_mapping[0], cpu_16bitbus ? 0xfe0000 : 0xfffe0000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom, MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_high_mapping[1], cpu_16bitbus ? 0xfe8000 : 0xfffe8000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x8000 & biosmask), MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_high_mapping[2], cpu_16bitbus ? 0xff0000 : 0xffff0000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x10000 & biosmask), MEM_MAPPING_ROM, 0);
+		mem_mapping_add(&x86_bios_high_mapping[3], cpu_16bitbus ? 0xff8000 : 0xffff8000, 0x08000, mem_read_bios, mem_read_biosw, mem_read_biosl, mem_write_null, mem_write_nullw, mem_write_nulll, rom + (0x18000 & biosmask), MEM_MAPPING_ROM, 0);
 	}
 
 	set_vga(xb);
@@ -3854,7 +4216,7 @@ bool x86_bridge_init(struct autoconfig_info *aci, uae_u32 romtype, int type)
 
 	device_add_hsync(x86_bridge_hsync);
 	device_add_vsync_pre(x86_bridge_vsync);
-	device_add_exit(x86_bridge_free);
+	device_add_exit(x86_bridge_free, NULL);
 	device_add_rethink(x86_bridge_rethink);
 
 	return true;
@@ -3874,7 +4236,6 @@ static void reset_x86_hardware(struct x86_bridge *xb)
 		xb->ne2000_isa->reset(xb->ne2000_isa_board_state);
 	}
 
-	serial_reset();
 }
 
 
@@ -3892,7 +4253,9 @@ void x86_map_lfb(int v)
 	}
 }
 
-void io_sethandler(uint16_t base, int size,
+uint8_t io_turbo_map[MAX_IO_PORT >> 3];
+
+void io_sethandler(uint16_t base, uint16_t size,
 	uint8_t(*inb)(uint16_t addr, void *priv),
 	uint16_t(*inw)(uint16_t addr, void *priv),
 	uint32_t(*inl)(uint16_t addr, void *priv),
@@ -3905,15 +4268,101 @@ void io_sethandler(uint16_t base, int size,
 		return;
 
 	for (int i = 0; i < size; i++) {
-		int io = base + i;
-		port_inb[io] = inb;
-		port_inw[io] = inw;
-		port_inl[io] = inl;
-		port_outb[io] = outb;
-		port_outw[io] = outw;
-		port_outl[io] = outl;
-		port_priv[io] = priv;
+		struct port_handler *ph = xcalloc(struct port_handler, 1);
+		ph->inb = inb;
+		ph->inw = inw;
+		ph->inl = inl;
+		ph->outb = outb;
+		ph->outw = outw;
+		ph->outl = outl;
+		ph->priv = priv;
+		struct port_handler **pp = &port_handlers[base + i];
+		while (*pp) {
+			pp = &(*pp)->next;
+		}
+		*pp = ph;
 	}
+}
+
+void io_handler(uint8_t set, uint16_t base, uint16_t size,
+	uint8_t(*inb)(uint16_t addr, void *priv),
+	uint16_t(*inw)(uint16_t addr, void *priv),
+	uint32_t(*inl)(uint16_t addr, void *priv),
+	void(*outb)(uint16_t addr, uint8_t  val, void *priv),
+	void(*outw)(uint16_t addr, uint16_t val, void *priv),
+	void(*outl)(uint16_t addr, uint32_t val, void *priv),
+	void *priv)
+{
+	if (set) {
+		io_sethandler(base, size, inb, inw, inl, outb, outw, outl, priv);
+	} else {
+		io_removehandler(base, size, inb, inw, inl, outb, outw, outl, priv);
+	}
+}
+
+uint8_t inb(uint16_t port)
+{
+	return portin(port);
+}
+void outb(uint16_t port, uint8_t val)
+{
+	portout(port, val);
+}
+uint16_t inw(uint16_t port)
+{
+	return portin16(port);
+}
+void outw(uint16_t port, uint16_t val)
+{
+	portout16(port, val);
+}
+uint32_t inl(uint16_t port)
+{
+	return portin32(port);
+}
+void outl(uint16_t port, uint32_t val)
+{
+	portout32(port, val);
+}
+
+void io_removehandler(uint16_t base, uint16_t size,
+	uint8_t(*inb)(uint16_t addr, void *priv),
+	uint16_t(*inw)(uint16_t addr, void *priv),
+	uint32_t(*inl)(uint16_t addr, void *priv),
+	void(*outb)(uint16_t addr, uint8_t  val, void *priv),
+	void(*outw)(uint16_t addr, uint16_t val, void *priv),
+	void(*outl)(uint16_t addr, uint32_t val, void *priv),
+	void *priv)
+{
+	if (base + size > MAX_IO_PORT)
+		return;
+
+	for (int i = 0; i < size; i++) {
+		struct port_handler **pp = &port_handlers[base + i];
+		while (*pp) {
+			struct port_handler *ph = *pp;
+			if (ph->inb == inb && ph->inw == inw && ph->inl == inl &&
+				ph->outb == outb && ph->outw == outw && ph->outl == outl && ph->priv == priv) {
+				*pp = ph->next;
+				xfree(ph);
+				break;
+			}
+			pp = &ph->next;
+		}
+	}
+}
+
+// PCem RTG board I/O registration
+void io_sethandler(uint16_t base, int size,
+	uint8_t(*inb)(uint16_t addr, void *priv),
+	uint16_t(*inw)(uint16_t addr, void *priv),
+	uint32_t(*inl)(uint16_t addr, void *priv),
+	void(*outb)(uint16_t addr, uint8_t  val, void *priv),
+	void(*outw)(uint16_t addr, uint16_t val, void *priv),
+	void(*outl)(uint16_t addr, uint32_t val, void *priv),
+	void *priv)
+{
+	io_sethandler(base, (uint16_t)size, inb, inw, inl, outb, outw, outl, priv);
 }
 
 void io_removehandler(uint16_t base, int size,
@@ -3925,36 +4374,32 @@ void io_removehandler(uint16_t base, int size,
 	void(*outl)(uint16_t addr, uint32_t val, void *priv),
 	void *priv)
 {
-	if (base + size > MAX_IO_PORT)
-		return;
-
-	for (int i = 0; i < size; i++) {
-		int io = base + i;
-		port_inb[io] = NULL;
-		port_inw[io] = NULL;
-		port_inl[io] = NULL;
-		port_outb[io] = NULL;
-		port_outw[io] = NULL;
-		port_outl[io] = NULL;
-	}
+	io_removehandler(base, (uint16_t)size, inb, inw, inl, outb, outw, outl, priv);
 }
 
 static struct
 {
-	void(*get_buffer)(int32_t *buffer, int len, void *p);
+	void(*get_buffer)(int32_t *buffer, uint16_t len, void *p);
 	void *priv;
 } sound_handlers[8];
 
-void sound_add_handler(void(*get_buffer)(int32_t *buffer, int len, void *p), void *p)
+void sound_add_handler(void(*get_buffer)(int32_t *buffer, uint16_t len, void *p), void *p)
 {
 	sound_handlers[sound_handlers_num].get_buffer = get_buffer;
 	sound_handlers[sound_handlers_num].priv = p;
 	sound_handlers_num++;
 }
 
+// FM synthesis runs at the sound rate (see fm_driver_get()), so it is
+// mixed like the other sound.
+void music_add_handler(void(*get_buffer)(int32_t *buffer, uint16_t len, void *p), void *p)
+{
+	sound_add_handler(get_buffer, p);
+}
+
 void sound_speed_changed(bool enable)
 {
-	if (sound_poll_timer.enabled || enable) {
+	if (timer_is_enabled(&sound_poll_timer) || enable) {
 		sound_poll_latch = (uae_u64)((float)TIMER_USEC * (1000000.0f / currprefs.sound_freq));
 		timer_set_delay_u64(&sound_poll_timer, sound_poll_latch);
 	}
@@ -3971,6 +4416,7 @@ void sound_poll(void *priv)
 	}
 
 	sound_pos_global++;
+	music_pos_global++;
 	if (sound_pos_global == SOUNDBUFLEN) {
 		int32_t *p = x86_sndbuffer[x86_sndbuffer_index];
 		memset(p, 0, SOUNDBUFLEN * sizeof(int32_t) * 2);
@@ -3982,6 +4428,7 @@ void sound_poll(void *priv)
 		x86_sndbuffer_filled[x86_sndbuffer_index] = true;
 		x86_sndbuffer_index ^= 1;
 		sound_pos_global = 0;
+		music_pos_global = 0;
 	}
 }
 
@@ -3989,14 +4436,10 @@ void sound_reset()
 {
 	sound_handlers_num = 0;
 	sound_pos_global = 0;
+	music_pos_global = 0;
 	x86_sndbuffer[0] = outbuffer1;
 	x86_sndbuffer[1] = outbuffer2;
 	x86_sndbuffer_filled[0] = x86_sndbuffer_filled[1] = false;
-}
-
-void sound_set_cd_volume(unsigned int l, unsigned int r)
-{
-
 }
 
 void x86_update_sound(float clk)
@@ -4004,7 +4447,7 @@ void x86_update_sound(float clk)
 	struct x86_bridge *xb = bridges[0];
 	x86_base_event_clock = clk;
 	if (xb) {
-		xb->audeventtime = (int)(x86_base_event_clock * CYCLE_UNIT / currprefs.sound_freq + 1);
+		xb->audeventtime = x86_audio_event_time();
 		sound_speed_changed(false);
 	}
 }
@@ -4037,3 +4480,31 @@ bool isa_expansion_init(struct autoconfig_info *aci)
 	aci->zorro = 0;
 	return true;
 }
+
+void x86_outfloppy(int portnum, uae_u8 v)
+{
+	struct x86_bridge *b = bridges[0];
+	outfloppy(b, portnum, v);
+}
+uae_u8 x86_infloppy(int portnum)
+{
+	struct x86_bridge *b = bridges[0];
+	return infloppy(b, portnum);
+}
+void x86_floppy_run(void)
+{
+	check_floppy_delay();
+}
+void x86_initfloppy(X86_INTERRUPT_CALLBACK irq_callback)
+{
+	struct x86_bridge *xb = bridges[0];
+	if (!xb) {
+		xb = x86_bridge_alloc();
+		bridges[0] = xb;
+	}
+	xb->type = -1;
+	xb->irq_callback = irq_callback;
+	floppy_hardreset();
+}
+
+#endif //WITH_X86

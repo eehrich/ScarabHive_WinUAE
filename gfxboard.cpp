@@ -2,8 +2,9 @@
 * UAE - The Un*x Amiga Emulator
 *
 * Cirrus Logic based graphics board emulation
+* 86Box graphics chip glue interface + boards.
 *
-* Copyright 2013 Toni Wilen
+* Copyright 2013-2024 Toni Wilen
 *
 */
 
@@ -32,6 +33,9 @@ static bool memlogw = true;
 
 #include "options.h"
 #include "uae.h"
+
+#include "86box/winuae/86box_video.h"
+
 #include "memory.h"
 #include "debug.h"
 #include "custom.h"
@@ -41,25 +45,15 @@ static bool memlogw = true;
 #include "rommgr.h"
 #include "zfile.h"
 #include "gfxboard.h"
-#include "rommgr.h"
 #include "xwin.h"
 #include "devices.h"
 #include "gfxfilter.h"
-#include "pcem/device.h"
-#include "pcem/vid_s3_virge.h"
-#include "pcem/vid_cl5429.h"
-#include "pcem/vid_s3.h"
-#include "pcem/vid_voodoo_banshee.h"
+#include "flashrom.h"
 #include "pci.h"
 #include "pci_hw.h"
-#include "pcem/pcemglue.h"
 #include "qemuvga/qemuuaeglue.h"
-#include "qemuvga/vga.h"
-
-extern void put_io_pcem(uaecptr, uae_u32, int);
-extern uae_u32 get_io_pcem(uaecptr, int);
-extern void put_mem_pcem(uaecptr, uae_u32, int);
-extern uae_u32 get_mem_pcem(uaecptr, int);
+#include "draco.h"
+#include "autoconf.h"
 
 
 #define MONITOR_SWITCH_DELAY 25
@@ -80,7 +74,7 @@ extern uae_u32 get_mem_pcem(uaecptr, int);
 #define PICASSOIV_VRAM2 0x00800000
 #define PICASSOIV_ROM_OFFSET 0x0200
 #define PICASSOIV_FLASH_OFFSET 0x8000
-#define PICASSOIV_FLASH_BANK 0x8000
+#define PICASSOIV_FLASH_BANK 0x10000
 #define PICASSOIV_MAX_FLASH (GFXBOARD_AUTOCONFIG_SIZE - 32768)
 
 #define PICASSOIV_BANK_UNMAPFLASH 2
@@ -117,12 +111,13 @@ struct gfxboard
 	int configtype;
 	int irq;
 	bool swap;
+	bool hasswitcher;
 	uae_u32 romtype;
 	uae_u8 er_type;
 	struct gfxboard_func *func;
-	device_t *pcemdev;
+	const device_t *gfxchipdev;
 	uae_u8 er_flags;
-	bool pci;
+	int bustype;
 };
 
 #define ISP4() (gb->rbc->rtgmem_type == GFXBOARD_ID_PICASSO4_Z2 || gb->rbc->rtgmem_type == GFXBOARD_ID_PICASSO4_Z3)
@@ -136,91 +131,98 @@ static const struct gfxboard boards[] =
 		GFXBOARD_ID_A2410,
 		_T("A2410 [Zorro II]"), _T("Commodore"), _T("A2410"),
 		1030, 0, 0, 0,
-		0x00000000, 0x00200000, 0x00200000, 0x10000, 0, 0, 2, false,
+		0x00000000, 0x00100000, 0x00100000, 0x10000, 0, 2, 2, false, false,
 		0, 0xc1, &a2410_func
 	},
 	{
 		GFXBOARD_ID_SPECTRUM_Z2,
 		_T("Spectrum 28/24 [Zorro II]"), _T("Great Valley Products"), _T("Spectrum28/24_Z2"),
 		BOARD_MANUFACTURER_SPECTRUM, BOARD_MODEL_MEMORY_SPECTRUM, BOARD_MODEL_REGISTERS_SPECTRUM, 0,
-		0x00000000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5428, 2, 6, true,
+		0x00000000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5428, 2, 6, true, true,
 		0, 0, NULL, &gd5428_swapped_device
 	},
 	{
 		GFXBOARD_ID_SPECTRUM_Z3,
 		_T("Spectrum 28/24 [Zorro III]"), _T("Great Valley Products"), _T("Spectrum28/24_Z3"),
 		BOARD_MANUFACTURER_SPECTRUM, BOARD_MODEL_MEMORY_SPECTRUM, BOARD_MODEL_REGISTERS_SPECTRUM, 0,
-		0x00000000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5428, 3, 6, true,
+		0x00000000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5428, 3, 6, true, true,
 		0, 0, NULL, &gd5428_swapped_device
 	},
 	{
 		GFXBOARD_ID_PICCOLO_Z2,
 		_T("Piccolo [Zorro II]"), _T("Ingenieurbüro Helfrich"), _T("Piccolo_Z2"),
 		BOARD_MANUFACTURER_PICCOLO, BOARD_MODEL_MEMORY_PICCOLO, BOARD_MODEL_REGISTERS_PICCOLO, 0,
-		0x00000000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5426, 2, 6, true,
+		0x00000000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5426, 2, 6, true, true,
 		0, 0, NULL, &gd5426_swapped_device
 	},
 	{
 		GFXBOARD_ID_PICCOLO_Z3,
 		_T("Piccolo [Zorro III]"), _T("Ingenieurbüro Helfrich"), _T("Piccolo_Z3"),
 		BOARD_MANUFACTURER_PICCOLO, BOARD_MODEL_MEMORY_PICCOLO, BOARD_MODEL_REGISTERS_PICCOLO, 0,
-		0x00000000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5426, 3, 6, true,
+		0x00000000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5426, 3, 6, true, true,
 		0, 0, NULL, &gd5426_swapped_device
 	},
 	{
 		GFXBOARD_ID_SD64_Z2,
 		_T("Piccolo SD64 [Zorro II]"), _T("Ingenieurbüro Helfrich"), _T("PiccoloSD64_Z2"),
 		BOARD_MANUFACTURER_PICCOLO, BOARD_MODEL_MEMORY_PICCOLO64, BOARD_MODEL_REGISTERS_PICCOLO64, 0,
-		0x00000000, 0x00200000, 0x00400000, 0x00400000, CIRRUS_ID_CLGD5434, 2, 6, true,
+		0x00000000, 0x00200000, 0x00400000, 0x00400000, CIRRUS_ID_CLGD5434, 2, 6, true, true,
 		0, 0, NULL, &gd5434_vlb_swapped_device
 	},
 	{
 		GFXBOARD_ID_SD64_Z3,
 		_T("Piccolo SD64 [Zorro III]"), _T("Ingenieurbüro Helfrich"), _T("PiccoloSD64_Z3"),
 		BOARD_MANUFACTURER_PICCOLO, BOARD_MODEL_MEMORY_PICCOLO64, BOARD_MODEL_REGISTERS_PICCOLO64, 0,
-		0x00000000, 0x00200000, 0x00400000, 0x00400000, CIRRUS_ID_CLGD5434, 3, 6, true,
+		0x00000000, 0x00200000, 0x00400000, 0x00400000, CIRRUS_ID_CLGD5434, 3, 6, true, true,
 		0, 0, NULL, &gd5434_vlb_swapped_device
 	},
 	{
 		GFXBOARD_ID_CV64_Z3,
 		_T("CyberVision 64 [Zorro III]"), _T("Phase 5"), _T("CV64_Z3"),
 		8512, 34, 0, 0,
-		0x00000000, 0x00200000, 0x00400000, 0x20000000, 0, 3, 2, false,
+		0x00000000, 0x00200000, 0x00400000, 0x20000000, 0, 3, 2, false, true,
 		0, 0, NULL, &s3_cybervision_trio64_device, 0x40
 	},
 	{
 		GFXBOARD_ID_CV643D_Z2,
 		_T("CyberVision 64/3D [Zorro II]"), _T("Phase 5"), _T("CV643D_Z2"),
 		8512, 67, 0, 0,
-		0x00000000, 0x00400000, 0x00400000, 0x00400000, 0, 2, 2, false,
+		0x00000000, 0x00400000, 0x00400000, 0x00400000, 0, 2, 2, false, false,
 		0, 0, NULL, &s3_virge_device, 0xc0
 	},
 	{
 		GFXBOARD_ID_CV643D_Z3,
 		_T("CyberVision 64/3D [Zorro III]"), _T("Phase 5"), _T("CV643D_Z3"),
 		8512, 67, 0, 0,
-		0x00000000, 0x00400000, 0x00400000, 0x10000000, 0, 3, 2, false,
+		0x00000000, 0x00400000, 0x00400000, 0x10000000, 0, 3, 2, false, false,
 		0, 0, NULL, &s3_virge_device, 0x40
+	},
+	{
+		GFXBOARD_ID_PERMEDIA2_PCI,
+		_T("BlizzardVision/CyberVision PPC (Permedia2) [PCI]"), _T("3DLabs"), _T("PERMEDIA2_PCI"),
+		0, 0, 0, 0,
+		0x00000000, 0x00800000, 0x00800000, 0x10000000, 0, BOARD_PCI, -1, false, false,
+		0, 0, NULL, &permedia2_device, 0, GFXBOARD_BUSTYPE_PCI
 	},
 	{
 		GFXBOARD_ID_PICASSO2,
 		_T("Picasso II [Zorro II]"), _T("Village Tronic"), _T("PicassoII"),
 		BOARD_MANUFACTURER_PICASSO, BOARD_MODEL_MEMORY_PICASSOII, BOARD_MODEL_REGISTERS_PICASSOII, 0,
-		0x00020000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5426, 2, 0, false,
+		0x00020000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5426, 2, 0, false, true,
 		0, 0, NULL, &gd5426_device
 	},
 	{
 		GFXBOARD_ID_PICASSO2PLUS,
 		_T("Picasso II+ [Zorro II]"), _T("Village Tronic"), _T("PicassoII+"),
 		BOARD_MANUFACTURER_PICASSO, BOARD_MODEL_MEMORY_PICASSOII, BOARD_MODEL_REGISTERS_PICASSOII, 0,
-		0x00100000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5428, 2, 2, false,
+		0x00100000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5428, 2, 2, false, true,
 		0, 0, NULL, &gd5428_device
 	},
 	{
 		GFXBOARD_ID_PICASSO4_Z2,
 		_T("Picasso IV [Zorro II]"), _T("Village Tronic"), _T("PicassoIV_Z2"),
 		BOARD_MANUFACTURER_PICASSO, BOARD_MODEL_MEMORY_PICASSOIV, BOARD_MODEL_REGISTERS_PICASSOIV, 0,
-		0x00000000, 0x00200000, 0x00400000, 0x00400000, CIRRUS_ID_CLGD5446, 2, 2, false,
+		0x00000000, 0x00200000, 0x00400000, 0x00400000, CIRRUS_ID_CLGD5446, 2, 2, false, true,
 		ROMTYPE_PICASSOIV,
 		0, NULL, &gd5446_device
 	},
@@ -228,16 +230,123 @@ static const struct gfxboard boards[] =
 		GFXBOARD_ID_PICASSO4_Z3,
 		_T("Picasso IV [Zorro III]"), _T("Village Tronic"), _T("PicassoIV_Z3"),
 		BOARD_MANUFACTURER_PICASSO, BOARD_MODEL_MEMORY_PICASSOIV, 0, 0,
-		0x00000000, 0x00400000, 0x00400000, 0x02000000, CIRRUS_ID_CLGD5446, 3, 2, false,
+		0x00000000, 0x00400000, 0x00400000, 0x02000000, CIRRUS_ID_CLGD5446, 3, 2, false, true,
 		ROMTYPE_PICASSOIV,
 		0, NULL, &gd5446_device
+	},
+	{
+		GFXBOARD_ID_RETINA_Z2,
+		_T("Retina [Zorro II]"), _T("MacroSystem"), _T("Retina_Z2"),
+		18260, 6, 0, 0,
+		0x00000000, 0x00100000, 0x00400000, 0x00020000, 0, 2, 2, false, false,
+		0, 0, NULL, &ncr_retina_z2_device
+	},
+	{
+		GFXBOARD_ID_RETINA_Z3,
+		_T("Retina [Zorro III]"), _T("MacroSystem"), _T("Retina_Z3"),
+		18260, 16, 0, 0,
+		0x00000000, 0x00100000, 0x00400000, 0x00400000, 0, 3, 2, false, false,
+		0, 0, NULL, &ncr_retina_z3_device
+	},
+	{
+		GFXBOARD_ID_ALTAIS_Z3,
+		_T("Altais [DracoBus]"), _T("MacroSystem"), _T("Altais"),
+		18260, 19, 0, 0,
+		0x00000000, 0x00400000, 0x00400000, 0x00400000, 0, BOARD_NONAUTOCONFIG_BEFORE, 3, false, true,
+		0, 0, NULL, &ncr_retina_z3_device, 0, GFXBOARD_BUSTYPE_DRACO
+	},
+	{
+		GFXBOARD_ID_MERLIN_Z2,
+		_T("Merlin [Zorro II]"), _T("X-Pert Computer Services"), _T("MerlinZ2"),
+		2117, 3, 4, 0,
+		0x00000000, 0x00200000, 0x00200000, 0x00200000, 0, 2, 6, false, true,
+		ROMTYPE_MERLIN,
+		0, NULL, &et4000w32_merlin_z2_device
+	},
+	{
+		GFXBOARD_ID_MERLIN_Z3,
+		_T("Merlin [Zorro III]"), _T("X-Pert Computer Services"), _T("MerlinZ3"),
+		2117, 3, 4, 0,
+		0x00000000, 0x00200000, 0x00400000, 0x02000000, 0, 3, 6, false, true,
+		ROMTYPE_MERLIN,
+		0, NULL, &et4000w32_merlin_z3_device
+	},
+	{
+		GFXBOARD_ID_GRAFFITY_Z2,
+		_T("Graffity [Zorro II]"), _T("Atéo Concepts"), _T("GraffityZ2"),
+		2092, 34, 33, 0,
+		0x00000000, 0x00100000, 0x00200000, 0x00200000, CIRRUS_ID_CLGD5428, 2, 2, false, true,
+		0, 0, NULL, &gd5428_device
+	},
+	{
+		GFXBOARD_ID_GRAFFITY_Z3,
+		_T("Graffity [Zorro III]"), _T("Atéo Concepts"), _T("GraffityZ3"),
+		2092, 33, 0, 0,
+		0x00000000, 0x00100000, 0x00200000, 0x01000000, CIRRUS_ID_CLGD5428, 3, 2, false, true,
+		0, 0, NULL, &gd5428_device
+	},
+	{
+		GFXBOARD_ID_EGS_110_24,
+		_T("EGS 110/24 [GVP local bus]"), _T("GVP"), _T("EGS_110_24"),
+		2193, 0, 0, 0,
+		0x00000000, 0x00400000, 0x00800000, 0x00800000, 0, BOARD_NONAUTOCONFIG_BEFORE, 2, false, false,
+		0, 0, NULL, &inmos_egs_110_24_device
+	},
+	{
+		GFXBOARD_ID_VISIONA,
+		_T("Visiona [Zorro II]"), _T("X-Pert Computer Services"), _T("Visiona"),
+		2117, 2, 1, 0,
+		0x00000000, 0x00200000, 0x00400000, 0x00400000, 0, 2, 6, false, false,
+		0, 0, NULL, &inmos_visiona_z2_device
+	},
+	{
+		GFXBOARD_ID_RAINBOWIII,
+		_T("Rainbow III [Zorro III]"), _T("Ingenieurbüro Helfrich"), _T("RainbowIII"),
+		2145, 33, 0, 0,
+		0x00000000, 0x00400000, 0x00400000, 0x02000000, 0, 3, 6, false, false,
+		0, 0, NULL, &inmos_rainbow3_z3_device
+	},
+	{
+		GFXBOARD_ID_DOMINO,
+		_T("Domino [Zorro II]"), _T("X-Pert Computer Services"), _T("Domino"),
+		2167, 1, 2, 0,
+		0x00000000, 0x00100000, 0x00100000, 0x00100000, 0, 2, 0, false, false,
+		0, 0, NULL, &et4000_domino_device
+	},
+	{
+		GFXBOARD_ID_PIXEL64,
+		_T("Pixel64 [AteoBus]"), _T("Atéo Concepts"), _T("Pixel64"),
+		2026, 255, 254, 0, // 255: type=$c7 flags=$40, 254: type=$c2 flags=$40 128k, 252: type=$c2 flags=$40, 128k
+		0x00000000, 0x00200000, 0x00200000, 0x00400000, CIRRUS_ID_CLGD5434, 2, 0, false, false,
+		0, 0, NULL, &gd5434_vlb_device
+	},
+	{
+		GFXBOARD_ID_OMNIBUS_ET4000,
+		_T("oMniBus ET4000AX [Zorro II]"), _T("ArMax"), _T("OmnibusET4000"),
+		2181, 0, 0x100, 0,
+		0x00000000, 0x00100000, 0x00100000, 0x00100000, 0, 2, 0, false, false,
+		0, 0, NULL, &et4000_omnibus_device
+	},
+	{
+		GFXBOARD_ID_OMNIBUS_ET4000W32,
+		_T("oMniBus ET4000W32 [Zorro II]"), _T("ArMax"), _T("OmnibusET4000W32"),
+		2181, 0, 0x100, 0,
+		0x00000000, 0x00100000, 0x00100000, 0x00100000, 0, 2, 0, false, false,
+		0, 0, NULL, &et4000w32_omnibus_device
 	},
 	{
 		GFXBOARD_ID_HARLEQUIN,
 		_T("Harlequin [Zorro II]"), _T("ACS"), _T("Harlequin_PAL"),
 		2118, 100, 0, 0,
-		0x00000000, 0x00200000, 0x00200000, 0x10000, 0, 0, 2, false,
+		0x00000000, 0x00200000, 0x00200000, 0x10000, 0, 0, 2, false, false,
 		ROMTYPE_HARLEQUIN, 0xc2, &harlequin_func
+	},
+	{
+		GFXBOARD_ID_RAINBOWII,
+		_T("Rainbow II [Zorro II]"), _T("Ingenieurbüro Helfrich"), _T("RainbowII"),
+		2145, 32, 0, 0,
+		0x00000000, 0x00200000, 0x00200000, 0x00200000, 0, 0, 0, false, false,
+		ROMTYPE_RAINBOWII, 0xc6, &rainbowii_func
 	},
 #if 0
 	{
@@ -251,30 +360,67 @@ static const struct gfxboard boards[] =
 		GFXBOARD_ID_VOODOO3_PCI,
 		_T("Voodoo 3 3000 [PCI]"), _T("3dfx"), _T("V3_3000"),
 		0, 0, 0, 0,
-		0x00000000, 0x01000000, 0x01000000, 0x01000000, 0, 0, -1, false,
+		0x00000000, 0x01000000, 0x01000000, 0x01000000, 0, BOARD_PCI, -1, false, false,
 		ROMTYPE_VOODOO3,
-		0, NULL, &voodoo_3_3000_device, 0, true
+		0, NULL, &voodoo_3_3000_device, 0, GFXBOARD_BUSTYPE_PCI
 	},
 	{
 		GFXBOARD_ID_S3VIRGE_PCI,
 		_T("Virge [PCI]"), _T("S3"), _T("S3VIRGE_PCI"),
 		0, 0, 0, 0,
-		0x00000000, 0x00400000, 0x00400000, 0x10000000, 0, 0, -1, false,
-		0, 0, NULL, &s3_virge_device, 0, true
+		0x00000000, 0x00400000, 0x00400000, 0x10000000, 0, BOARD_PCI, -1, false, false,
+		0, 0, NULL, &s3_virge_device, 0, GFXBOARD_BUSTYPE_PCI
 	},
+	{
+		GFXBOARD_ID_S3TRIO64_PCI,
+		_T("Trio64 [PCI]"), _T("S3"), _T("S3TRIO64_PCI"),
+		0, 0, 0, 0,
+		0x00000000, 0x00200000, 0x00400000, 0x10000000, 0, BOARD_PCI, -1, false, false,
+		0, 0, NULL, &s3_trio64_device, 0, GFXBOARD_BUSTYPE_PCI
+	},
+	{
+		GFXBOARD_ID_MATROX_MILLENNIUM_PCI,
+		_T("Matrox Millennium [PCI]"), _T("Matrox"), _T("Matrox_Millennium"),
+		0, 0, 0, 0,
+		0x00000000, 0x00200000, 0x00400000, 0x10000000, 0, BOARD_PCI, -1, false, false,
+		0, 0, NULL, &millennium_device, 0, GFXBOARD_BUSTYPE_PCI
+	},
+	{
+		GFXBOARD_ID_MATROX_MILLENNIUM_II_PCI,
+		_T("Matrox Millennium II [PCI]"), _T("Matrox"), _T("Matrox_Millennium_II"),
+		0, 0, 0, 0,
+		0x00000000, 0x00200000, 0x01000000, 0x10000000, 0, BOARD_PCI, -1, false, false,
+		0, 0, NULL, &millennium_ii_device, 0, GFXBOARD_BUSTYPE_PCI
+	},
+	{
+		GFXBOARD_ID_MATROX_MYSTIQUE_PCI,
+		_T("Matrox Mystique [PCI]"), _T("Matrox"), _T("Matrox_Mystique"),
+		0, 0, 0, 0,
+		0x00000000, 0x00200000, 0x00800000, 0x10000000, 0, BOARD_PCI, -1, false, false,
+		0, 0, NULL, &mystique_device, 0, GFXBOARD_BUSTYPE_PCI
+	},
+	{
+		GFXBOARD_ID_MATROX_MYSTIQUE220_PCI,
+		_T("Matrox Mystique 220 [PCI]"), _T("Matrox"), _T("Matrox_Mystique220"),
+		0, 0, 0, 0,
+		0x00000000, 0x00200000, 0x00800000, 0x10000000, 0, BOARD_PCI, -1, false, false,
+		0, 0, NULL, &mystique_220_device, 0, GFXBOARD_BUSTYPE_PCI
+	},
+#if 0
+	{
+		GFXBOARD_ID_GD5446_PCI,
+		_T("GD5446 [PCI]"), _T("Cirrus Logic"), _T("GD5446_PCI"),
+		0, 0, 0, 0,
+		0x00000000, 0x00400000, 0x00400000, 0x10000000, 0, BOARD_PCI, -1, false, false,
+		0, 0, NULL, &gd5446_device, 0, GFXBOARD_BUSTYPE_PCI
+	},
+#endif
 	{
 		GFXBOARD_ID_VGA,
-		_T("x86 bridgeboard VGA [ISA]"), _T("x86"), _T("VGA"),
+		_T("x86 Bridgeboard VGA [ISA]"), _T("x86"), _T("VGA"),
 		0, 0, 0, 0,
-		0x00000000, 0x00100000, 0x00200000, 0x00000000, CIRRUS_ID_CLGD5426, 0, 0, false,
+		0x00000000, 0x00100000, 0x00200000, 0x00000000, CIRRUS_ID_CLGD5426, 0, 0, false, false,
 		ROMTYPE_x86_VGA
-	},
-	{
-		GFXBOARD_ID_PIXEL64,
-		_T("Pixel64 [AteoBus]"), _T("Atéo Concepts"), _T("Pixel64"),
-		2026, 255, 254, 0, // 255: type=$c7 flags=$40, 254: type=$c2 flags=$40 128k, 252: type=$c2 flags=$40, 128k
-		0x00000000, 0x00200000, 0x00200000, 0x00400000, CIRRUS_ID_CLGD5434, 2, 0, false,
-		0, 0, NULL, &gd5434_vlb_swapped_device
 	},
 	{
 		NULL
@@ -304,6 +450,7 @@ struct rtggfxboard
 	uae_u8 picassoiv_bank, picassoiv_flifi;
 	uae_u8 p4autoconfig[256];
 	struct zfile *p4rom;
+	void *p4flashrom;
 	bool p4z2;
 	uae_u32 p4_mmiobase;
 	uae_u32 p4_special_mask;
@@ -324,6 +471,9 @@ struct rtggfxboard
 	int resolutionchange;
 	uae_u8 *gfxboard_surface, *fakesurface_surface;
 	bool gfxboard_intreq;
+	bool gfxboard_intreq_status;
+	bool gfxboard_intreq_marked;
+	bool gfxboard_external_interrupt;
 	int gfxboard_intena;
 	bool vram_enabled, vram_offset_enabled;
 	hwaddr vram_offset[2];
@@ -333,6 +483,7 @@ struct rtggfxboard
 	int vga_width, vga_height, vga_width_mult, vga_height_mult;
 	bool vga_refresh_active;
 	int device_settings;
+	uae_u32 extradata[16];
 
 	uae_u32 vgaioregionptr, vgavramregionptr, vgabank0regionptr, vgabank1regionptr;
 
@@ -349,20 +500,20 @@ struct rtggfxboard
 	addrbank gfxboard_bank_registers2;
 	addrbank gfxboard_bank_special;
 
-	addrbank gfxboard_bank_vram_pcem;
-	addrbank gfxboard_bank_vram_normal_pcem;
-	addrbank gfxboard_bank_vram_wordswap_pcem;
-	addrbank gfxboard_bank_vram_longswap_pcem;
-	addrbank gfxboard_bank_vram_cv_1_pcem;
-	addrbank gfxboard_bank_vram_p4z2_pcem;
-	addrbank gfxboard_bank_io_pcem;
-	addrbank gfxboard_bank_io_swap_pcem;
-	addrbank gfxboard_bank_io_swap2_pcem;
-	addrbank gfxboard_bank_pci_pcem;
-	addrbank gfxboard_bank_mmio_pcem;
-	addrbank gfxboard_bank_mmio_wbs_pcem;
-	addrbank gfxboard_bank_mmio_lbs_pcem;
-	addrbank gfxboard_bank_special_pcem;
+	addrbank gfxboard_bank_vram_gfxchip;
+	addrbank gfxboard_bank_vram_normal_gfxchip;
+	addrbank gfxboard_bank_vram_wordswap_gfxchip;
+	addrbank gfxboard_bank_vram_longswap_gfxchip;
+	addrbank gfxboard_bank_vram_cv_1_gfxchip;
+	addrbank gfxboard_bank_vram_p4z2_gfxchip;
+	addrbank gfxboard_bank_io_gfxchip;
+	addrbank gfxboard_bank_io_swap_gfxchip;
+	addrbank gfxboard_bank_io_swap2_gfxchip;
+	addrbank gfxboard_bank_pci_gfxchip;
+	addrbank gfxboard_bank_mmio_gfxchip;
+	addrbank gfxboard_bank_mmio_wbs_gfxchip;
+	addrbank gfxboard_bank_mmio_lbs_gfxchip;
+	addrbank gfxboard_bank_special_gfxchip;
 	addrbank gfxboard_bank_bios;
 
 	addrbank *original_pci_bank;
@@ -374,24 +525,29 @@ struct rtggfxboard
 
 	struct gfxboard_func *func;
 
-	device_t *pcemdev;
-	void *pcemobject; // device_t
-	void *pcemobject2; // svga_t
-	int pcem_mmio_offset;
-	int pcem_mmio_mask;
-	bool pcem_pci_configured;
-	int pcem_data[2];
-	int pcem_vram_offset;
-	int pcem_vram_mask;
-	int pcem_io_mask;
-	int pcem_vblank;
+	const device_t *gfxchipdev;
+	void *gfxchipobject; // device_t
+	void *gfxchipobject2; // svga_t
+	struct gfxchip *gfxchip;
+	struct gfxchip_linear *gfxchip_linear;
+	int gfxchip_pollcnt;
+	int gfxchip_polltoggle;
+	int gfxchip_mmio_offset;
+	int gfxchip_mmio_mask;
+	bool gfxchip_pci_configured;
+	int gfxchip_data[2];
+	int gfxchip_vram_offset;
+	int gfxchip_vram_mask;
+	int gfxchip_io_mask;
+	int gfxchip_vblank;
 	bool p4_revb;
 	uae_u8 *bios;
 	uae_u32 bios_mask;
 	int lfbbyteswapmode;
 	int mmiobyteswapmode;
 	struct pci_board_state *pcibs;
-	bool pcem_direct;
+	bool gfxchip_direct;
+	int lfbbar;
 
 	int width_redraw, height_redraw;
 
@@ -399,9 +555,11 @@ struct rtggfxboard
 };
 
 static struct rtggfxboard rtggfxboards[MAX_RTG_BOARDS];
+static_assert(GFXCHIP_MAX_BOARDS >= MAX_RTG_BOARDS, "86Box chip glue for each RTG board");
 static struct rtggfxboard *only_gfx_board;
 static int rtg_visible[MAX_AMIGADISPLAYS];
 static int rtg_initial[MAX_AMIGADISPLAYS];
+static int initial_done;
 static int total_active_gfx_boards;
 static int vram_ram_a8;
 static DisplaySurface fakesurface;
@@ -416,20 +574,20 @@ DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, nbsmem);
 DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, regs);
 DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboards, regs);
 
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_normal_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_wordswap_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_longswap_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_cv_1_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_p4z2_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, io_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, io_swap_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, io_swap2_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, pci_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, mmio_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, mmio_wbs_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, mmio_lbs_pcem);
-DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, special_pcem);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_normal_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_wordswap_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_longswap_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_cv_1_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, vram_p4z2_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, io_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, io_swap_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, io_swap2_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, pci_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, mmio_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, mmio_wbs_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, mmio_lbs_gfxchip);
+DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, special_gfxchip);
 DECLARE_MEMORY_FUNCTIONS_WITH_SUFFIX(gfxboard, bios);
 
 static const addrbank tmpl_gfxboard_bank_memory = {
@@ -497,114 +655,114 @@ static const addrbank tmpl_gfxboard_bank_special = {
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
 
-static const addrbank tmpl_gfxboard_bank_vram_pcem = {
-	gfxboard_lget_vram_pcem, gfxboard_wget_vram_pcem, gfxboard_bget_vram_pcem,
-	gfxboard_lput_vram_pcem, gfxboard_wput_vram_pcem, gfxboard_bput_vram_pcem,
-	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("PCem SVGA VRAM"),
-	gfxboard_lget_vram_pcem, gfxboard_wget_vram_pcem,
+static const addrbank tmpl_gfxboard_bank_vram_gfxchip = {
+	gfxboard_lget_vram_gfxchip, gfxboard_wget_vram_gfxchip, gfxboard_bget_vram_gfxchip,
+	gfxboard_lput_vram_gfxchip, gfxboard_wput_vram_gfxchip, gfxboard_bput_vram_gfxchip,
+	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("86Box SVGA VRAM"),
+	gfxboard_lget_vram_gfxchip, gfxboard_wget_vram_gfxchip,
 	ABFLAG_RAM | ABFLAG_THREADSAFE | ABFLAG_PPCIOSPACE, S_READ | S_N_ADDR, S_WRITE | S_N_ADDR
 };
 
-static const addrbank tmpl_gfxboard_bank_vram_normal_pcem = {
-	gfxboard_lget_vram_normal_pcem, gfxboard_wget_vram_normal_pcem, gfxboard_bget_vram_normal_pcem,
-	gfxboard_lput_vram_normal_pcem, gfxboard_wput_vram_normal_pcem, gfxboard_bput_vram_normal_pcem,
-	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("PCem SVGA VRAM (NOSWAP)"),
-	gfxboard_lget_vram_normal_pcem, gfxboard_wget_vram_normal_pcem,
+static const addrbank tmpl_gfxboard_bank_vram_normal_gfxchip = {
+	gfxboard_lget_vram_normal_gfxchip, gfxboard_wget_vram_normal_gfxchip, gfxboard_bget_vram_normal_gfxchip,
+	gfxboard_lput_vram_normal_gfxchip, gfxboard_wput_vram_normal_gfxchip, gfxboard_bput_vram_normal_gfxchip,
+	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("86Box SVGA VRAM (NOSWAP)"),
+	gfxboard_lget_vram_normal_gfxchip, gfxboard_wget_vram_normal_gfxchip,
 	ABFLAG_RAM | ABFLAG_THREADSAFE | ABFLAG_PPCIOSPACE, S_READ, S_WRITE
 };
 
-static const addrbank tmpl_gfxboard_bank_vram_wordswap_pcem = {
-	gfxboard_lget_vram_wordswap_pcem, gfxboard_wget_vram_wordswap_pcem, gfxboard_bget_vram_wordswap_pcem,
-	gfxboard_lput_vram_wordswap_pcem, gfxboard_wput_vram_wordswap_pcem, gfxboard_bput_vram_wordswap_pcem,
-	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("PCem SVGA VRAM (WORDSWAP)"),
-	gfxboard_lget_vram_wordswap_pcem, gfxboard_wget_vram_wordswap_pcem,
+static const addrbank tmpl_gfxboard_bank_vram_wordswap_gfxchip = {
+	gfxboard_lget_vram_wordswap_gfxchip, gfxboard_wget_vram_wordswap_gfxchip, gfxboard_bget_vram_wordswap_gfxchip,
+	gfxboard_lput_vram_wordswap_gfxchip, gfxboard_wput_vram_wordswap_gfxchip, gfxboard_bput_vram_wordswap_gfxchip,
+	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("86Box SVGA VRAM (WORDSWAP)"),
+	gfxboard_lget_vram_wordswap_gfxchip, gfxboard_wget_vram_wordswap_gfxchip,
 	ABFLAG_RAM | ABFLAG_THREADSAFE | ABFLAG_PPCIOSPACE, S_READ | S_N_ADDR, S_WRITE | S_N_ADDR
 };
 
-static const addrbank tmpl_gfxboard_bank_vram_longswap_pcem = {
-	gfxboard_lget_vram_longswap_pcem, gfxboard_wget_vram_longswap_pcem, gfxboard_bget_vram_longswap_pcem,
-	gfxboard_lput_vram_longswap_pcem, gfxboard_wput_vram_longswap_pcem, gfxboard_bput_vram_longswap_pcem,
-	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("PCem SVGA VRAM (LONGSWAP)"),
-	gfxboard_lget_vram_longswap_pcem, gfxboard_wget_vram_longswap_pcem,
+static const addrbank tmpl_gfxboard_bank_vram_longswap_gfxchip = {
+	gfxboard_lget_vram_longswap_gfxchip, gfxboard_wget_vram_longswap_gfxchip, gfxboard_bget_vram_longswap_gfxchip,
+	gfxboard_lput_vram_longswap_gfxchip, gfxboard_wput_vram_longswap_gfxchip, gfxboard_bput_vram_longswap_gfxchip,
+	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("86Box SVGA VRAM (LONGSWAP)"),
+	gfxboard_lget_vram_longswap_gfxchip, gfxboard_wget_vram_longswap_gfxchip,
 	ABFLAG_RAM | ABFLAG_THREADSAFE | ABFLAG_PPCIOSPACE, S_READ | S_N_ADDR, S_WRITE | S_N_ADDR
 };
 
-static const addrbank tmpl_gfxboard_bank_vram_cv_1_pcem = {
-	gfxboard_lget_vram_cv_1_pcem, gfxboard_wget_vram_cv_1_pcem, gfxboard_bget_vram_cv_1_pcem,
-	gfxboard_lput_vram_cv_1_pcem, gfxboard_wput_vram_cv_1_pcem, gfxboard_bput_vram_cv_1_pcem,
-	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("PCem SVGA VRAM (CV64)"),
-	gfxboard_lget_vram_cv_1_pcem, gfxboard_wget_vram_cv_1_pcem,
+static const addrbank tmpl_gfxboard_bank_vram_cv_1_gfxchip = {
+	gfxboard_lget_vram_cv_1_gfxchip, gfxboard_wget_vram_cv_1_gfxchip, gfxboard_bget_vram_cv_1_gfxchip,
+	gfxboard_lput_vram_cv_1_gfxchip, gfxboard_wput_vram_cv_1_gfxchip, gfxboard_bput_vram_cv_1_gfxchip,
+	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("86Box SVGA VRAM (CV64)"),
+	gfxboard_lget_vram_cv_1_gfxchip, gfxboard_wget_vram_cv_1_gfxchip,
 	ABFLAG_RAM | ABFLAG_THREADSAFE | ABFLAG_PPCIOSPACE, S_READ | S_N_ADDR, S_WRITE | S_N_ADDR
 };
-static const addrbank tmpl_gfxboard_bank_vram_p4z2_pcem = {
-	gfxboard_lget_vram_p4z2_pcem, gfxboard_wget_vram_p4z2_pcem, gfxboard_bget_vram_p4z2_pcem,
-	gfxboard_lput_vram_p4z2_pcem, gfxboard_wput_vram_p4z2_pcem, gfxboard_bput_vram_p4z2_pcem,
-	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("PCem SVGA VRAM (PIVZ2)"),
-	gfxboard_lget_vram_p4z2_pcem, gfxboard_wget_vram_p4z2_pcem,
+static const addrbank tmpl_gfxboard_bank_vram_p4z2_gfxchip = {
+	gfxboard_lget_vram_p4z2_gfxchip, gfxboard_wget_vram_p4z2_gfxchip, gfxboard_bget_vram_p4z2_gfxchip,
+	gfxboard_lput_vram_p4z2_gfxchip, gfxboard_wput_vram_p4z2_gfxchip, gfxboard_bput_vram_p4z2_gfxchip,
+	gfxboard_xlate, gfxboard_check, NULL, NULL, _T("86Box SVGA VRAM (PIVZ2)"),
+	gfxboard_lget_vram_p4z2_gfxchip, gfxboard_wget_vram_p4z2_gfxchip,
 	ABFLAG_RAM | ABFLAG_THREADSAFE | ABFLAG_PPCIOSPACE, S_READ | S_N_ADDR, S_WRITE | S_N_ADDR
 };
 
-static const addrbank tmpl_gfxboard_bank_io_pcem = {
-	gfxboard_lget_io_pcem, gfxboard_wget_io_pcem, gfxboard_bget_io_pcem,
-	gfxboard_lput_io_pcem, gfxboard_wput_io_pcem, gfxboard_bput_io_pcem,
-	default_xlate, default_check, NULL, NULL, _T("PCem SVGA IO SWAP"),
+static const addrbank tmpl_gfxboard_bank_io_gfxchip = {
+	gfxboard_lget_io_gfxchip, gfxboard_wget_io_gfxchip, gfxboard_bget_io_gfxchip,
+	gfxboard_lput_io_gfxchip, gfxboard_wput_io_gfxchip, gfxboard_bput_io_gfxchip,
+	default_xlate, default_check, NULL, NULL, _T("86Box SVGA IO SWAP"),
 	dummy_lgeti, dummy_wgeti,
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
 
-static const addrbank tmpl_gfxboard_bank_io_swap_pcem = {
-	gfxboard_lget_io_swap_pcem, gfxboard_wget_io_swap_pcem, gfxboard_bget_io_swap_pcem,
-	gfxboard_lput_io_swap_pcem, gfxboard_wput_io_swap_pcem, gfxboard_bput_io_swap_pcem,
-	default_xlate, default_check, NULL, NULL, _T("PCem SVGA IO SWAP"),
+static const addrbank tmpl_gfxboard_bank_io_swap_gfxchip = {
+	gfxboard_lget_io_swap_gfxchip, gfxboard_wget_io_swap_gfxchip, gfxboard_bget_io_swap_gfxchip,
+	gfxboard_lput_io_swap_gfxchip, gfxboard_wput_io_swap_gfxchip, gfxboard_bput_io_swap_gfxchip,
+	default_xlate, default_check, NULL, NULL, _T("86Box SVGA IO SWAP"),
 	dummy_lgeti, dummy_wgeti,
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
 
-static const addrbank tmpl_gfxboard_bank_io_swap2_pcem = {
-	gfxboard_lget_io_swap2_pcem, gfxboard_wget_io_swap2_pcem, gfxboard_bget_io_swap2_pcem,
-	gfxboard_lput_io_swap2_pcem, gfxboard_wput_io_swap2_pcem, gfxboard_bput_io_swap2_pcem,
-	default_xlate, default_check, NULL, NULL, _T("PCem SVGA IO SWAP2"),
+static const addrbank tmpl_gfxboard_bank_io_swap2_gfxchip = {
+	gfxboard_lget_io_swap2_gfxchip, gfxboard_wget_io_swap2_gfxchip, gfxboard_bget_io_swap2_gfxchip,
+	gfxboard_lput_io_swap2_gfxchip, gfxboard_wput_io_swap2_gfxchip, gfxboard_bput_io_swap2_gfxchip,
+	default_xlate, default_check, NULL, NULL, _T("86Box SVGA IO SWAP2"),
 	dummy_lgeti, dummy_wgeti,
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
 
-static const addrbank tmpl_gfxboard_bank_pci_pcem = {
-	gfxboard_lget_pci_pcem, gfxboard_wget_pci_pcem, gfxboard_bget_pci_pcem,
-	gfxboard_lput_pci_pcem, gfxboard_wput_pci_pcem, gfxboard_bput_pci_pcem,
-	default_xlate, default_check, NULL, NULL, _T("PCem SVGA PCI"),
+static const addrbank tmpl_gfxboard_bank_pci_gfxchip = {
+	gfxboard_lget_pci_gfxchip, gfxboard_wget_pci_gfxchip, gfxboard_bget_pci_gfxchip,
+	gfxboard_lput_pci_gfxchip, gfxboard_wput_pci_gfxchip, gfxboard_bput_pci_gfxchip,
+	default_xlate, default_check, NULL, NULL, _T("86Box SVGA PCI"),
 	dummy_lgeti, dummy_wgeti,
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
 
-static const addrbank tmpl_gfxboard_bank_mmio_pcem = {
-	gfxboard_lget_mmio_pcem, gfxboard_wget_mmio_pcem, gfxboard_bget_mmio_pcem,
-	gfxboard_lput_mmio_pcem, gfxboard_wput_mmio_pcem, gfxboard_bput_mmio_pcem,
-	default_xlate, default_check, NULL, NULL, _T("PCem SVGA MMIO"),
+static const addrbank tmpl_gfxboard_bank_mmio_gfxchip = {
+	gfxboard_lget_mmio_gfxchip, gfxboard_wget_mmio_gfxchip, gfxboard_bget_mmio_gfxchip,
+	gfxboard_lput_mmio_gfxchip, gfxboard_wput_mmio_gfxchip, gfxboard_bput_mmio_gfxchip,
+	default_xlate, default_check, NULL, NULL, _T("86Box SVGA MMIO"),
 	dummy_lgeti, dummy_wgeti,
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
 
-static const addrbank tmpl_gfxboard_bank_mmio_wbs_pcem = {
-	gfxboard_lget_mmio_wbs_pcem, gfxboard_wget_mmio_wbs_pcem, gfxboard_bget_mmio_wbs_pcem,
-	gfxboard_lput_mmio_wbs_pcem, gfxboard_wput_mmio_wbs_pcem, gfxboard_bput_mmio_wbs_pcem,
-	default_xlate, default_check, NULL, NULL, _T("PCem SVGA MMIO WORDSWAP"),
+static const addrbank tmpl_gfxboard_bank_mmio_wbs_gfxchip = {
+	gfxboard_lget_mmio_wbs_gfxchip, gfxboard_wget_mmio_wbs_gfxchip, gfxboard_bget_mmio_wbs_gfxchip,
+	gfxboard_lput_mmio_wbs_gfxchip, gfxboard_wput_mmio_wbs_gfxchip, gfxboard_bput_mmio_wbs_gfxchip,
+	default_xlate, default_check, NULL, NULL, _T("86Box SVGA MMIO WORDSWAP"),
 	dummy_lgeti, dummy_wgeti,
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
 
-static const addrbank tmpl_gfxboard_bank_mmio_lbs_pcem = {
-	gfxboard_lget_mmio_lbs_pcem, gfxboard_wget_mmio_lbs_pcem, gfxboard_bget_mmio_lbs_pcem,
-	gfxboard_lput_mmio_lbs_pcem, gfxboard_wput_mmio_lbs_pcem, gfxboard_bput_mmio_lbs_pcem,
-	default_xlate, default_check, NULL, NULL, _T("PCem SVGA MMIO WORDSWAP"),
+static const addrbank tmpl_gfxboard_bank_mmio_lbs_gfxchip = {
+	gfxboard_lget_mmio_lbs_gfxchip, gfxboard_wget_mmio_lbs_gfxchip, gfxboard_bget_mmio_lbs_gfxchip,
+	gfxboard_lput_mmio_lbs_gfxchip, gfxboard_wput_mmio_lbs_gfxchip, gfxboard_bput_mmio_lbs_gfxchip,
+	default_xlate, default_check, NULL, NULL, _T("86Box SVGA MMIO WORDSWAP"),
 	dummy_lgeti, dummy_wgeti,
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
 
 
-static const addrbank tmpl_gfxboard_bank_special_pcem = {
-	gfxboard_lget_special_pcem, gfxboard_wget_special_pcem, gfxboard_bget_special_pcem,
-	gfxboard_lput_special_pcem, gfxboard_wput_special_pcem, gfxboard_bput_special_pcem,
-	default_xlate, default_check, NULL, NULL, _T("PCem SVGA SPC"),
+static const addrbank tmpl_gfxboard_bank_special_gfxchip = {
+	gfxboard_lget_special_gfxchip, gfxboard_wget_special_gfxchip, gfxboard_bget_special_gfxchip,
+	gfxboard_lput_special_gfxchip, gfxboard_wput_special_gfxchip, gfxboard_bput_special_gfxchip,
+	default_xlate, default_check, NULL, NULL, _T("86Box SVGA SPC"),
 	dummy_lgeti, dummy_wgeti,
 	ABFLAG_IO | ABFLAG_SAFE, S_READ, S_WRITE
 };
@@ -674,89 +832,83 @@ void gfxboard_free_vram(int index)
 		vram_ram_a8 = 0;
 }
 
-extern uae_u8 *getpcembuffer32(int, int, int);
-extern int svga_get_vtotal(void *p);
-extern int svga_poll(void *p);
-extern void voodoo_callback(void *p);
-
-// PCEM
-static void pcem_flush(struct rtggfxboard* gb, int index)
+// 86Box graphics chip glue
+static void gfxchip_flush(struct rtggfxboard* gb, int index)
 {
-	if (gb->pcem_direct) {
+	if (gb->gfxchip_direct) {
 		uae_u8 **buf;
 		uae_u8 *start;
 		int cnt = picasso_getwritewatch(index, gb->vram_start_offset, &buf, &start);
 		if (cnt < 0) {
-			gb->pcemdev->force_redraw(gb->pcemobject);
+			gfxchip_device_force_redraw(gb->gfxchip);
 		} else {
 			for (int i = 0; i < cnt; i++) {
 				int offset = (int)(buf[i] - start);
-				pcem_linear_mark(offset);
+				gfxchip_linear_mark(gb->gfxchip, offset);
 			}
 		}
 	}
 }
 
-void video_blit_memtoscreen(int x, int y, int y1, int y2, int w, int h)
+void gfxboard_blit(int x, int y, int y1, int y2, int w, int h, void *p)
 {
-	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
-		struct rtggfxboard *gb = &rtggfxboards[i];
-		if (gb->pcemdev && gb->pcemobject) {
-			pcem_flush(gb, i);
-			if (rtg_visible[gb->monitor_id] >= 0 && gb->monswitch_delay == 0 && gb->monswitch_current == gb->monswitch_new) {
-				if (gb->gfxboard_surface == NULL) {
-					gb->gfxboard_surface = gfx_lock_picasso(gb->monitor_id, false);
-				}
-				if (gb->gfxboard_surface) {
-					struct picasso_vidbuf_description *vidinfo = &picasso_vidinfo[gb->monitor_id];
-					if (w != gb->width_redraw || h != gb->height_redraw) {
-						for (int y = 0; y < vidinfo->height; y++) {
-							uae_u8 *d = gb->gfxboard_surface + y * vidinfo->rowbytes;
-							if (y < h) {
-								if (vidinfo->width > w) {
-									memset(d + w * vidinfo->pixbytes, 0, (vidinfo->width - w) * vidinfo->pixbytes);
-								}
-							} else {
-								memset(d, 0, vidinfo->width * vidinfo->pixbytes);
-							}
+	struct rtggfxboard *gb = (struct rtggfxboard *)p;
+	int i = (int)(gb - rtggfxboards);
+	if (!gb->gfxchip) {
+		return;
+	}
+	gfxchip_flush(gb, i);
+	if (rtg_visible[gb->monitor_id] == i && gb->monswitch_delay == 0 && gb->monswitch_current == gb->monswitch_new) {
+		if (gb->gfxboard_surface == NULL) {
+			gb->gfxboard_surface = gfx_lock_picasso(gb->monitor_id, false);
+		}
+		if (gb->gfxboard_surface) {
+			struct picasso_vidbuf_description *vidinfo = &picasso_vidinfo[gb->monitor_id];
+			if (w != gb->width_redraw || h != gb->height_redraw) {
+				for (int y = 0; y < vidinfo->maxheight; y++) {
+					uae_u8 *d = gb->gfxboard_surface + y * vidinfo->rowbytes;
+					if (y < h) {
+						if (vidinfo->maxwidth > w) {
+							memset(d + w * vidinfo->pixbytes, 0, (vidinfo->maxwidth - w) * vidinfo->pixbytes);
 						}
-						gb->width_redraw = w;
-						gb->height_redraw = h;
-						y1 = 0;
-						y2 = h;
-					}
-					for (int yy = y1; yy < y2 && yy < vidinfo->height; yy++) {
-						uae_u8 *d = gb->gfxboard_surface + yy * vidinfo->rowbytes;
-						uae_u8 *s = getpcembuffer32(x, y, yy);
-						int ww = w > vidinfo->width ? vidinfo->width : w;
-						memcpy(d, s, ww * vidinfo->pixbytes);
+					} else {
+						memset(d, 0, vidinfo->maxwidth * vidinfo->pixbytes);
 					}
 				}
+				gb->width_redraw = w;
+				gb->height_redraw = h;
+				y1 = 0;
+				y2 = h;
 			}
-			if (gb->pcem_direct) {
-				picasso_getwritewatch(i, 0, NULL, NULL);
+			for (int yy = y1; yy < y2 && yy < vidinfo->maxheight; yy++) {
+				uae_u8 *d = gb->gfxboard_surface + yy * vidinfo->rowbytes;
+				uae_u8 *s = gfxchip_getbuffer32(gb->gfxchip, x, y, yy);
+				int ww = w > vidinfo->maxwidth ? vidinfo->maxwidth : w;
+				memcpy(d, s, ww * vidinfo->pixbytes);
 			}
 		}
 	}
+	if (gb->gfxchip_direct) {
+		picasso_getwritewatch(i, 0, NULL, NULL);
+	}
 }
 
-static int gfxboard_pcem_poll(struct rtggfxboard *gb)
+static int gfxboard_gfxchip_poll(struct rtggfxboard *gb)
 {
-	static int toggle;
 	if (!gb->vram)
 		return 0;
 	// 1, 3, 1, 3,.. because some software needs to see hsync period.
-	int v = svga_poll(gb->pcemobject2);
-	if (toggle) {
+	int v = gfxchip_poll(gb->gfxchip);
+	if (gb->gfxchip_polltoggle) {
 		if (!v) {
-			v |= svga_poll(gb->pcemobject2);
+			v |= gfxchip_poll(gb->gfxchip);
 			if (!v) {
-				v |= svga_poll(gb->pcemobject2);
+				v |= gfxchip_poll(gb->gfxchip);
 			}
 		}
-		toggle = 0;
+		gb->gfxchip_polltoggle = 0;
 	} else {
-		toggle = 1;
+		gb->gfxchip_polltoggle = 1;
 	}
 	return v;
 }
@@ -765,15 +917,26 @@ static void gfxboard_rethink(void)
 {
 	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
 		struct rtggfxboard *gb = &rtggfxboards[i];
-		if (gb->pcemdev && gb->pcemobject && gb->gfxboard_intreq && gb->gfxboard_intena) {
+		if (gb->gfxchipdev && gb->gfxchipobject) {
 			int irq = 0;
-			if (gb->board->irq > 0) {
-				if (gb->board->irq == 2 && gb->gfxboard_intena != 6)
-					irq = 2;
-				else
-					irq = 6;
-				if (irq > 0) {
-					safe_interrupt_set(IRQ_SOURCE_GFX, gb->monitor_id, irq == 6);
+			if (gb->board->bustype == GFXBOARD_BUSTYPE_DRACO) {
+#ifdef WITH_DRACO
+				void draco_svga_irq(bool state);
+				draco_svga_irq(gb->gfxboard_intreq);
+#endif
+			} else if (gb->gfxboard_intena) {
+				bool intreq = gb->gfxboard_intreq;
+				if (gb->gfxboard_external_interrupt) {
+					intreq |= gb->gfxboard_intreq_marked;
+				}
+				if (intreq) {
+					if (gb->board->irq == 2 && gb->gfxboard_intena != 6)
+						irq = 2;
+					else
+						irq = 6;
+					if (irq > 0) {
+						safe_interrupt_set(IRQ_SOURCE_GFX, gb->monitor_id, irq == 6);
+					}
 				}
 			}
 		}
@@ -791,24 +954,52 @@ static void gfxboard_hsync_handler(void)
 		if (gb->func && gb->userdata) {
 			gb->func->hsync(gb->userdata);
 		}
-		if (gb->pcemdev && gb->pcemobject2 && !gb->pcem_vblank) {
-			static int pollcnt;
-			int total = svga_get_vtotal(gb->pcemobject2);
+		if (gb->gfxchip && gb->gfxchipobject2 && !gb->gfxchip_vblank) {
+			int pollcnt = gb->gfxchip_pollcnt;
+			bool pirq = gb->gfxboard_intreq_status;
+			int total = svga_get_vtotal(gb->gfxchipobject2);
 			if (total <= 0)
 				total = p96syncrate;
 			int pollsize = (total << 8) / p96syncrate;
 			pollcnt += pollsize;
 			while (pollcnt >= 256) {
-				if (gfxboard_pcem_poll(gb)) {
-					gb->pcem_vblank = 1;
+				if (gfxboard_gfxchip_poll(gb)) {
+					gb->gfxchip_vblank = 1;
+					pollcnt &= 0xff;
+					break;
+				}
+				bool nirq = gb->gfxboard_intreq_status;
+				// exit immediately if new interrupt was generated. It might be used for screen split.
+				if (!pirq && nirq) {
 					pollcnt &= 0xff;
 					break;
 				}
 				pollcnt -= 256;
 			}
+			gb->gfxchip_pollcnt = pollcnt;
 		}
 	}
-	pcemglue_hsync();
+	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
+		struct rtggfxboard *gb = &rtggfxboards[i];
+		if (gb->gfxchip) {
+			gfxchip_hsync(gb->gfxchip);
+		}
+	}
+}
+
+static void init_initial(struct rtggfxboard *gb)
+{
+	if (initial_done) {
+		return;
+	}
+	if (gb->vram && gb->rbc->initial_active && rtg_visible[gb->monitor_id] < 0 && rtg_initial[gb->monitor_id] >= 0) {
+		int init = rtg_initial[gb->monitor_id];
+		if (gfxboard_toggle(gb->monitor_id, 0, 0) >= 0) {
+			initial_done = 1;
+		} else {
+			rtg_initial[gb->monitor_id] = init;
+		}
+	}
 }
 
 static void reinit_vram(struct rtggfxboard *gb, uaecptr vram, bool direct)
@@ -829,12 +1020,10 @@ static void reinit_vram(struct rtggfxboard *gb, uaecptr vram, bool direct)
 	gb->vramrealstart = gb->vram;
 	gb->vram += gb->vram_start_offset;
 	gb->vramend += gb->vram_start_offset;
-	if (gb->pcemdev) {
-		void svga_setvram(void *p, uint8_t *vram);
-		svga_setvram(gb->pcemobject2, gb->vram);
+	if (gb->gfxchipdev) {
+		svga_setvram(gb->gfxchipobject2, gb->vram);
 		if (gb->rbc->rtgmem_type == GFXBOARD_ID_VOODOO3_PCI || gb->rbc->rtgmem_type == GFXBOARD_ID_VOODOO5_PCI) {
-			void voodoo_update_vram(void *p);
-			voodoo_update_vram(gb->pcemobject);
+			voodoo_update_vram(gb->gfxchipobject);
 		}
 	}
 }
@@ -869,11 +1058,11 @@ static void init_board (struct rtggfxboard *gb)
 	gb->vram_offset_enabled = false;
 	gb->gfxmem_bank->reserved_size = vramsize;
 	gb->gfxmem_bank->start = gb->gfxboardmem_start;
-	if (gb->board->manufacturer) {
+	if (gb->board->manufacturer && gb->board->banksize >= 0x40000) {
 		gb->gfxmem_bank->flags |= ABFLAG_ALLOCINDIRECT | ABFLAG_PPCIOSPACE;
 		gb->gfxmem_bank->label = _T("*");
 		mapped_malloc(gb->gfxmem_bank);
-	} else if (gb->board->pci) {
+	} else if (gb->board->bustype == GFXBOARD_BUSTYPE_PCI) {
 		// We don't know VRAM address until PCI bridge and
 		// PCI display card's BARs have been initialized
 		;
@@ -896,7 +1085,7 @@ static void init_board (struct rtggfxboard *gb)
 	//gb->gfxmem_bank->baseaddr = gb->vram;
 	// restore original value because this is checked against
 	// configured size in expansion.cpp
-	if (!gb->board->pci) {
+	if (!gb->board->bustype) {
 		gb->gfxmem_bank->allocated_size = rbc->rtgmem_size;
 		gb->gfxmem_bank->reserved_size = rbc->rtgmem_size;
 	}
@@ -922,19 +1111,30 @@ static void init_board (struct rtggfxboard *gb)
 	if (chiptype) {
 		cirrus_init_common(&gb->vga, chiptype, 0, NULL, NULL, gb->board->manufacturer == 0, gb->board->romtype == ROMTYPE_x86_VGA);
 	}
-	gb->pcemdev = gb->board->pcemdev;
-	gb->pcem_pci_configured = false;
-	if (gb->pcemdev) {
-		extern void initpcemvideo(void*, bool);
-		extern void *svga_get_object(void);
-		initpcemvideo(gb, gb->board->swap);
-		gb->pcemobject = gb->pcemdev->init();
-		gb->pcemobject2 = svga_get_object();
+	gb->gfxchipdev = gb->board->gfxchipdev;
+	gb->gfxchip_pci_configured = false;
+	if (gb->gfxchipdev) {
+		gb->gfxchip = gfxchip_device_init(gb->gfxchipdev, gb, gb->rbc->rtg_index, gb->board->swap, &gb->gfxchipobject, &gb->gfxchipobject2);
+		gb->gfxchip_linear = gb->gfxchip ? gfxchip_get_linear(gb->gfxchip) : NULL;
+		gb->gfxchip_pollcnt = 0;
+		gb->gfxchip_polltoggle = 0;
 	}
 	picasso_allocatewritewatch(gb->rbc->rtg_index, gb->rbc->rtgmem_size);
 
 	device_add_hsync(gfxboard_hsync_handler);
 	device_add_rethink(gfxboard_rethink);
+}
+
+static void merlin_init(struct rtggfxboard *gb)
+{
+	struct boardromconfig *brc = get_device_rom(&currprefs, ROMTYPE_MERLIN, 0, NULL);
+	if (brc) {
+		const TCHAR *ser = brc->roms[0].configtext;
+		gb->extradata[0] = _tstol(ser);
+	} else {
+		gb->extradata[0] = 1;
+	}
+	gb->extradata[0] ^= 0x5554452A;
 }
 
 static int GetBytesPerPixel(RGBFTYPE RGBfmt)
@@ -1006,10 +1206,13 @@ static void gfxboard_free_slot2(struct rtggfxboard *gb)
 		ad->picasso_requested_on = false;
 		set_config_changed();
 	}
-	if (gb->pcemdev) {
-		if (gb->pcemobject) {
-			gb->pcemdev->close(gb->pcemobject);
-			gb->pcemobject = NULL;
+	if (gb->gfxchipdev) {
+		if (gb->gfxchip) {
+			gfxchip_device_close(gb->gfxchip);
+			gb->gfxchip = NULL;
+			gb->gfxchip_linear = NULL;
+			gb->gfxchipobject = NULL;
+			gb->gfxchipobject2 = NULL;
 		}
 	}
 	gb->userdata = NULL;
@@ -1049,13 +1252,13 @@ static int gfx_temp_bank_idx;
 static uae_u32 REGPARAM2 gtb_wget(uaecptr addr)
 {
 	struct rtggfxboard *gb = &rtggfxboards[gfx_temp_bank_idx];
-	addr &= gb->banksize_mask;
+	addr &= 0xffff;
 	return 0;
 }
 static uae_u32 REGPARAM2 gtb_bget(uaecptr addr)
 {
 	struct rtggfxboard *gb = &rtggfxboards[gfx_temp_bank_idx];
-	addr &= gb->banksize_mask;
+	addr &= 0xffff;
 	if (addr < GFXBOARD_AUTOCONFIG_SIZE)
 		return gb->automemory[addr];
 	return 0xff;
@@ -1064,7 +1267,7 @@ static void REGPARAM2 gtb_bput(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = &rtggfxboards[gfx_temp_bank_idx];
 	b &= 0xff;
-	addr &= gb->banksize_mask;
+	addr &= 0xffff;
 	if (addr == 0x48) {
 		gfx_temp_bank_idx++;
 		map_banks_z2(gb->gfxmem_bank, expamem_board_pointer >> 16, expamem_board_size >> 16);
@@ -1081,7 +1284,7 @@ static void REGPARAM2 gtb_wput(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = &rtggfxboards[gfx_temp_bank_idx];
 	b &= 0xffff;
-	addr &= gb->banksize_mask;
+	addr &= 0xffff;
 	if (addr == 0x44) {
 		gfx_temp_bank_idx++;
 		map_banks_z3(gb->gfxmem_bank, expamem_board_pointer >> 16, expamem_board_size >> 16);
@@ -1107,7 +1310,7 @@ bool gfxboard_init_board(struct autoconfig_info *aci)
 		return false;
 	struct rtggfxboard *gb = &rtggfxboards[aci->devnum];
 	gb->func = gfxb->func;
-	gb->pcemdev = gfxb->pcemdev;
+	gb->gfxchipdev = gfxb->gfxchipdev;
 	gb->monitor_id = aci->prefs->rtgboards[aci->devnum].monitor_id;
 	memset(aci->autoconfig_bytes, 0xff, sizeof aci->autoconfig_bytes);
 	if (!gb->automemory)
@@ -1148,7 +1351,7 @@ bool gfxboard_init_board(struct autoconfig_info *aci)
 
 static void vga_update_size_ext(struct rtggfxboard *gb)
 {
-	if (!gb->pcemdev) {
+	if (!gb->gfxchipdev) {
 		// this forces qemu_console_resize() call
 		gb->vga.vga.graphic_mode = -1;
 		gb->vga.vga.monid = gb->monitor_id;
@@ -1159,13 +1362,16 @@ static void vga_update_size_ext(struct rtggfxboard *gb)
 static void gfxboard_set_fullrefresh(struct rtggfxboard *gb, int cnt)
 {
 	gb->fullrefresh = cnt;
+	if (gb->func) {
+		gb->func->refresh(gb->userdata);
+	}
 }
 
 static bool gfxboard_setmode_ext(struct rtggfxboard *gb)
 {
 	int bpp;
 
-	if (gb->pcemdev) {
+	if (gb->gfxchipdev) {
 		bpp = 32;
 	} else {
 		bpp = gb->vga.vga.get_bpp(&gb->vga.vga);
@@ -1208,6 +1414,22 @@ bool gfxboard_set(int monid, bool rtg)
 	return r;
 }
 
+int gfxboard_monitor_visible(struct rtgboardconfig *rbc)
+{
+	if (rbc->rtgmem_type < GFXBOARD_HARDWARE) {
+		struct amigadisplay *ad = &adisplays[rbc->monitor_id];
+		if (ad->picasso_on) {
+			return rbc->monitor_id;
+		}
+	} else {
+		int monid = rbc->monitor_id;
+		if (rtg_visible[monid] >= 0) {
+			return monid;
+		}
+	}
+	return -1;
+}
+
 void gfxboard_rtg_disable(int monid, int index)
 {
 	if (monid > 0)
@@ -1235,6 +1457,18 @@ bool gfxboard_rtg_enable_initial(int monid, int index)
 	return true;
 }
 
+bool gfxboard_switch_away(int monid)
+{
+	if (!monid) {
+		struct amigadisplay *ad = &adisplays[monid];
+		if (ad->picasso_requested_on) {
+			ad->picasso_requested_on = false;
+			set_config_changed();
+		}
+		return true;
+	}
+	return false;
+}
 
 int gfxboard_toggle(int monid, int index, int log)
 {
@@ -1295,7 +1529,7 @@ static bool gfxboard_checkchanged(struct rtggfxboard *gb)
 {
 	struct picasso96_state_struct *state = &picasso96_state[gb->monitor_id];
 	int bpp;
-	if (gb->pcemdev) {
+	if (gb->gfxchipdev) {
 		bpp = 32;
 	} else {
 		bpp = gb->vga.vga.get_bpp(&gb->vga.vga);
@@ -1457,14 +1691,17 @@ void gfxboard_intreq(void *p, int act, bool safe)
 	struct rtggfxboard *gb = (struct rtggfxboard*)p;
 	if (act) {
 		if (gb->board->irq && gb->gfxboard_intena) {
+			gb->gfxboard_intreq_status = true;
 			if (gb->board->irq > 0) {
 				gb->gfxboard_intreq = 1;
+				gb->gfxboard_intreq_marked = 1;
 			} else {
 				gb->pcibs->irq_callback(gb->pcibs, true);
 			}
 		}
 	} else {
 		gb->gfxboard_intreq = 0;
+		gb->gfxboard_intreq_status = false;
 		if (gb->board->irq < 0) {
 			gb->pcibs->irq_callback(gb->pcibs, false);
 		}
@@ -1478,6 +1715,8 @@ void gfxboard_vsync_handler(bool full_redraw_required, bool redraw_required)
 		struct rtggfxboard *gb = &rtggfxboards[i];
 		struct amigadisplay *ad = &adisplays[gb->monitor_id];
 		struct picasso96_state_struct *state = &picasso96_state[gb->monitor_id];
+
+		init_initial(gb);
 
 		if (gb->func) {
 
@@ -1500,36 +1739,39 @@ void gfxboard_vsync_handler(bool full_redraw_required, bool redraw_required)
 
 		} else 	if (gb->configured_mem > 0 && gb->configured_regs > 0) {
 
-			if (gb->pcemdev) {
+			if (gb->gfxchipdev) {
 				static int fcount;
-				if (!gb->pcem_vblank && gb->pcemobject2) {
-					int max = svga_get_vtotal(gb->pcemobject2);
+				if (!gb->gfxchip_vblank && gb->gfxchipobject2) {
+					int max = svga_get_vtotal(gb->gfxchipobject2);
 					while (max-- > 0) {
-						if (gfxboard_pcem_poll(gb))
+						if (gfxboard_gfxchip_poll(gb))
 							break;
 					}
 				}
-				gb->pcem_vblank = 0;
+				gb->gfxchip_vblank = 0;
 				extern int console_logging;
+#if 0
 				if (console_logging) {
 					fcount++;
 					if ((fcount % 50) == 0) {
-						if (gb->pcemobject && gb->pcemdev->add_status_info) {
+						if (gb->gfxchipobject && gb->gfxchipdev->add_status_info) {
 							char txt[1024];
 							txt[0] = 0;
-							gb->pcemdev->add_status_info(txt, sizeof(txt), gb->pcemobject);
+							gb->gfxchipdev->add_status_info(txt, sizeof(txt), gb->gfxchipobject);
 							TCHAR *s = au(txt);
 							write_log(_T("%s"), s);
 							xfree(s);
 						}
 					}
 				}
-				if (gb->board->pci && gb->vram) {
-					bool svga_on(void *p);
-					bool on = svga_on(gb->pcemobject2);
+#endif
+				if (((!gb->board->hasswitcher && gb->rbc->autoswitch) || gb->board->id == GFXBOARD_ID_ALTAIS_Z3) && gb->vram) {
+					bool on = svga_on(gb->gfxchipobject2);
 					set_monswitch(gb, on);
 				}
 			}
+
+			gfxboard_unlock(gb);
 
 			if (gb->monswitch_keep_trying) {
 				vga_update_size_ext(gb);
@@ -1562,10 +1804,7 @@ void gfxboard_vsync_handler(bool full_redraw_required, bool redraw_required)
 								}
 							}
 						} else {
-							if (ad->picasso_requested_on) {
-								ad->picasso_requested_on = false;
-								set_config_changed();
-							}
+							gfxboard_switch_away(gb->monitor_id);
 						}
 					}
 				}
@@ -1573,7 +1812,7 @@ void gfxboard_vsync_handler(bool full_redraw_required, bool redraw_required)
 				gb->monswitch_delay = 0;
 			}
 			// Vertical Sync End Register, 0x20 = Disable Vertical Interrupt, 0x10 = Clear Vertical Interrupt.
-			if (!gb->pcemdev && gb->board->irq) {
+			if (!gb->gfxchipdev && gb->board->irq) {
 				if ((!(gb->vga.vga.cr[0x11] & 0x20) && (gb->vga.vga.cr[0x11] & 0x10) && !(gb->vga.vga.gr[0x17] & 4))) {
 					if (gb->gfxboard_intena) {
 						gb->gfxboard_intreq = true;
@@ -1610,6 +1849,8 @@ void gfxboard_vsync_handler(bool full_redraw_required, bool redraw_required)
 				if (gfxboard_checkchanged(gb)) {
 					if (!gfxboard_setmode_ext(gb)) {
 						gfxboard_rtg_disable(gb->monitor_id, i);
+					} else {
+						state->ModeChanged = true;
 					}
 				}
 			} else if (gb->resolutionchange > 1) {
@@ -1622,7 +1863,7 @@ void gfxboard_vsync_handler(bool full_redraw_required, bool redraw_required)
 			continue;
 
 		if (!gb->monswitch_delay && gb->monswitch_current && ad->picasso_on && ad->picasso_requested_on && !gb->resolutionchange) {
-			if (!gb->pcemdev) {
+			if (!gb->gfxchipdev) {
 				if (picasso_getwritewatch(i, gb->vram_start_offset, NULL, NULL) < 0) {
 					gb->fullrefresh = 1;
 				}
@@ -1632,11 +1873,11 @@ void gfxboard_vsync_handler(bool full_redraw_required, bool redraw_required)
 				gb->vga.vga.hw_ops->gfx_update(&gb->vga);
 				gb->vga_refresh_active = false;
 			} else {
-				if (gb->pcemobject) {
+				if (gb->gfxchipobject) {
 					if (gb->fullrefresh) {
-						gb->pcemdev->force_redraw(gb->pcemobject);
+						gfxchip_device_force_redraw(gb->gfxchip);
 					} else {
-						pcem_flush(gb, i);
+						gfxchip_flush(gb, i);
 					}
 				}
 			}
@@ -1806,10 +2047,9 @@ static void picassoiv_checkswitch (struct rtggfxboard *gb)
 	if (ISP4()) {
 		uae_u8 v = 0;
 		bool rtg_active = (gb->picassoiv_flifi & 1) == 0;
-		if (gb->pcemdev) {
-			if (gb->pcemobject) {
-				extern uae_u8 pcem_read_io(int, int);
-				v = pcem_read_io(0x3d5, 0x51);
+		if (gb->gfxchipdev) {
+			if (gb->gfxchipobject) {
+				v = gfxchip_read_io(gb->gfxchip, 0x3d5, 0x51);
 			}
 		} else {
 			v = gb->vga.vga.cr[0x51];
@@ -2627,15 +2867,15 @@ static void REGPARAM2 gfxboard_wput_mem_autoconfig (uaecptr addr, uae_u32 b)
 		gb->gfxboard_bank_memory.bget = gfxboard_bget_mem;
 		gb->gfxboard_bank_memory.bput = gfxboard_bput_mem;
 		gb->gfxboard_bank_memory.wput = gfxboard_wput_mem;
-		if (gb->board->pcemdev) {
+		if (gb->board->gfxchipdev) {
 			if (boardnum == GFXBOARD_ID_CV643D_Z3) {
 				gb->gfxboardmem_start += 0x4000000;
 			}
 		}
 		init_board(gb);
 		copyvrambank(&gb->gfxboard_bank_memory, gb->gfxmem_bank, true);
-		copyvrambank(&gb->gfxboard_bank_vram_pcem, gb->gfxmem_bank, true);
-		if (ISP4() && !gb->board->pcemdev) {
+		copyvrambank(&gb->gfxboard_bank_vram_gfxchip, gb->gfxmem_bank, true);
+		if (ISP4() && !gb->board->gfxchipdev) {
 			if (validate_banks_z3(&gb->gfxboard_bank_memory, gb->gfxmem_bank->start >> 16, expamem_board_size >> 16)) {
 				// main vram
 				map_banks_z3(&gb->gfxboard_bank_memory, (gb->gfxmem_bank->start + PICASSOIV_VRAM1) >> 16, 0x400000 >> 16);
@@ -2651,51 +2891,51 @@ static void REGPARAM2 gfxboard_wput_mem_autoconfig (uaecptr addr, uae_u32 b)
 			gb->picassoiv_flifi = 1;
 			gb->configured_regs = gb->gfxmem_bank->start >> 16;
 
-		} else if (gb->board->pcemdev) {
+		} else if (gb->board->gfxchipdev) {
 
 			if (boardnum == GFXBOARD_ID_CV64_Z3) {
 
-				map_banks_z3(&gb->gfxboard_bank_special_pcem, (start + 0x40000) >> 16, 1);
-				map_banks_z3(&gb->gfxboard_bank_vram_cv_1_pcem, (start + 0x1400000) >> 16, gb->gfxboard_bank_vram_pcem.allocated_size >> 16);
-				map_banks_z3(&gb->gfxboard_bank_vram_cv_1_pcem, (start + 0x3400000) >> 16, gb->gfxboard_bank_vram_pcem.allocated_size >> 16);
-				map_banks_z3(&gb->gfxboard_bank_io_pcem, (start + 0x2000000) >> 16, 1);
-				gb->pcem_mmio_offset = 0x1000000;
-				gb->pcem_mmio_mask = 0xffff;
-				gb->pcem_io_mask = 0xffff;
+				map_banks_z3(&gb->gfxboard_bank_special_gfxchip, (start + 0x40000) >> 16, 1);
+				map_banks_z3(&gb->gfxboard_bank_vram_cv_1_gfxchip, (start + 0x1400000) >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				map_banks_z3(&gb->gfxboard_bank_vram_cv_1_gfxchip, (start + 0x3400000) >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				map_banks_z3(&gb->gfxboard_bank_io_gfxchip, (start + 0x2000000) >> 16, 1);
+				gb->gfxchip_mmio_offset = 0x1000000;
+				gb->gfxchip_mmio_mask = 0xffff;
+				gb->gfxchip_io_mask = 0xffff;
 				gb->configured_regs = gb->gfxmem_bank->start >> 16;
-				gb->pcem_vram_mask = 0x3fffff;
+				gb->gfxchip_vram_mask = 0x3fffff;
 
 			} else if (boardnum == GFXBOARD_ID_CV643D_Z3) {
 
-				map_banks_z3(&gb->gfxboard_bank_vram_pcem, (start + 0x4000000) >> 16, gb->gfxboard_bank_vram_pcem.allocated_size >> 16);
-				map_banks_z3(&gb->gfxboard_bank_vram_pcem, (start + 0x4400000) >> 16, gb->gfxboard_bank_vram_pcem.allocated_size >> 16);
-				map_banks_z3(&gb->gfxboard_bank_vram_pcem, (start + 0x4800000) >> 16, gb->gfxboard_bank_vram_pcem.allocated_size >> 16);
-				map_banks_z3(&gb->gfxboard_bank_vram_pcem, (start + 0x4c00000) >> 16, gb->gfxboard_bank_vram_pcem.allocated_size >> 16);
-				map_banks_z3(&gb->gfxboard_bank_mmio_pcem, (start + 0x5000000) >> 16, 1);
-				map_banks_z3(&gb->gfxboard_bank_mmio_wbs_pcem, (start + 0x5800000) >> 16, 1);
-				map_banks_z3(&gb->gfxboard_bank_mmio_lbs_pcem, (start + 0x7000000) >> 16, 1);
-				map_banks_z3(&gb->gfxboard_bank_special_pcem, (start + 0x8000000) >> 16, 1);
-				map_banks_z3(&gb->gfxboard_bank_io_swap2_pcem, (start + 0xc000000) >> 16, 4);
-				map_banks_z3(&gb->gfxboard_bank_pci_pcem, (start + 0xc0e0000) >> 16, 4);
-				gb->pcem_mmio_offset = 0x1000000;
-				gb->pcem_mmio_mask = 0xffff;
-				gb->pcem_io_mask = 0x3fff;
+				map_banks_z3(&gb->gfxboard_bank_vram_gfxchip, (start + 0x4000000) >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				map_banks_z3(&gb->gfxboard_bank_vram_gfxchip, (start + 0x4400000) >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				map_banks_z3(&gb->gfxboard_bank_vram_gfxchip, (start + 0x4800000) >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				map_banks_z3(&gb->gfxboard_bank_vram_gfxchip, (start + 0x4c00000) >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				map_banks_z3(&gb->gfxboard_bank_mmio_gfxchip, (start + 0x5000000) >> 16, 1);
+				map_banks_z3(&gb->gfxboard_bank_mmio_wbs_gfxchip, (start + 0x5800000) >> 16, 1);
+				map_banks_z3(&gb->gfxboard_bank_mmio_lbs_gfxchip, (start + 0x7000000) >> 16, 1);
+				map_banks_z3(&gb->gfxboard_bank_special_gfxchip, (start + 0x8000000) >> 16, 1);
+				map_banks_z3(&gb->gfxboard_bank_io_swap2_gfxchip, (start + 0xc000000) >> 16, 4);
+				map_banks_z3(&gb->gfxboard_bank_pci_gfxchip, (start + 0xc0e0000) >> 16, 4);
+				gb->gfxchip_mmio_offset = 0x1000000;
+				gb->gfxchip_mmio_mask = 0xffff;
+				gb->gfxchip_io_mask = 0x3fff;
 				gb->configured_regs = gb->gfxmem_bank->start >> 16;
-				gb->pcem_vram_mask = 0x3fffff;
+				gb->gfxchip_vram_mask = 0x3fffff;
 
 			} else if (boardnum == GFXBOARD_ID_PICASSO4_Z3) {
 
 				gb->p4_special_start = start;
-				map_banks_z3(&gb->gfxboard_bank_special_pcem, start >> 16, PICASSOIV_REG >> 16);
-				map_banks_z3(&gb->gfxboard_bank_io_swap_pcem, (start + PICASSOIV_REG) >> 16, 4);
-				map_banks_z3(&gb->gfxboard_bank_vram_longswap_pcem, (start + PICASSOIV_VRAM1) >> 16, 0x400000 >> 16);
-				map_banks_z3(&gb->gfxboard_bank_vram_wordswap_pcem, (start + PICASSOIV_VRAM1 + 0x400000) >> 16, 0x400000 >> 16);
-				map_banks_z3(&gb->gfxboard_bank_vram_longswap_pcem, (start + PICASSOIV_VRAM2) >> 16, 0x400000 >> 16);
-				map_banks_z3(&gb->gfxboard_bank_vram_wordswap_pcem, (start + PICASSOIV_VRAM2 + 0x400000) >> 16, 0x400000 >> 16);
-				gb->pcem_mmio_offset = 0xb8000;
-				gb->pcem_mmio_mask = 0xffff;
-				gb->pcem_io_mask = 0x3fff;
-				gb->pcem_vram_mask = 0x3fffff;
+				map_banks_z3(&gb->gfxboard_bank_special_gfxchip, start >> 16, PICASSOIV_REG >> 16);
+				map_banks_z3(&gb->gfxboard_bank_io_swap_gfxchip, (start + PICASSOIV_REG) >> 16, 4);
+				map_banks_z3(&gb->gfxboard_bank_vram_longswap_gfxchip, (start + PICASSOIV_VRAM1) >> 16, 0x400000 >> 16);
+				map_banks_z3(&gb->gfxboard_bank_vram_wordswap_gfxchip, (start + PICASSOIV_VRAM1 + 0x400000) >> 16, 0x400000 >> 16);
+				map_banks_z3(&gb->gfxboard_bank_vram_longswap_gfxchip, (start + PICASSOIV_VRAM2) >> 16, 0x400000 >> 16);
+				map_banks_z3(&gb->gfxboard_bank_vram_wordswap_gfxchip, (start + PICASSOIV_VRAM2 + 0x400000) >> 16, 0x400000 >> 16);
+				gb->gfxchip_mmio_offset = 0xb8000;
+				gb->gfxchip_mmio_mask = 0xffff;
+				gb->gfxchip_io_mask = 0x3fff;
+				gb->gfxchip_vram_mask = 0x3fffff;
 
 				gb->picassoiv_bank = 0;
 				gb->picassoiv_flifi = 1;
@@ -2704,17 +2944,70 @@ static void REGPARAM2 gfxboard_wput_mem_autoconfig (uaecptr addr, uae_u32 b)
 			} else if (boardnum == GFXBOARD_ID_PICCOLO_Z3 || boardnum == GFXBOARD_ID_SPECTRUM_Z3) {
 
 				// VRAM +0x800000. WORD/LONG endian swap hardware.
-				map_banks_z3(&gb->gfxboard_bank_vram_pcem, start  >> 16, gb->gfxboard_bank_vram_pcem.allocated_size >> 16);
-				gb->pcem_vram_offset = 0x800000;
-				gb->pcem_vram_mask = 0x1fffff;
-				gb->pcem_io_mask = 0x3fff;
+				map_banks_z3(&gb->gfxboard_bank_vram_gfxchip, start  >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				gb->gfxchip_vram_offset = 0x800000;
+				gb->gfxchip_vram_mask = 0x1fffff;
+				gb->gfxchip_io_mask = 0x3fff;
 
 			} else if (boardnum == GFXBOARD_ID_SD64_Z3) {
 
-				map_banks_z3(&gb->gfxboard_bank_vram_pcem, start >> 16, gb->gfxboard_bank_vram_pcem.allocated_size >> 16);
-				gb->pcem_vram_offset = 0x800000;
-				gb->pcem_vram_mask = 0x3fffff;
-				gb->pcem_io_mask = 0x3fff;
+				map_banks_z3(&gb->gfxboard_bank_vram_gfxchip, start >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				gb->gfxchip_vram_offset = 0x800000;
+				gb->gfxchip_vram_mask = 0x3fffff;
+				gb->gfxchip_io_mask = 0x3fff;
+
+			} else if (boardnum == GFXBOARD_ID_RETINA_Z3) {
+
+				uae_u32 offset = 0xc00000;
+				for (;;) {
+					map_banks_z3(&gb->gfxboard_bank_vram_gfxchip, (start + offset) >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+					offset += gb->gfxboard_bank_vram_gfxchip.allocated_size;
+					if (offset >= 0x1000000)
+						break;
+				}
+				map_banks_z3(&gb->gfxboard_bank_mmio_wbs_gfxchip, (start + 0xb00000) >> 16, 1);
+				map_banks_z3(&gb->gfxboard_bank_io_swap_gfxchip, (start + 0x000000) >> 16, 1);
+				gb->gfxchip_vram_offset = 0x800000;
+				gb->gfxchip_vram_mask = 0x3fffff;
+				gb->gfxchip_io_mask = 0x3fff;
+				gb->gfxchip_mmio_offset = 0x00300000;
+				gb->gfxchip_mmio_mask = 0xff;
+				gb->configured_regs = gb->gfxmem_bank->start >> 16;
+				gb->gfxboard_intena = 1;
+
+			} else if (boardnum == GFXBOARD_ID_RAINBOWIII) {
+
+				map_banks_z3(&gb->gfxboard_bank_vram_gfxchip, start >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				gb->gfxchip_mmio_offset = 0x1000000;
+				gb->gfxchip_vram_mask = 0x3fffff;
+				gb->gfxchip_vram_offset = 0x800000;
+				map_banks_z3(&gb->gfxboard_bank_special_gfxchip, (start + 0x400000) >> 16, 0xc00000 >> 16);
+				map_banks_z3(&gb->gfxboard_bank_special_gfxchip, (start + 0x1000000) >> 16, 0x1000000 >> 16);
+				gb->gfxchip_mmio_mask = 0xffff;
+				gb->configured_regs = gb->gfxmem_bank->start >> 16;
+				gb->gfxboard_external_interrupt = true;
+
+			} else if (boardnum == GFXBOARD_ID_MERLIN_Z3) {
+
+				// uses MMIO because ET4000 can have different apertures in VRAM space
+				copyvrambank(&gb->gfxboard_bank_mmio_wbs_gfxchip, &gb->gfxboard_bank_vram_gfxchip, true);
+				map_banks_z3(&gb->gfxboard_bank_mmio_wbs_gfxchip, start >> 16, gb->gfxboard_bank_mmio_wbs_gfxchip.allocated_size >> 16);
+				gb->gfxchip_mmio_offset = 0x00000000;
+				gb->gfxchip_mmio_mask = 0x3fffff;
+				map_banks_z3(&gb->gfxboard_bank_special_gfxchip, (start + 0x1000000) >> 16, 0x1000000 >> 16);
+				gb->configured_regs = gb->gfxmem_bank->start >> 16;
+				gb->gfxboard_intena = 1;
+				merlin_init(gb);
+
+			} else if (boardnum == GFXBOARD_ID_GRAFFITY_Z3) {
+
+				map_banks_z3(&gb->gfxboard_bank_vram_gfxchip, (start + 0xc00000) >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16);
+				map_banks_z3(&gb->gfxboard_bank_special_gfxchip, (start + 0x800000) >> 16, 65536 >> 16);
+				map_banks_z3(&gb->gfxboard_bank_special_gfxchip, (start + 0x400000) >> 16, 65536 >> 16);
+				gb->gfxchip_vram_offset = -0x400000;
+				gb->gfxchip_vram_mask = 0x1fffff;
+				gb->gfxchip_io_mask = 0x3fff;
+				gb->configured_regs = gb->gfxmem_bank->start >> 16;
 
 			}
 
@@ -2744,7 +3037,7 @@ static void REGPARAM2 gfxboard_bput_mem_autoconfig (uaecptr addr, uae_u32 b)
 	if (addr == 0x48) {
 		if (gb->board->configtype == 2) {
 			addrbank *ab;
-			if (ISP4() && !gb->board->pcemdev) {
+			if (ISP4() && !gb->board->gfxchipdev) {
 				ab = &gb->gfxboard_bank_nbsmemory;
 				copyvrambank(ab, gb->gfxmem_bank, true);
 				map_banks_z2 (ab, b, 0x00200000 >> 16);
@@ -2761,9 +3054,9 @@ static void REGPARAM2 gfxboard_bput_mem_autoconfig (uaecptr addr, uae_u32 b)
 					gb->mem_end[1] = gb->mem_start[1] + 0x00200000;
 				}
 
-			} else if (gb->board->pcemdev) {
+			} else if (gb->board->gfxchipdev) {
 				
-				copyvrambank(&gb->gfxboard_bank_vram_pcem, gb->gfxmem_bank, true);
+				copyvrambank(&gb->gfxboard_bank_vram_gfxchip, gb->gfxmem_bank, true);
 
 				if (boardnum == GFXBOARD_ID_CV643D_Z2) {
 
@@ -2771,18 +3064,18 @@ static void REGPARAM2 gfxboard_bput_mem_autoconfig (uaecptr addr, uae_u32 b)
 					copyvrambank(ab, gb->gfxmem_bank, true);
 					uaecptr start = b << 16;
 					gb->gfxboardmem_start = b << 16;
-					map_banks_z2(&gb->gfxboard_bank_vram_pcem, start >> 16, (gb->board->banksize - (0x400000 - 0x3a0000)) >> 16);
-					map_banks_z2(&gb->gfxboard_bank_special_pcem, (start + 0x3a0000) >> 16, (0x400000 - 0x3a0000) >> 16);
+					map_banks_z2(&gb->gfxboard_bank_vram_gfxchip, start >> 16, (gb->board->banksize - (0x400000 - 0x3a0000)) >> 16);
+					map_banks_z2(&gb->gfxboard_bank_special_gfxchip, (start + 0x3a0000) >> 16, (0x400000 - 0x3a0000) >> 16);
 					gb->mem_start[0] = b << 16;
 					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
 
 					init_board(gb);
 
-					gb->pcem_vram_offset = 0;
-					gb->pcem_vram_mask = 0x3fffff;
-					gb->pcem_mmio_offset = 0x1000000;
-					gb->pcem_mmio_mask = 0xffff;
-					gb->pcem_io_mask = 0x3fff;
+					gb->gfxchip_vram_offset = 0;
+					gb->gfxchip_vram_mask = 0x3fffff;
+					gb->gfxchip_mmio_offset = 0x1000000;
+					gb->gfxchip_mmio_mask = 0xffff;
+					gb->gfxchip_io_mask = 0x3fff;
 					gb->configured_mem = gb->gfxmem_bank->start >> 16;
 					gb->configured_regs = gb->gfxmem_bank->start >> 16;
 
@@ -2790,18 +3083,18 @@ static void REGPARAM2 gfxboard_bput_mem_autoconfig (uaecptr addr, uae_u32 b)
 
 					ab = &gb->gfxboard_bank_memory;
 					copyvrambank(ab, gb->gfxmem_bank, true);
-					map_banks_z2(&gb->gfxboard_bank_vram_p4z2_pcem, b, 0x00200000 >> 16);
+					map_banks_z2(&gb->gfxboard_bank_vram_p4z2_gfxchip, b, 0x00200000 >> 16);
 					if (gb->configured_mem <= 0) {
 						gb->configured_mem = b;
 						gb->gfxboardmem_start = b << 16;
 						init_board(gb);
 						gb->mem_start[0] = b << 16;
 						gb->mem_end[0] = gb->mem_start[0] + 0x00200000;
-						gb->pcem_vram_offset = 0;
-						gb->pcem_vram_mask = 0x3fffff;
-						gb->pcem_mmio_offset = 0xb8000;
-						gb->pcem_mmio_mask = 0xffff;
-						gb->pcem_io_mask = 0x3fff;
+						gb->gfxchip_vram_offset = 0;
+						gb->gfxchip_vram_mask = 0x3fffff;
+						gb->gfxchip_mmio_offset = 0xb8000;
+						gb->gfxchip_mmio_mask = 0xffff;
+						gb->gfxchip_io_mask = 0x3fff;
 					} else {
 						gb->gfxboard_bank_memory.bget = gfxboard_bget_mem;
 						gb->gfxboard_bank_memory.bput = gfxboard_bput_mem;
@@ -2811,7 +3104,7 @@ static void REGPARAM2 gfxboard_bput_mem_autoconfig (uaecptr addr, uae_u32 b)
 
 				} else if (boardnum == GFXBOARD_ID_PICCOLO_Z2 || boardnum == GFXBOARD_ID_SPECTRUM_Z2) {
 
-					ab = &gb->gfxboard_bank_vram_pcem;
+					ab = &gb->gfxboard_bank_vram_gfxchip;
 					gb->gfxboardmem_start = b << 16;
 					map_banks_z2(ab, b, gb->board->banksize >> 16);
 
@@ -2821,13 +3114,13 @@ static void REGPARAM2 gfxboard_bput_mem_autoconfig (uaecptr addr, uae_u32 b)
 					gb->mem_start[0] = b << 16;
 					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
 
-					gb->pcem_vram_offset = 0x800000;
-					gb->pcem_vram_mask = 0x1fffff;
-					gb->pcem_io_mask = 0x3fff;
+					gb->gfxchip_vram_offset = 0x800000;
+					gb->gfxchip_vram_mask = 0x1fffff;
+					gb->gfxchip_io_mask = 0x3fff;
 
 				} else if (boardnum == GFXBOARD_ID_SD64_Z2) {
 
-					ab = &gb->gfxboard_bank_vram_pcem;
+					ab = &gb->gfxboard_bank_vram_gfxchip;
 					gb->gfxboardmem_start = b << 16;
 					map_banks_z2(ab, b, gb->board->banksize >> 16);
 
@@ -2836,16 +3129,16 @@ static void REGPARAM2 gfxboard_bput_mem_autoconfig (uaecptr addr, uae_u32 b)
 					gb->configured_mem = b;
 					gb->mem_start[0] = b << 16;
 					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
-					gb->pcem_vram_offset = 0x800000;
-					gb->pcem_vram_mask = 0x3fffff;
-					gb->pcem_io_mask = 0x3fff;
+					gb->gfxchip_vram_offset = 0x800000;
+					gb->gfxchip_vram_mask = 0x3fffff;
+					gb->gfxchip_io_mask = 0x3fff;
 
 				} else if (boardnum == GFXBOARD_ID_PIXEL64) {
 
-					ab = &gb->gfxboard_bank_vram_pcem;
+					ab = &gb->gfxboard_bank_vram_gfxchip;
 					gb->gfxboardmem_start = b << 16;
 					map_banks_z2(ab, b, 0x200000 >> 16);
-					map_banks_z2(&gb->gfxboard_bank_vram_wordswap_pcem, b + (0x200000 >> 16), 0x200000 >> 16);
+					map_banks_z2(&gb->gfxboard_bank_vram_wordswap_gfxchip, b + (0x200000 >> 16), 0x200000 >> 16);
 
 					init_board(gb);
 
@@ -2853,16 +3146,118 @@ static void REGPARAM2 gfxboard_bput_mem_autoconfig (uaecptr addr, uae_u32 b)
 					gb->mem_start[0] = b << 16;
 					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
 
-					gb->pcem_vram_offset = 0x800000;
-					gb->pcem_vram_mask = 0x1fffff;
-					gb->pcem_io_mask = 0x3fff;
+					gb->gfxchip_vram_offset = 0x800000;
+					gb->gfxchip_vram_mask = 0x1fffff;
+					gb->gfxchip_io_mask = 0x3fff;
+
+				} else if (boardnum == GFXBOARD_ID_OMNIBUS_ET4000) {
+
+					ab = &gb->gfxboard_bank_vram_gfxchip;
+					gb->gfxboardmem_start = b << 16;
+					map_banks_z2(ab, b, 0x200000 >> 16);
+					map_banks_z2(&gb->gfxboard_bank_vram_wordswap_gfxchip, b + (0x200000 >> 16), 0x200000 >> 16);
+
+					init_board(gb);
+
+					gb->configured_mem = b;
+					gb->mem_start[0] = b << 16;
+					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
+
+					gb->gfxchip_vram_offset = 0x800000;
+					gb->gfxchip_vram_mask = 0x1fffff;
+					gb->gfxchip_io_mask = 0x3fff;
+
+				} else if (boardnum == GFXBOARD_ID_RETINA_Z2) {
+
+					gb->configured_mem = b;
+					gb->configured_regs = b;
+
+					ab = &gb->gfxboard_bank_special_gfxchip;
+					map_banks_z2(ab, b, gb->board->banksize >> 16);
+
+					init_board(gb);
+
+					gb->mem_start[0] = b << 16;
+					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
+					gb->gfxchip_vram_offset = 0x800000;
+					gb->gfxchip_vram_mask = 0x3fffff;
+					gb->gfxchip_io_mask = 0x3fff;
+
+				} else if (boardnum == GFXBOARD_ID_VISIONA) {
+
+
+					ab = &gb->gfxboard_bank_vram_gfxchip;
+					gb->gfxboardmem_start = b << 16;
+					map_banks_z2(ab, b, gb->board->banksize >> 16);
+
+					init_board(gb);
+
+					gb->configured_mem = b;
+					gb->mem_start[0] = b << 16;
+					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
+					gb->gfxchip_vram_offset = 0x800000;
+					gb->gfxchip_vram_mask = 0x3fffff;
+					gb->gfxchip_mmio_mask = 0x3fff;
+					gb->gfxchip_mmio_offset = 0x800000;
+					gb->gfxboard_external_interrupt = true;
+
+				} else if (boardnum == GFXBOARD_ID_DOMINO) {
+
+
+					ab = &gb->gfxboard_bank_vram_gfxchip;
+					gb->gfxboardmem_start = b << 16;
+					map_banks_z2(ab, b, gb->board->banksize >> 16);
+
+					init_board(gb);
+
+					gb->configured_mem = b;
+					gb->mem_start[0] = b << 16;
+					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
+					gb->gfxchip_vram_offset = 0x800000;
+					gb->gfxchip_vram_mask = 0x3fffff;
+
+				} else if (boardnum == GFXBOARD_ID_MERLIN_Z2) {
+
+					// uses MMIO because ET4000 can have different apertures in VRAM space
+					ab = &gb->gfxboard_bank_mmio_wbs_gfxchip;
+					gb->gfxboardmem_start = b << 16;
+					map_banks_z2(ab, b, gb->board->banksize >> 16);
+
+					init_board(gb);
+
+					gb->configured_mem = b;
+					gb->mem_start[0] = b << 16;
+					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
+					gb->gfxchip_mmio_offset = 0x00000000;
+					gb->gfxchip_mmio_mask = 0x1fffff;
+					gb->gfxchip_io_mask = 0xffff;
+					gb->gfxboard_intena = 1;
+					merlin_init(gb);
+
+				} else if (boardnum == GFXBOARD_ID_OMNIBUS_ET4000W32) {
+
+					// uses MMIO because ET4000 can have different apertures in VRAM space
+					ab = &gb->gfxboard_bank_mmio_wbs_gfxchip;
+					gb->gfxboardmem_start = b << 16;
+					map_banks_z2(ab, b, gb->board->banksize >> 16);
+
+					init_board(gb);
+
+					gb->configured_mem = b;
+					gb->mem_start[0] = b << 16;
+					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
+					gb->gfxchip_mmio_offset = 0x00000000;
+					gb->gfxchip_mmio_mask = 0x0fffff;
+					gb->gfxchip_io_mask = 0xffff;
+					gb->gfxboard_intena = 1;
 
 				} else {
 
 					// Picasso II, Picasso II+
 					// Piccolo Z2
+					// Graffity Z2
 
-					ab = &gb->gfxboard_bank_vram_pcem;
+					ab = &gb->gfxboard_bank_vram_gfxchip;
 					gb->gfxboardmem_start = b << 16;
 					map_banks_z2(ab, b, gb->board->banksize >> 16);
 
@@ -2871,9 +3266,9 @@ static void REGPARAM2 gfxboard_bput_mem_autoconfig (uaecptr addr, uae_u32 b)
 					gb->configured_mem = b;
 					gb->mem_start[0] = b << 16;
 					gb->mem_end[0] = gb->mem_start[0] + gb->board->banksize;
-					gb->pcem_vram_offset = 0x00200000 + 0x800000;
-					gb->pcem_vram_mask = 0x3fffff;
-					gb->pcem_io_mask = 0x3fff;
+					gb->gfxchip_vram_offset = 0x00200000 + 0x800000;
+					gb->gfxchip_vram_mask = 0x3fffff;
+					gb->gfxchip_io_mask = 0x3fff;
 
 				}
 
@@ -3083,16 +3478,16 @@ static void REGPARAM2 gfxboard_bput_regs_autoconfig (uaecptr addr, uae_u32 b)
 		gb->gfxboard_bank_registers.bget = gfxboard_bget_regs;
 		gb->gfxboard_bank_registers.bput = gfxboard_bput_regs;
 
-		if (gb->p4z2 && !gb->pcemdev) {
+		if (gb->p4z2 && !gb->gfxchipdev) {
 
 			ab = &gb->gfxboard_bank_special;
 			map_banks_z2(ab, b, gb->gfxboard_bank_special.reserved_size >> 16);
 			gb->io_start = b << 16;
 			gb->io_end = gb->io_start + gb->gfxboard_bank_special.reserved_size;
 
-		} else if (gb->pcemdev) {
+		} else if (gb->gfxchipdev) {
 
-			ab = &gb->gfxboard_bank_special_pcem;
+			ab = &gb->gfxboard_bank_special_gfxchip;
 			int size = (boardnum == GFXBOARD_ID_PICASSO4_Z2 || boardnum == GFXBOARD_ID_PIXEL64) ? 0x20000 : 0x10000;
 			map_banks_z2(ab, b, size >> 16);
 			gb->io_start = b << 16;
@@ -3129,11 +3524,13 @@ static void gfxboard_free_board(struct rtggfxboard *gb)
 			return;
 		}
 	}
-	if (gb->pcemdev) {
-		if (gb->pcemobject) {
-			gb->pcemdev->close(gb->pcemobject);
-			gb->pcemobject = NULL;
-			gb->pcemobject2 = NULL;
+	if (gb->gfxchipdev) {
+		if (gb->gfxchip) {
+			gfxchip_device_close(gb->gfxchip);
+			gb->gfxchip = NULL;
+			gb->gfxchip_linear = NULL;
+			gb->gfxchipobject = NULL;
+			gb->gfxchipobject2 = NULL;
 		}
 	}
 	if (gb->vram && gb->gfxmem_bank->baseaddr) {
@@ -3158,6 +3555,10 @@ static void gfxboard_free_board(struct rtggfxboard *gb)
 	gb->gfxboard_intena = 0;
 	gb->picassoiv_bank = 0;
 	gb->active = false;
+	flash_free(gb->p4flashrom);
+	gb->p4flashrom = NULL;
+	zfile_fclose(gb->p4rom);
+	gb->p4rom = NULL;
 }
 
 void gfxboard_free(void)
@@ -3197,6 +3598,23 @@ void gfxboard_reset (void)
 	for (int i = 0; i < MAX_AMIGADISPLAYS; i++) {
 		rtg_visible[i] = -1;
 		rtg_initial[i] = -1;
+	}
+}
+
+void gfxboard_reset_init(void)
+{
+	initial_done = 1;
+	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
+		struct rtgboardconfig *rbc = &currprefs.rtgboards[i];
+		if (rbc->initial_active) {
+			rtg_initial[rbc->monitor_id] = i;
+			if (rbc->monitor_id == 0) {
+				struct amigadisplay *ad = &adisplays[0];
+				ad->picasso_on = 1;
+				ad->picasso_requested_on = 1;
+				initial_done = 0;
+			}
+		}
 	}
 }
 
@@ -3379,13 +3797,9 @@ static uae_u32 REGPARAM2 gfxboards_bget_regs (uaecptr addr)
 			write_log (_T("PicassoIV BGET %08x %02x\n"), addr, v);
 #endif
 	} else {
-		if (addr < PICASSOIV_FLASH_OFFSET) {
-			v = gb->automemory[addr];
-			return v;
-		}
-		addr -= PICASSOIV_FLASH_OFFSET;
+		addr += ((gb->picassoiv_bank & PICASSOIV_BANK_FLASHBANK) ? 0x8000 * 2 : 0);
 		addr /= 2;
-		v = gb->automemory[addr + PICASSOIV_FLASH_OFFSET + ((gb->picassoiv_bank & PICASSOIV_BANK_FLASHBANK) ? 0x8000 : 0)];
+		v = flash_read(gb->p4flashrom, addr);
 	}
 	return v;
 }
@@ -3519,14 +3933,6 @@ static void REGPARAM2 gfxboards_bput_regs (uaecptr addr, uae_u32 v)
 		}
 		return;
 	}
-	if (gb->picassoiv_bank & PICASSOIV_BANK_UNMAPFLASH) {
-		if (addr == 0x404) {
-			gb->picassoiv_flifi = b;
-			picassoiv_checkswitch (gb);
-		} else if (addr == 0x406) {
-			gb->p4i2c = b;
-		}
-	}
 	if (gb->picassoiv_bank & PICASSOIV_BANK_MAPRAM) {
 		// memory mapped io
 		if (addr >= gb->p4_mmiobase && addr < gb->p4_mmiobase + 0x8000) {
@@ -3538,7 +3944,7 @@ static void REGPARAM2 gfxboards_bput_regs (uaecptr addr, uae_u32 v)
 			return;
 		}
 	}
-	if (gb->p4z2 && addr >= 0x10000) {
+	if (gb->p4z2 && addr >= 0x10000 && (gb->picassoiv_bank & PICASSOIV_BANK_UNMAPFLASH)) {
 		addr -= 0x10000;
 		addr = mungeaddr (gb, addr, true);
 		if (addr) {
@@ -3548,6 +3954,16 @@ static void REGPARAM2 gfxboards_bput_regs (uaecptr addr, uae_u32 v)
 		}
 		return;
 	}
+
+	if (gb->picassoiv_bank & PICASSOIV_BANK_UNMAPFLASH) {
+		if (addr == 0x404) {
+			gb->picassoiv_flifi = b;
+			picassoiv_checkswitch(gb);
+		} else if (addr == 0x406) {
+			gb->p4i2c = b;
+		}
+	}
+
 #if PICASSOIV_DEBUG_IO
 	write_log (_T("PicassoIV BPUT %08x %02X\n"), addr, b & 0xff);
 #endif
@@ -3560,17 +3976,17 @@ void gfxboard_voodoo_lfb_endianswap(int m)
 {
 	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
 		struct rtggfxboard *gb = &rtggfxboards[i];
-		if (gb->active && gb->board->pci) {
+		if (gb->active && gb->board->bustype == GFXBOARD_BUSTYPE_PCI) {
 			if (gb->lfbbyteswapmode != m) {
 				gb->lfbbyteswapmode = m;
 				if (gb->original_pci_bank) {
 					if (!m) {
-						gb->pcem_direct = true;
+						gb->gfxchip_direct = true;
 						write_log(_T("Voodoo direct VRAM mode\n"));
 						map_banks(gb->gfxmem_bank, gb->gfxmem_bank->start >> 16, 0x01000000 >> 16, 0);
 						map_banks(gb->gfxmem_bank, (gb->gfxmem_bank->start + 0x01000000) >> 16, 0x01000000 >> 16, 0);
 					} else {
-						gb->pcem_direct = false;
+						gb->gfxchip_direct = false;
 						write_log(_T("Voodoo indirect VRAM mode (%d)\n"), m);
 						map_banks(gb->original_pci_bank, gb->gfxmem_bank->start >> 16, 0x01000000 >> 16, 0);
 						map_banks(gb->original_pci_bank, (gb->gfxmem_bank->start + 0x01000000) >> 16, 0x01000000 >> 16, 0);
@@ -3582,118 +3998,169 @@ void gfxboard_voodoo_lfb_endianswap(int m)
 	}
 }
 
+void gfxboard_matrox_lfb_endianswap(int m)
+{
+	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
+		struct rtggfxboard *gb = &rtggfxboards[i];
+		if (gb->active && gb->board->bustype == GFXBOARD_BUSTYPE_PCI) {
+			if (m == 1) {
+				m = 3;
+			}
+			gb->lfbbyteswapmode = m;
+		}
+	}
+}
+
 static void pci_change_config(struct pci_board_state *pci)
 {
 	struct rtggfxboard *gb = (struct rtggfxboard *)pci->userdata;
 	struct romconfig *rc = get_device_romconfig(&currprefs, gb->board->romtype, 0);
 	if (gb->rbc->rtgmem_type == GFXBOARD_ID_VOODOO3_PCI) {
 		if (pci->memory_map_active) {
+			struct pci_bridge *pcib = pci->bridge;
 			// direct access, bypass PCI emulation redirection for performance reasons
-			if (rc && (rc->device_settings & 1) && pci_validate_address(pci->bar[1] + pci->bridge->memory_start_offset, 0x02000000, false)) {
+			if (rc && (rc->device_settings & 1) && pci_validate_address(pci->bar[1] + pcib->memory_start_offset[pcib->windowindex], 0x02000000, false)) {
 				if (!gb->original_pci_bank) {
-					gb->original_pci_bank = &get_mem_bank(pci->bar[1] + pci->bridge->memory_start_offset);
+					gb->original_pci_bank = &get_mem_bank(pci->bar[1] + pcib->memory_start_offset[pcib->windowindex]);
 				}
-				reinit_vram(gb, pci->bar[1] + pci->bridge->memory_start_offset, true);
+				reinit_vram(gb, pci->bar[1] + pcib->memory_start_offset[pcib->windowindex], true);
 				int m = gb->lfbbyteswapmode;
 				gb->lfbbyteswapmode = -1;
 				gfxboard_voodoo_lfb_endianswap(m);
 			} else {
-				reinit_vram(gb, pci->bar[1] + pci->bridge->memory_start_offset, false);
+				reinit_vram(gb, pci->bar[1] + pcib->memory_start_offset[pcib->windowindex], false);
 			}
 		}
 	} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_VOODOO5_PCI) {
 		if (pci->memory_map_active) {
+			struct pci_bridge *pcib = pci->bridge;
 			// direct access, bypass PCI emulation redirection for performance reasons
-			if (pci_validate_address(pci->bar[1] + pci->bridge->memory_start_offset, gb->rbc->rtgmem_size, false)) {
-				reinit_vram(gb, pci->bar[1] + pci->bridge->memory_start_offset, true);
-				gb->original_pci_bank = &get_mem_bank(pci->bar[1] + pci->bridge->memory_start_offset);
+			if (pci_validate_address(pci->bar[1] + pcib->memory_start_offset[0], gb->rbc->rtgmem_size, false)) {
+				reinit_vram(gb, pci->bar[1] + pcib->memory_start_offset[pcib->windowindex], true);
+				gb->original_pci_bank = &get_mem_bank(pci->bar[1] + pcib->memory_start_offset[pcib->windowindex]);
 			} else {
-				reinit_vram(gb, pci->bar[1] + pci->bridge->memory_start_offset, false);
+				reinit_vram(gb, pci->bar[1] + pcib->memory_start_offset[pcib->windowindex], false);
 			}
 		}
-	} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_S3VIRGE_PCI) {
-		if (pci->memory_map_active) {
-			reinit_vram(gb, pci->bar[0] + pci->bridge->memory_start_offset, false);
+	} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_S3VIRGE_PCI ||
+		gb->rbc->rtgmem_type == GFXBOARD_ID_S3TRIO64_PCI ||
+		gb->rbc->rtgmem_type == GFXBOARD_ID_PERMEDIA2_PCI ||
+		gb->rbc->rtgmem_type == GFXBOARD_ID_GD5446_PCI ||
+		gb->rbc->rtgmem_type == GFXBOARD_ID_MATROX_MILLENNIUM_PCI ||
+		gb->rbc->rtgmem_type == GFXBOARD_ID_MATROX_MILLENNIUM_II_PCI ||
+		gb->rbc->rtgmem_type == GFXBOARD_ID_MATROX_MYSTIQUE_PCI ||
+		gb->rbc->rtgmem_type == GFXBOARD_ID_MATROX_MYSTIQUE220_PCI) {
+			if (pci->memory_map_active) {
+			struct pci_bridge *pcib = pci->bridge;
+			reinit_vram(gb, pci->bar[0] + pcib->memory_start_offset[pcib->windowindex], false);
 		}
+	}
+}
+
+static uae_u8 gfxchip_pci_get_config(struct pci_board_state *pcibs, uaecptr addr)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	if (!gb->gfxchip) {
+		return 0;
+	}
+	return get_pci_gfxchip(gb->gfxchip, addr);
+}
+static void gfxchip_pci_put_config(struct pci_board_state *pcibs, uaecptr addr, uae_u8 v)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	if (gb->gfxchip) {
+		put_pci_gfxchip(gb->gfxchip, addr, v);
 	}
 }
 
 static void REGPARAM2 voodoo3_io_lput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
-	put_io_pcem(addr, b, 2);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_io_gfxchip(gb->gfxchip, addr, b, 2);
 }
 static void REGPARAM2 voodoo3_io_wput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
-	put_io_pcem(addr, b, 1);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_io_gfxchip(gb->gfxchip, addr, b, 1);
 }
 static void REGPARAM2 voodoo3_io_bput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
-	put_io_pcem(addr, b, 0);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_io_gfxchip(gb->gfxchip, addr, b, 0);
 }
 static uae_u32 REGPARAM2 voodoo3_io_lget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	return get_io_pcem(addr, 2);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_io_gfxchip(gb->gfxchip, addr, 2);
 }
 static uae_u32 REGPARAM2 voodoo3_io_wget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	return get_io_pcem(addr, 1);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_io_gfxchip(gb->gfxchip, addr, 1);
 }
 static uae_u32 REGPARAM2 voodoo3_io_bget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	return get_io_pcem(addr, 0);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_io_gfxchip(gb->gfxchip, addr, 0);
 }
 
 static void REGPARAM2 voodoo3_mb0_lput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
-	put_mem_pcem(addr, b, 2);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_mem_gfxchip(gb->gfxchip, addr, b, 2);
 }
 static void REGPARAM2 voodoo3_mb0_wput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
-	put_mem_pcem(addr, b, 1);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_mem_gfxchip(gb->gfxchip, addr, b, 1);
 }
 static void REGPARAM2 voodoo3_mb0_bput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
-	put_mem_pcem(addr, b, 0);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_mem_gfxchip(gb->gfxchip, addr, b, 0);
 }
 static uae_u32 REGPARAM2 voodoo3_mb0_lget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	return get_mem_pcem(addr, 2);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_mem_gfxchip(gb->gfxchip, addr, 2);
 }
 static uae_u32 REGPARAM2 voodoo3_mb0_wget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	return get_mem_pcem(addr, 1);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_mem_gfxchip(gb->gfxchip, addr, 1);
 }
 static uae_u32 REGPARAM2 voodoo3_mb0_bget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	return get_mem_pcem(addr, 0);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_mem_gfxchip(gb->gfxchip, addr, 0);
 }
 
 static void REGPARAM2 voodoo3_mb1_lput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = (struct rtggfxboard*)pcibs->userdata;
 	int m = gb->lfbbyteswapmode;
-	addr -= pcibs->bar[1];
+	addr -= pcibs->bar[gb->lfbbar];
 	addr &= 0x00ffffff;
 	switch (m)
 	{
 	case 0:
 		//((uae_u32*)(addr + gb->vram))[0] = b;
-		pcem_linear_write_l(addr, b, pcem_mapping_linear_priv);
+		gb->gfxchip_linear->write_l(addr, b, gb->gfxchip_linear->priv);
 		break;
 	case 1:
 		//do_put_mem_long((uae_u32*)(addr + gb->vram), b);
 		b = do_byteswap_32(b);
-		pcem_linear_write_l(addr, b, pcem_mapping_linear_priv);
+		gb->gfxchip_linear->write_l(addr, b, gb->gfxchip_linear->priv);
 		break;
 	case 2:
 		//((uae_u32*)(addr + gb->vram))[0] = b;
 		b = do_byteswap_32(b);
-		pcem_linear_write_l(addr, b, pcem_mapping_linear_priv);
+		gb->gfxchip_linear->write_l(addr, b, gb->gfxchip_linear->priv);
 		break;
 	case 3:
 		b = (b >> 16) | (b << 16);
 		b = do_byteswap_32(b);
-		pcem_linear_write_l(addr, b, pcem_mapping_linear_priv);
+		gb->gfxchip_linear->write_l(addr, b, gb->gfxchip_linear->priv);
 		//do_put_mem_long((uae_u32*)(addr + gb->vram), b);
 		break;
 	}
@@ -3703,27 +4170,27 @@ static uae_u32 REGPARAM2 voodoo3_mb1_lget(struct pci_board_state* pcibs, uaecptr
 	struct rtggfxboard* gb = (struct rtggfxboard*)pcibs->userdata;
 	int m = gb->lfbbyteswapmode;
 	uae_u32 v = 0;
-	addr -= pcibs->bar[1];
+	addr -= pcibs->bar[gb->lfbbar];
 	addr &= 0x00ffffff;
 	switch (m)
 	{
 	case 0:
 		//v = ((uae_u32*)(addr + gb->vram))[0];
-		v = pcem_linear_read_l(addr, pcem_mapping_linear_priv);
+		v = gb->gfxchip_linear->read_l(addr, gb->gfxchip_linear->priv);
 		break;
 	case 1:
 		//v = do_get_mem_long((uae_u32*)(addr + gb->vram));
-		v = pcem_linear_read_l(addr, pcem_mapping_linear_priv);
+		v = gb->gfxchip_linear->read_l(addr, gb->gfxchip_linear->priv);
 		v = do_byteswap_32(v);
 		break;
 	case 2:
 		//v = ((uae_u32*)(addr + gb->vram))[0];
-		v = pcem_linear_read_l(addr, pcem_mapping_linear_priv);
+		v = gb->gfxchip_linear->read_l(addr, gb->gfxchip_linear->priv);
 		v = do_byteswap_32(v);
 		break;
 	case 3:
 		//v = do_get_mem_long((uae_u32*)(addr + gb->vram));
-		v = pcem_linear_read_l(addr, pcem_mapping_linear_priv);
+		v = gb->gfxchip_linear->read_l(addr, gb->gfxchip_linear->priv);
 		v = do_byteswap_32(v);
 		v = (v >> 16) | (v << 16);
 		break;
@@ -3735,29 +4202,29 @@ static void REGPARAM2 voodoo3_mb1_wput(struct pci_board_state *pcibs, uaecptr ad
 {
 	struct rtggfxboard *gb = (struct rtggfxboard*)pcibs->userdata;
 	int m = gb->lfbbyteswapmode;
-	addr -= pcibs->bar[1];
+	addr -= pcibs->bar[gb->lfbbar];
 	addr &= 0x00ffffff;
 	switch (m)
 	{
 	case 0:
 		//*((uae_u16*)(addr + gb->vram)) = b;
-		pcem_linear_write_w(addr, b, pcem_mapping_linear_priv);
+		gb->gfxchip_linear->write_w(addr, b, gb->gfxchip_linear->priv);
 		break;
 	case 1:
 		addr ^= 2;
 		b = do_byteswap_16(b);
 		//do_put_mem_word((uae_u16*)(addr + gb->vram), b);
-		pcem_linear_write_w(addr, b, pcem_mapping_linear_priv);
+		gb->gfxchip_linear->write_w(addr, b, gb->gfxchip_linear->priv);
 		break;
 	case 2:
 		//do_put_mem_word((uae_u16*)(addr + gb->vram), b);
 		b = do_byteswap_16(b);
-		pcem_linear_write_w(addr, b, pcem_mapping_linear_priv);
+		gb->gfxchip_linear->write_w(addr, b, gb->gfxchip_linear->priv);
 		break;
 	case 3:
 		//do_put_mem_word((uae_u16*)(addr + gb->vram), b);
 		b = do_byteswap_16(b);
-		pcem_linear_write_w(addr, b, pcem_mapping_linear_priv);
+		gb->gfxchip_linear->write_w(addr, b, gb->gfxchip_linear->priv);
 		break;
 	}
 }
@@ -3766,28 +4233,28 @@ static uae_u32 REGPARAM2 voodoo3_mb1_wget(struct pci_board_state* pcibs, uaecptr
 	struct rtggfxboard* gb = (struct rtggfxboard*)pcibs->userdata;
 	int m = gb->lfbbyteswapmode;
 	uae_u32 v = 0;
-	addr -= pcibs->bar[1];
+	addr -= pcibs->bar[gb->lfbbar];
 	addr &= 0x00ffffff;
 	switch (m)
 	{
 	case 0:
 		//v = *((uae_u16*)(addr + gb->vram));
-		v = pcem_linear_read_w(addr, pcem_mapping_linear_priv);
+		v = gb->gfxchip_linear->read_w(addr, gb->gfxchip_linear->priv);
 		break;
 	case 1:
 		addr ^= 2;
 		//v = *((uae_u16*)(addr + gb->vram));
-		v = pcem_linear_read_w(addr, pcem_mapping_linear_priv);
+		v = gb->gfxchip_linear->read_w(addr, gb->gfxchip_linear->priv);
 		v = do_byteswap_16(v);
 		break;
 	case 2:
 		//v = do_get_mem_word((uae_u16*)(addr + gb->vram));
-		v = pcem_linear_read_w(addr, pcem_mapping_linear_priv);
+		v = gb->gfxchip_linear->read_w(addr, gb->gfxchip_linear->priv);
 		v = do_byteswap_16(v);
 		break;
 	case 3:
 		//v = do_get_mem_word((uae_u16*)(addr + gb->vram));
-		v = pcem_linear_read_w(addr, pcem_mapping_linear_priv);
+		v = gb->gfxchip_linear->read_w(addr, gb->gfxchip_linear->priv);
 		v = do_byteswap_16(v);
 		break;
 	}
@@ -3798,7 +4265,7 @@ static void REGPARAM2 voodoo3_mb1_bput(struct pci_board_state *pcibs, uaecptr ad
 {
 	struct rtggfxboard *gb = (struct rtggfxboard*)pcibs->userdata;
 	int m = gb->lfbbyteswapmode;
-	addr -= pcibs->bar[1];
+	addr -= pcibs->bar[gb->lfbbar];
 	addr &= 0x00ffffff;
 	switch (m)
 	{
@@ -3807,14 +4274,14 @@ static void REGPARAM2 voodoo3_mb1_bput(struct pci_board_state *pcibs, uaecptr ad
 		addr ^= 3;
 		break;
 	}
-	pcem_linear_write_b(addr, b, pcem_mapping_linear_priv);
+	gb->gfxchip_linear->write_b(addr, b, gb->gfxchip_linear->priv);
 	//do_put_mem_byte((uae_u8*)(addr + gb->vram), b);
 }
 static uae_u32 REGPARAM2 voodoo3_mb1_bget(struct pci_board_state *pcibs, uaecptr addr)
 {
 	struct rtggfxboard *gb = (struct rtggfxboard*)pcibs->userdata;
 	int m = gb->lfbbyteswapmode;
-	addr -= pcibs->bar[1];
+	addr -= pcibs->bar[gb->lfbbar];
 	addr &= 0x00ffffff;
 	switch (m)
 	{
@@ -3823,7 +4290,7 @@ static uae_u32 REGPARAM2 voodoo3_mb1_bget(struct pci_board_state *pcibs, uaecptr
 		addr ^= 3;
 		break;
 	}
-	uae_u32 v = pcem_linear_read_b(addr, pcem_mapping_linear_priv);
+	uae_u32 v = gb->gfxchip_linear->read_b(addr, gb->gfxchip_linear->priv);
 	//uae_u32 v =  do_get_mem_byte((uae_u8*)(addr + gb->vram));
 	return v;
 }
@@ -3831,7 +4298,7 @@ static uae_u32 REGPARAM2 voodoo3_mb1_bget(struct pci_board_state *pcibs, uaecptr
 
 static uae_u32 REGPARAM2 voodoo3_bios_bget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	struct rtggfxboard* gb = getgfxboard(addr);
+	struct rtggfxboard *gb = (struct rtggfxboard*)pcibs->userdata;
 	if (!gb->bios)
 		return 0;
 	addr &= gb->bios_mask;
@@ -3846,8 +4313,6 @@ static uae_u32 REGPARAM2 voodoo3_bios_lget(struct pci_board_state *pcibs, uaecpt
 	return (voodoo3_bios_wget(pcibs, addr + 0) << 24) | (voodoo3_bios_wget(pcibs, addr + 1) << 16) | (voodoo3_bios_wget(pcibs, addr + 2) << 8) | (voodoo3_bios_wget(pcibs, addr + 3) << 0);
 }
 
-uae_u8 get_pci_pcem(uaecptr addr);
-void put_pci_pcem(uaecptr addr, uae_u8 v);
 static const struct pci_config voodoo3_pci_config =
 {
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 1, 0, 0, 0, 0 }
@@ -3868,14 +4333,69 @@ static const struct pci_board voodoo3_pci_board =
 		{ NULL }
 	},
 	true,
-	get_pci_pcem, put_pci_pcem, pci_change_config
+	gfxchip_pci_get_config, gfxchip_pci_put_config, pci_change_config
 };
+
+static void REGPARAM2 permedia2_mmio_lput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_mem_gfxchip(gb->gfxchip, addr, b, 2);
+}
+static void REGPARAM2 permedia2_mmio_wput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_mem_gfxchip(gb->gfxchip, addr, b, 1);
+}
+static void REGPARAM2 permedia2_mmio_bput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_mem_gfxchip(gb->gfxchip, addr, b, 0);
+}
+static uae_u32 REGPARAM2 permedia2_mmio_lget(struct pci_board_state *pcibs, uaecptr addr)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_mem_gfxchip(gb->gfxchip, addr, 2);
+}
+static uae_u32 REGPARAM2 permedia2_mmio_wget(struct pci_board_state *pcibs, uaecptr addr)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_mem_gfxchip(gb->gfxchip, addr, 1);
+}
+static uae_u32 REGPARAM2 permedia2_mmio_bget(struct pci_board_state *pcibs, uaecptr addr)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_mem_gfxchip(gb->gfxchip, addr, 0);
+}
+
+
+static const struct pci_config permedia2_pci_config =
+{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0 }
+};
+static const struct pci_board permedia2_pci_board =
+{
+	_T("PERMEDIA2"),
+	&permedia2_pci_config, NULL, NULL, NULL, NULL, NULL,
+	{
+		{ permedia2_mmio_lget, permedia2_mmio_wget, permedia2_mmio_bget, permedia2_mmio_lput, permedia2_mmio_wput, permedia2_mmio_bput },
+		{ voodoo3_mb0_lget, voodoo3_mb0_wget, voodoo3_mb0_bget, voodoo3_mb0_lput, voodoo3_mb0_wput, voodoo3_mb0_bput },
+		{ voodoo3_mb0_lget, voodoo3_mb0_wget, voodoo3_mb0_bget, voodoo3_mb0_lput, voodoo3_mb0_wput, voodoo3_mb0_bput },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ voodoo3_bios_lget, voodoo3_bios_wget, voodoo3_bios_bget, NULL, NULL, NULL },
+		{ NULL }
+	},
+	true,
+	gfxchip_pci_get_config, gfxchip_pci_put_config, pci_change_config
+};
+
 
 void gfxboard_s3virge_lfb_endianswap(int m)
 {
 	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
 		struct rtggfxboard *gb = &rtggfxboards[i];
-		if (gb->active && gb->board->pci) {
+		if (gb->active && gb->board->bustype == GFXBOARD_BUSTYPE_PCI) {
 			gb->lfbbyteswapmode = m;
 		}
 	}
@@ -3884,7 +4404,7 @@ void gfxboard_s3virge_lfb_endianswap2(int m)
 {
 	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
 		struct rtggfxboard *gb = &rtggfxboards[i];
-		if (gb->active && gb->board->pci) {
+		if (gb->active && gb->board->bustype == GFXBOARD_BUSTYPE_PCI) {
 			gb->mmiobyteswapmode = m;
 		}
 	}
@@ -3916,12 +4436,12 @@ static int s3virgeaddr(struct pci_board_state *pcibs, uaecptr *addrp)
 
 static void REGPARAM2 s3virge_mb0_lput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
 	int swap = s3virgeaddr(pcibs, &addr);
 	if (swap > 0) {
 		if (swap == 1)
 			b = do_byteswap_32(b);
 	} else if (swap == -1) {
-		struct rtggfxboard *gb = getgfxboard(addr);
 		int m = gb->lfbbyteswapmode;
 		switch (m)
 		{
@@ -3932,20 +4452,23 @@ static void REGPARAM2 s3virge_mb0_lput(struct pci_board_state *pcibs, uaecptr ad
 			b = do_byteswap_32(b);
 			b = (b >> 16) | (b << 16);
 			break;
+		case 2:
+			b = do_byteswap_32(b);
+			break;
 		}
 	} else if (swap < -1) {
 
 	}
-	put_mem_pcem(addr, b, 2);
+	put_mem_gfxchip(gb->gfxchip, addr, b, 2);
 }
 static void REGPARAM2 s3virge_mb0_wput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
 	int swap = s3virgeaddr(pcibs, &addr);
 	if (swap > 0) {
 		if (swap == 1)
 			b = do_byteswap_16(b);
 	} else if (swap <= -1) {
-		struct rtggfxboard *gb = getgfxboard(addr);
 		int m = gb->lfbbyteswapmode;
 		switch (m)
 		{
@@ -3959,22 +4482,23 @@ static void REGPARAM2 s3virge_mb0_wput(struct pci_board_state *pcibs, uaecptr ad
 	} else if (swap < -1) {
 
 	}
-	put_mem_pcem(addr, b, 1);
+	put_mem_gfxchip(gb->gfxchip, addr, b, 1);
 }
 static void REGPARAM2 s3virge_mb0_bput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
 	int swap = s3virgeaddr(pcibs, &addr);
-	put_mem_pcem(addr, b, 0);
+	put_mem_gfxchip(gb->gfxchip, addr, b, 0);
 }
 static uae_u32 REGPARAM2 s3virge_mb0_lget(struct pci_board_state *pcibs, uaecptr addr)
 {
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
 	int swap = s3virgeaddr(pcibs, &addr);
-	uae_u32 v = get_mem_pcem(addr, 2);
+	uae_u32 v = get_mem_gfxchip(gb->gfxchip, addr, 2);
 	if (swap > 0) {
 		if (swap == 1)
 			v = do_byteswap_32(v);
 	} else if (swap == -1) {
-		struct rtggfxboard *gb = getgfxboard(addr);
 		int m = gb->lfbbyteswapmode;
 		switch (m)
 		{
@@ -3985,6 +4509,9 @@ static uae_u32 REGPARAM2 s3virge_mb0_lget(struct pci_board_state *pcibs, uaecptr
 			v = (v >> 16) | (v << 16);
 			v = do_byteswap_32(v);
 			break;
+		case 2:
+			v = do_byteswap_32(v);
+			break;
 		}
 	} else if (swap < -1) {
 
@@ -3993,13 +4520,13 @@ static uae_u32 REGPARAM2 s3virge_mb0_lget(struct pci_board_state *pcibs, uaecptr
 }
 static uae_u32 REGPARAM2 s3virge_mb0_wget(struct pci_board_state *pcibs, uaecptr addr)
 {
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
 	int swap = s3virgeaddr(pcibs, &addr);
-	uae_u32 v = get_mem_pcem(addr, 1);
+	uae_u32 v = get_mem_gfxchip(gb->gfxchip, addr, 1);
 	if (swap > 0) {
 		if (swap == 1)
 			v = do_byteswap_16(v);
 	} else if (swap == -1) {
-		struct rtggfxboard *gb = getgfxboard(addr);
 		int m = gb->lfbbyteswapmode;
 		switch (m)
 		{
@@ -4017,38 +4544,120 @@ static uae_u32 REGPARAM2 s3virge_mb0_wget(struct pci_board_state *pcibs, uaecptr
 }
 static uae_u32 REGPARAM2 s3virge_mb0_bget(struct pci_board_state *pcibs, uaecptr addr)
 {
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
 	int swap = s3virgeaddr(pcibs, &addr);
-	uae_u32 v = get_mem_pcem(addr, 0);
+	uae_u32 v = get_mem_gfxchip(gb->gfxchip, addr, 0);
 	return v;
 }
 
 static void REGPARAM2 s3virge_io_lput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
-	put_io_pcem(addr, b, 2);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_io_gfxchip(gb->gfxchip, addr, b, 2);
 }
 static void REGPARAM2 s3virge_io_wput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
-	put_io_pcem(addr, b, 1);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_io_gfxchip(gb->gfxchip, addr, b, 1);
 }
 static void REGPARAM2 s3virge_io_bput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
 {
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
 	//write_log(_T("s3virge_io_bput(%08x,%02x) PC=%08x\n"), addr, b & 0xff, M68K_GETPC);
-	put_io_pcem(addr, b, 0);
+	put_io_gfxchip(gb->gfxchip, addr, b, 0);
 }
 static uae_u32 REGPARAM2 s3virge_io_lget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	return get_io_pcem(addr, 2);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_io_gfxchip(gb->gfxchip, addr, 2);
 }
 static uae_u32 REGPARAM2 s3virge_io_wget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	return get_io_pcem(addr, 1);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	return get_io_gfxchip(gb->gfxchip, addr, 1);
 }
 static uae_u32 REGPARAM2 s3virge_io_bget(struct pci_board_state *pcibs, uaecptr addr)
 {
-	uae_u32 v = get_io_pcem(addr, 0);
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	uae_u32 v = get_io_gfxchip(gb->gfxchip, addr, 0);
 	//write_log(_T("s3virge_io_bget(%08x,%02x) PC=%08x\n"), addr, v & 0xff, M68K_GETPC);
 	return v;
 }
+
+static void REGPARAM2 matrox_io_lput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_mem_gfxchip(gb->gfxchip, addr, b, 2);
+}
+static void REGPARAM2 matrox_io_wput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_mem_gfxchip(gb->gfxchip, addr, b, 1);
+}
+static void REGPARAM2 matrox_io_bput(struct pci_board_state *pcibs, uaecptr addr, uae_u32 b)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	put_mem_gfxchip(gb->gfxchip, addr, b, 0);
+}
+static uae_u32 REGPARAM2 matrox_io_lget(struct pci_board_state *pcibs, uaecptr addr)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	uae_u32 b = get_mem_gfxchip(gb->gfxchip, addr, 2);
+	return b;
+}
+static uae_u32 REGPARAM2 matrox_io_wget(struct pci_board_state *pcibs, uaecptr addr)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	uae_u16 b = get_mem_gfxchip(gb->gfxchip, addr, 1);
+	return b;
+}
+static uae_u32 REGPARAM2 matrox_io_bget(struct pci_board_state *pcibs, uaecptr addr)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)pcibs->userdata;
+	uae_u32 v = get_mem_gfxchip(gb->gfxchip, addr, 0);
+	return v;
+}
+
+static const struct pci_config matrox_pci_config =
+{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0 }
+};
+
+static const struct pci_board matrox_pci_board2 =
+{
+	_T("MATROX"),
+	&matrox_pci_config, NULL, NULL, NULL, NULL, NULL,
+	{
+		{ voodoo3_mb1_lget, voodoo3_mb1_wget, voodoo3_mb1_bget, voodoo3_mb1_lput, voodoo3_mb1_wput, voodoo3_mb1_bput },
+		{ matrox_io_lget, matrox_io_wget, matrox_io_bget, matrox_io_lput, matrox_io_wput, matrox_io_bput },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ voodoo3_bios_lget, voodoo3_bios_wget, voodoo3_bios_bget, NULL, NULL, NULL },
+		{ NULL },
+	},
+	true,
+	gfxchip_pci_get_config, gfxchip_pci_put_config, pci_change_config
+};
+
+static const struct pci_board matrox_pci_board =
+{
+	_T("MATROX"),
+	&matrox_pci_config, NULL, NULL, NULL, NULL, NULL,
+	{
+		{ matrox_io_lget, matrox_io_wget, matrox_io_bget, matrox_io_lput, matrox_io_wput, matrox_io_bput },
+		{ voodoo3_mb1_lget, voodoo3_mb1_wget, voodoo3_mb1_bget, voodoo3_mb1_lput, voodoo3_mb1_wput, voodoo3_mb1_bput },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ voodoo3_bios_lget, voodoo3_bios_wget, voodoo3_bios_bget, NULL, NULL, NULL },
+		{ NULL },
+	},
+	true,
+	gfxchip_pci_get_config, gfxchip_pci_put_config, pci_change_config
+};
 
 static const struct pci_config s3virge_pci_config =
 {
@@ -4067,12 +4676,61 @@ static const struct pci_board s3virge_pci_board =
 		{ NULL },
 		{ NULL },
 		{ voodoo3_bios_lget, voodoo3_bios_wget, voodoo3_bios_bget, NULL, NULL, NULL },
+		{ s3virge_io_lget, s3virge_io_wget, s3virge_io_bget, s3virge_io_lput, s3virge_io_wput, s3virge_io_bput },
+		// Legacy VGA window (0xa0000-0xbffff), decoded by the VGA core without a BAR
+		{ voodoo3_mb0_lget, voodoo3_mb0_wget, voodoo3_mb0_bget, voodoo3_mb0_lput, voodoo3_mb0_wput, voodoo3_mb0_bput }
+	},
+	true,
+	gfxchip_pci_get_config, gfxchip_pci_put_config, pci_change_config
+};
+
+static const struct pci_config s3trio_pci_config =
+{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0 }
+};
+
+static const struct pci_board s3trio_pci_board =
+{
+	_T("S3TRIO"),
+	&s3trio_pci_config, NULL, NULL, NULL, NULL, NULL,
+	{
+		{ voodoo3_mb0_lget, voodoo3_mb0_wget, voodoo3_mb0_bget, voodoo3_mb0_lput, voodoo3_mb0_wput, voodoo3_mb0_bput },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ voodoo3_bios_lget, voodoo3_bios_wget, voodoo3_bios_bget, NULL, NULL, NULL },
+		{ s3virge_io_lget, s3virge_io_wget, s3virge_io_bget, s3virge_io_lput, s3virge_io_wput, s3virge_io_bput },
+		// Legacy VGA window, the Trio32/64 MMIO registers are at 0xa8000
+		{ voodoo3_mb0_lget, voodoo3_mb0_wget, voodoo3_mb0_bget, voodoo3_mb0_lput, voodoo3_mb0_wput, voodoo3_mb0_bput }
+	},
+	true,
+	gfxchip_pci_get_config, gfxchip_pci_put_config, pci_change_config
+};
+
+static const struct pci_config gd5446_pci_config =
+{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0 }
+};
+
+static const struct pci_board gd5446_pci_board =
+{
+	_T("GD5446"),
+	&gd5446_pci_config, NULL, NULL, NULL, NULL, NULL,
+	{
+		{ voodoo3_mb0_lget, voodoo3_mb0_wget, voodoo3_mb0_bget, voodoo3_mb0_lput, voodoo3_mb0_wput, voodoo3_mb0_bput },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ NULL },
+		{ voodoo3_bios_lget, voodoo3_bios_wget, voodoo3_bios_bget, NULL, NULL, NULL },
 		{ s3virge_io_lget, s3virge_io_wget, s3virge_io_bget, s3virge_io_lput, s3virge_io_wput, s3virge_io_bput }
 	},
 	true,
-	get_pci_pcem, put_pci_pcem, pci_change_config
+	gfxchip_pci_get_config, gfxchip_pci_put_config, pci_change_config
 };
-
 
 int gfxboard_get_index_from_id(int id)
 {
@@ -4155,6 +4813,15 @@ int gfxboard_get_configtype(struct rtgboardconfig *rbc)
 	struct rtggfxboard *gb = &rtggfxboards[rbc->rtg_index];
 	gb->board = find_board(type);
 	return gb->board->configtype;
+}
+
+bool gfxboard_get_switcher(struct rtgboardconfig *rbc)
+{
+	int type = rbc->rtgmem_type;
+	if (type < GFXBOARD_HARDWARE)
+		return true;
+	const struct gfxboard *b = find_board(type);
+	return b->hasswitcher;
 }
 
 bool gfxboard_need_byteswap (struct rtgboardconfig *rbc)
@@ -4249,8 +4916,6 @@ static void gfxboard_init (struct autoconfig_info *aci, struct rtggfxboard *gb)
 	gb->gfxmem_bank = gfxmem_banks[gb->rtg_index];
 	gb->gfxmem_bank->mask = gb->rbc->rtgmem_size - 1;
 	gb->p4z2 = false;
-	zfile_fclose (gb->p4rom);
-	gb->p4rom = NULL;
 	gb->banksize_mask = gb->board->banksize - 1;
 	memset (gb->cirrus_pci, 0, sizeof gb->cirrus_pci);
 	reset_pci (gb);
@@ -4286,9 +4951,8 @@ static void loadp4rom (struct rtggfxboard *gb)
 	}
 	// main flash code
 	zfile_fseek (gb->p4rom, 16384, SEEK_SET);
-	zfile_fread (&gb->automemory[PICASSOIV_FLASH_OFFSET], 1, PICASSOIV_MAX_FLASH, gb->p4rom);
-	zfile_fclose (gb->p4rom);
-	gb->p4rom = NULL;
+	zfile_fread (&gb->automemory[PICASSOIV_FLASH_OFFSET / 2], 1, PICASSOIV_MAX_FLASH, gb->p4rom);
+	gb->p4flashrom = flash_new(gb->automemory, 131072, 131072, 0x01, 0x20, gb->p4rom, 0);
 	write_log (_T("PICASSOIV: flash rom loaded\n"));
 }
 
@@ -4307,33 +4971,43 @@ bool gfxboard_init_memory (struct autoconfig_info *aci)
 	
 	z2_flags = 0x05; // 1M
 	z3_flags = 0;
+	type = 0;
 	bank = gb->board->banksize;
-	bank /= 0x00100000;
-	if (bank >= 16) {
-		ext_size = true;
-		bank /= 16;
-		while (bank > 1) {
-			z3_flags++;
-			bank >>= 1;
-		}
-	} else {
-		while (bank > 1) {
+	if (bank <= 0x40000) {
+		z2_flags = 0x00;
+		while (bank >= 0x10000) {
 			z2_flags++;
-			bank >>= 1;
+			bank /= 2;
 		}
-		z2_flags &= 7;
-	}
-	if (gb->board->configtype == 3) {
-		type = 0x80;
-		flags |= 0x10;
-		if (ext_size) {
-			flags |= 0x20;
-			type |= z3_flags;
-		} else {
-			type |= z2_flags;
-		}
-	} else {
 		type = z2_flags | 0xc0;
+	} else {
+		bank /= 0x00100000;
+		if (bank >= 16) {
+			ext_size = true;
+			bank /= 16;
+			while (bank > 1) {
+				z3_flags++;
+				bank >>= 1;
+			}
+		} else {
+			while (bank > 1) {
+				z2_flags++;
+				bank >>= 1;
+			}
+			z2_flags &= 7;
+		}
+		if (gb->board->configtype == 3) {
+			type = 0x80;
+			flags |= 0x10;
+			if (ext_size) {
+				flags |= 0x20;
+				type |= z3_flags;
+			} else {
+				type |= z2_flags;
+			}
+		} else {
+			type = z2_flags | 0xc0;
+		}
 	}
 	type |= gb->board->model_registers && !gb->board->model_extra ? 0x08 : 0x00;
 	flags |= gb->board->er_flags;
@@ -4357,21 +5031,21 @@ bool gfxboard_init_memory (struct autoconfig_info *aci)
 		TCHAR path[MAX_DPATH];
 		fetch_rompath (path, sizeof path / sizeof (TCHAR));
 
-		gb->p4rom = read_device_rom(p, ROMTYPE_PICASSOIV, 0, roms);
+		if (rl) {
+			gb->p4rom = flashromfile_open(rl->path);
+		}
 
 		if (!gb->p4rom && p->picassoivromfile[0] && zfile_exists(p->picassoivromfile))
-			gb->p4rom = read_rom_name(p->picassoivromfile);
-
-		if (!gb->p4rom && rl)
-			gb->p4rom = read_rom(rl->rd);
+			gb->p4rom = flashromfile_open(p->picassoivromfile);
 
 		if (!gb->p4rom) {
 			_tcscat (path, _T("picasso_iv_flash.rom"));
-			gb->p4rom = read_rom_name (path);
+			gb->p4rom = flashromfile_open(path);
 			if (!gb->p4rom)
-				gb->p4rom = read_rom_name (_T("picasso_iv_flash.rom"));
+				gb->p4rom = flashromfile_open(_T("picasso_iv_flash.rom"));
 		}
 		if (gb->p4rom) {
+			zfile_fseek (gb->p4rom, 0, SEEK_SET);
 			zfile_fread (gb->p4autoconfig, sizeof gb->p4autoconfig, 1, gb->p4rom);
 			copyp4autoconfig (gb, gb->board->configtype == 3 ? 192 : 0);
 			if (gb->board->configtype == 3) {
@@ -4399,16 +5073,22 @@ bool gfxboard_init_memory (struct autoconfig_info *aci)
 			gb->monswitch_keep_trying = true;
 		}
 	}
-	if (gb->board->pci) {
+	if (gb->board->bustype > 0) {
 		aci->zorro = -1;
 	}
 	aci->parent = aci;
 	if (!aci->doinit) {
-		if (gb->rbc->rtgmem_type == GFXBOARD_ID_VGA) {
+		if (gb->rbc->rtgmem_type == GFXBOARD_ID_ALTAIS_Z3) {
+			aci->start = 0x20000000;
+			aci->size = 0x1000000;
+		} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_EGS_110_24) {
+			aci->start = 0x0d000000;
+			aci->size = 0x01000000;
+		} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_VGA) {
 			static const int parent[] = { ROMTYPE_A1060, ROMTYPE_A2088, ROMTYPE_A2088T, ROMTYPE_A2286, ROMTYPE_A2386, 0 };
 			aci->parent_romtype = parent;
-		} else if (gb->board->pci) {
-			static const int parent[] = { ROMTYPE_GREX, ROMTYPE_MEDIATOR, ROMTYPE_PROMETHEUS, 0 };
+		} else if (gb->board->bustype == GFXBOARD_BUSTYPE_PCI) {
+			static const int parent[] = { ROMTYPE_GREX, ROMTYPE_MEDIATOR, ROMTYPE_PROMETHEUS, ROMTYPE_PROMETHEUSFS, 0 };
 			aci->parent_romtype = parent;
 		} else {
 			memcpy(aci->autoconfig_raw, gb->automemory, sizeof aci->autoconfig_raw);
@@ -4436,30 +5116,30 @@ bool gfxboard_init_memory (struct autoconfig_info *aci)
 	_stprintf(gb->lbsmemorybankname, _T("%s VRAM LONGSWAP"), gb->board->name);
 	_stprintf(gb->regbankname, _T("%s REG"), gb->board->name);
 
-	memcpy(&gb->gfxboard_bank_memory, &tmpl_gfxboard_bank_memory, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_wbsmemory, &tmpl_gfxboard_bank_wbsmemory, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_lbsmemory, &tmpl_gfxboard_bank_lbsmemory, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_nbsmemory, &tmpl_gfxboard_bank_nbsmemory, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_registers, &tmpl_gfxboard_bank_registers, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_registers2, &tmpl_gfxboard_bank_registers2, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_special, &tmpl_gfxboard_bank_special, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_memory_nojit, &tmpl_gfxboard_bank_memory_nojit, sizeof addrbank);
+	memcpy(&gb->gfxboard_bank_memory, &tmpl_gfxboard_bank_memory, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_wbsmemory, &tmpl_gfxboard_bank_wbsmemory, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_lbsmemory, &tmpl_gfxboard_bank_lbsmemory, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_nbsmemory, &tmpl_gfxboard_bank_nbsmemory, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_registers, &tmpl_gfxboard_bank_registers, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_registers2, &tmpl_gfxboard_bank_registers2, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_special, &tmpl_gfxboard_bank_special, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_memory_nojit, &tmpl_gfxboard_bank_memory_nojit, sizeof(addrbank));
 
-	memcpy(&gb->gfxboard_bank_vram_pcem, &tmpl_gfxboard_bank_vram_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_vram_normal_pcem, &tmpl_gfxboard_bank_vram_normal_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_vram_wordswap_pcem, &tmpl_gfxboard_bank_vram_wordswap_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_vram_longswap_pcem, &tmpl_gfxboard_bank_vram_longswap_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_vram_cv_1_pcem, &tmpl_gfxboard_bank_vram_cv_1_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_vram_p4z2_pcem, &tmpl_gfxboard_bank_vram_p4z2_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_io_swap_pcem, &tmpl_gfxboard_bank_io_swap_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_io_swap2_pcem, &tmpl_gfxboard_bank_io_swap2_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_io_pcem, &tmpl_gfxboard_bank_io_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_pci_pcem, &tmpl_gfxboard_bank_pci_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_mmio_pcem, &tmpl_gfxboard_bank_mmio_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_mmio_wbs_pcem, &tmpl_gfxboard_bank_mmio_wbs_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_mmio_lbs_pcem, &tmpl_gfxboard_bank_mmio_lbs_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_special_pcem, &tmpl_gfxboard_bank_special_pcem, sizeof addrbank);
-	memcpy(&gb->gfxboard_bank_bios, &tmpl_gfxboard_bank_bios, sizeof addrbank);
+	memcpy(&gb->gfxboard_bank_vram_gfxchip, &tmpl_gfxboard_bank_vram_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_vram_normal_gfxchip, &tmpl_gfxboard_bank_vram_normal_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_vram_wordswap_gfxchip, &tmpl_gfxboard_bank_vram_wordswap_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_vram_longswap_gfxchip, &tmpl_gfxboard_bank_vram_longswap_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_vram_cv_1_gfxchip, &tmpl_gfxboard_bank_vram_cv_1_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_vram_p4z2_gfxchip, &tmpl_gfxboard_bank_vram_p4z2_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_io_swap_gfxchip, &tmpl_gfxboard_bank_io_swap_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_io_swap2_gfxchip, &tmpl_gfxboard_bank_io_swap2_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_io_gfxchip, &tmpl_gfxboard_bank_io_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_pci_gfxchip, &tmpl_gfxboard_bank_pci_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_mmio_gfxchip, &tmpl_gfxboard_bank_mmio_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_mmio_wbs_gfxchip, &tmpl_gfxboard_bank_mmio_wbs_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_mmio_lbs_gfxchip, &tmpl_gfxboard_bank_mmio_lbs_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_special_gfxchip, &tmpl_gfxboard_bank_special_gfxchip, sizeof(addrbank));
+	memcpy(&gb->gfxboard_bank_bios, &tmpl_gfxboard_bank_bios, sizeof(addrbank));
 
 	gb->gfxboard_bank_memory.name = gb->memorybankname;
 	gb->gfxboard_bank_memory_nojit.name = gb->memorybanknamenojit;
@@ -4474,7 +5154,7 @@ bool gfxboard_init_memory (struct autoconfig_info *aci)
 
 	gb->active = true;
 
-	if (gb->board->pci) {
+	if (gb->board->bustype == GFXBOARD_BUSTYPE_PCI) {
 
 		TCHAR path[MAX_DPATH];
 		fetch_rompath(path, sizeof path / sizeof(TCHAR));
@@ -4482,7 +5162,7 @@ bool gfxboard_init_memory (struct autoconfig_info *aci)
 			_tcscat(path, _T("voodoo3.rom"));
 		else
 			_tcscat(path, _T("s3virge.rom"));
-		struct zfile *zf = read_rom_name(path);
+		struct zfile *zf = read_rom_name(path, false);
 		if (zf) {
 			gb->bios = xcalloc(uae_u8, 65536);
 			gb->bios_mask = 65535;
@@ -4499,15 +5179,78 @@ bool gfxboard_init_memory (struct autoconfig_info *aci)
 		copyvrambank(&gb->gfxboard_bank_memory, gb->gfxmem_bank, false);
 		gb->configured_mem = 1;
 		gb->configured_regs = 1;
+		gb->lfbbar = 1;
 		struct pci_bridge *b = pci_bridge_get();
 		if (b) {
-			if (gb->rbc->rtgmem_type == GFXBOARD_ID_VOODOO3_PCI || gb->rbc->rtgmem_type == GFXBOARD_ID_VOODOO5_PCI)
-				gb->pcibs = pci_board_add(b, &voodoo3_pci_board, -1, 0, aci, gb);
-			else
-				gb->pcibs = pci_board_add(b, &s3virge_pci_board, -1, 0, aci, gb);
+			if (gb->rbc->rtgmem_type == GFXBOARD_ID_VOODOO3_PCI || gb->rbc->rtgmem_type == GFXBOARD_ID_VOODOO5_PCI) {
+				gb->pcibs = pci_board_add(b, &voodoo3_pci_board, -1, -1, aci, gb);
+			} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_PERMEDIA2_PCI) {
+				if (is_device_rom(p, ROMTYPE_GREX, 0) >= 0) {
+					gb->pcibs = pci_board_add(b, &permedia2_pci_board, 0, -1, aci, gb);
+				} else {
+					gb->pcibs = pci_board_add(b, &permedia2_pci_board, -1, -1, aci, gb);
+				}
+			} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_GD5446_PCI) {
+				gb->pcibs = pci_board_add(b, &gd5446_pci_board, -1, -1, aci, gb);
+			} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_S3TRIO64_PCI) {
+				gb->pcibs = pci_board_add(b, &s3trio_pci_board, -1, -1, aci, gb);
+			} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_S3VIRGE_PCI) {
+				gb->pcibs = pci_board_add(b, &s3virge_pci_board, -1, -1, aci, gb);
+			} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_MATROX_MILLENNIUM_PCI) {
+				gb->pcibs = pci_board_add(b, &matrox_pci_board, -1, -1, aci, gb);
+			} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_MATROX_MILLENNIUM_II_PCI) {
+				gb->pcibs = pci_board_add(b, &matrox_pci_board2, -1, -1, aci, gb);
+				gb->lfbbar = 0;
+			} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_MATROX_MYSTIQUE_PCI) {
+				gb->pcibs = pci_board_add(b, &matrox_pci_board, -1, -1, aci, gb);
+			} else if (gb->rbc->rtgmem_type == GFXBOARD_ID_MATROX_MYSTIQUE220_PCI) {
+				gb->pcibs = pci_board_add(b, &matrox_pci_board2, -1, -1, aci, gb);
+				gb->lfbbar = 0;
+			}
 		}
 		gb->gfxboard_intena = 1;
 		return true;
+	}
+	if (gb->board->bustype == GFXBOARD_BUSTYPE_DRACO) {
+		gb->gfxboard_bank_memory.bget = gfxboard_bget_mem;
+		gb->gfxboard_bank_memory.bput = gfxboard_bput_mem;
+		gb->gfxboard_bank_memory.wput = gfxboard_wput_mem;
+		uaecptr start = 0x20000000;
+		gb->gfxboardmem_start = start + 0xc00000;
+		init_board(gb);
+		copyvrambank(&gb->gfxboard_bank_memory, gb->gfxmem_bank, true);
+		copyvrambank(&gb->gfxboard_bank_vram_gfxchip, gb->gfxmem_bank, true);
+		map_banks(&gb->gfxboard_bank_vram_gfxchip, gb->gfxboardmem_start >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16, 0);
+		map_banks(&gb->gfxboard_bank_mmio_wbs_gfxchip, (start + 0xb00000) >> 16, 1, 0);
+		map_banks(&gb->gfxboard_bank_special_gfxchip, (start + 0x000000) >> 16, 1, 0);
+		gb->gfxchip_vram_offset = 0x800000;
+		gb->gfxchip_vram_mask = 0x3fffff;
+		gb->gfxchip_io_mask = 0x3fff;
+		gb->gfxchip_mmio_offset = 0x00300000;
+		gb->gfxchip_mmio_mask = 0xff;
+		gb->configured_regs = gb->gfxmem_bank->start >> 16;
+		gb->gfxboard_intena = 1;
+		gb->configured_mem = 1;
+		gb->configured_regs = 1;
+	}
+	if (gb->rbc->rtgmem_type == GFXBOARD_ID_EGS_110_24) {
+		gb->gfxboard_bank_memory.bget = gfxboard_bget_mem;
+		gb->gfxboard_bank_memory.bput = gfxboard_bput_mem;
+		gb->gfxboard_bank_memory.wput = gfxboard_wput_mem;
+		uaecptr start = 0x0d000000;
+		gb->gfxboardmem_start = start;
+		init_board(gb);
+		copyvrambank(&gb->gfxboard_bank_memory, gb->gfxmem_bank, true);
+		copyvrambank(&gb->gfxboard_bank_vram_gfxchip, gb->gfxmem_bank, true);
+		map_banks(&gb->gfxboard_bank_vram_gfxchip, gb->gfxboardmem_start >> 16, gb->gfxboard_bank_vram_gfxchip.allocated_size >> 16, 0);
+		map_banks(&gb->gfxboard_bank_special_gfxchip, 0xc080000 >> 16, 1, 0);
+		gb->gfxchip_vram_offset = 0x800000;
+		gb->gfxchip_vram_mask = gb->rbc->rtgmem_size - 1;
+		gb->gfxchip_mmio_offset = 0x1000000;
+		gb->gfxchip_mmio_mask = 0x3fff;
+		gb->configured_regs = gb->gfxmem_bank->start >> 16;
+		gb->configured_mem = 1;
+		gb->configured_regs = 1;
 	}
 
 	if (gb->rbc->rtgmem_type == GFXBOARD_ID_VGA) {
@@ -4538,13 +5281,13 @@ bool gfxboard_init_memory_p4_z2 (struct autoconfig_info *aci)
 	if (!aci->doinit)
 		return true;
 
-	memcpy(&gb->gfxboard_bank_memory, &tmpl_gfxboard_bank_memory, sizeof addrbank);
+	memcpy(&gb->gfxboard_bank_memory, &tmpl_gfxboard_bank_memory, sizeof(addrbank));
 	gb->gfxboard_bank_memory.bget = gfxboard_bget_mem_autoconfig;
 	gb->gfxboard_bank_memory.bput = gfxboard_bput_mem_autoconfig;
 	return true;
 }
 
-bool gfxboard_init_registersx(struct autoconfig_info *aci, int regnum)
+static bool gfxboard_init_registersx(struct autoconfig_info *aci, int regnum)
 {
 	struct rtggfxboard *gb = &rtggfxboards[aci->devnum];
 	int size;
@@ -4559,7 +5302,9 @@ bool gfxboard_init_registersx(struct autoconfig_info *aci, int regnum)
 	}
 
 	memset (gb->automemory, 0xff, GFXBOARD_AUTOCONFIG_SIZE);
-	if (gb->rbc->rtgmem_type == GFXBOARD_ID_PIXEL64) {
+	if (gb->rbc->rtgmem_type == GFXBOARD_ID_PIXEL64 ||
+		gb->rbc->rtgmem_type == GFXBOARD_ID_RETINA_Z2 || 
+		gb->rbc->rtgmem_type == GFXBOARD_ID_GRAFFITY_Z2) {
 		ew(gb, 0x00, 0xc0 | 0x02); // 128 Z2
 		size = BOARD_REGISTERS_SIZE * 2;
 	} else {
@@ -4567,7 +5312,7 @@ bool gfxboard_init_registersx(struct autoconfig_info *aci, int regnum)
 		size = BOARD_REGISTERS_SIZE;
 	}
 
-	ew (gb, 0x04, regnum ? gb->board->model_extra : gb->board->model_registers);
+	ew (gb, 0x04, regnum ? gb->board->model_extra : gb->board->model_registers & 0xff);
 	ew (gb, 0x10, gb->board->manufacturer >> 8);
 	ew (gb, 0x14, gb->board->manufacturer);
 
@@ -4637,185 +5382,185 @@ static uae_u32 REGPARAM2 gfxboard_lget_bios(uaecptr addr)
 	return (gfxboard_bget_bios(addr + 0) << 24) | (gfxboard_bget_bios(addr + 1) << 16) | (gfxboard_bget_bios(addr + 2) << 8) | (gfxboard_bget_bios(addr + 3) << 0);
 }
 
-// PCem wrapper
+// 86Box graphics chip wrapper
 
-static uae_u32 REGPARAM2 gfxboard_bget_vram_normal_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_vram_normal_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	uae_u8 	v = pcem_linear_read_b(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	uae_u8 	v = gb->gfxchip_linear->read_b(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_vram_normal_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_vram_normal_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	uae_u16 v;
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	v = pcem_linear_read_w(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	v = gb->gfxchip_linear->read_w(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_vram_normal_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_vram_normal_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	uae_u32 v;
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	v = pcem_linear_read_l(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	v = gb->gfxchip_linear->read_l(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	v = do_byteswap_32(v);
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_vram_normal_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_vram_normal_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_b(addr + pcem_mapping_linear_offset, b, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_b(addr + gb->gfxchip_linear->offset, b, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_wput_vram_normal_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_vram_normal_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_w(addr + pcem_mapping_linear_offset, w, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_w(addr + gb->gfxchip_linear->offset, w, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_lput_vram_normal_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_vram_normal_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
 	l = do_byteswap_32(l);
-	pcem_linear_write_l(addr + pcem_mapping_linear_offset, l, pcem_mapping_linear_priv);
+	gb->gfxchip_linear->write_l(addr + gb->gfxchip_linear->offset, l, gb->gfxchip_linear->priv);
 }
 
 
-static uae_u32 REGPARAM2 gfxboard_bget_vram_longswap_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_vram_longswap_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	uae_u8 v = pcem_linear_read_b(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	uae_u8 v = gb->gfxchip_linear->read_b(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_vram_longswap_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_vram_longswap_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	uae_u16 v = pcem_linear_read_w(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	uae_u16 v = gb->gfxchip_linear->read_w(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	v = do_byteswap_16(v);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_vram_longswap_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_vram_longswap_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	uae_u32 v = pcem_linear_read_l(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	uae_u32 v = gb->gfxchip_linear->read_l(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	v = do_byteswap_32(v);
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_vram_longswap_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_vram_longswap_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_b(addr + pcem_mapping_linear_offset, b, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_b(addr + gb->gfxchip_linear->offset, b, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_wput_vram_longswap_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_vram_longswap_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
+	addr += gb->gfxchip_vram_offset;
 	w = do_byteswap_16(w);
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_w(addr + pcem_mapping_linear_offset, w, pcem_mapping_linear_priv);
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_w(addr + gb->gfxchip_linear->offset, w, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_lput_vram_longswap_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_vram_longswap_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
+	addr += gb->gfxchip_vram_offset;
 	l = do_byteswap_32(l);
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_l(addr + pcem_mapping_linear_offset, l, pcem_mapping_linear_priv);
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_l(addr + gb->gfxchip_linear->offset, l, gb->gfxchip_linear->priv);
 }
 
 
-static uae_u32 REGPARAM2 gfxboard_bget_vram_wordswap_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_vram_wordswap_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
+	addr += gb->gfxchip_vram_offset;
 	addr ^= 1;
-	uae_u8 v = pcem_linear_read_b(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	uae_u8 v = gb->gfxchip_linear->read_b(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_vram_wordswap_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_vram_wordswap_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	uae_u16 v = pcem_linear_read_w(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	uae_u16 v = gb->gfxchip_linear->read_w(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_vram_wordswap_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_vram_wordswap_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	uae_u32 v = pcem_linear_read_l(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	uae_u32 v = gb->gfxchip_linear->read_l(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	v = (v >> 16) | (v << 16);
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_vram_wordswap_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_vram_wordswap_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
 	addr ^= 1;
-	pcem_linear_write_b(addr + pcem_mapping_linear_offset, b, pcem_mapping_linear_priv);
+	gb->gfxchip_linear->write_b(addr + gb->gfxchip_linear->offset, b, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_wput_vram_wordswap_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_vram_wordswap_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_w(addr + pcem_mapping_linear_offset, w, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_w(addr + gb->gfxchip_linear->offset, w, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_lput_vram_wordswap_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_vram_wordswap_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
+	addr += gb->gfxchip_vram_offset;
 	l = (l >> 16) | (l << 16);
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_l(addr + pcem_mapping_linear_offset, l, pcem_mapping_linear_priv);
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_l(addr + gb->gfxchip_linear->offset, l, gb->gfxchip_linear->priv);
 }
 
 
 
-static uae_u32 REGPARAM2 gfxboard_bget_vram_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_vram_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	uae_u8 	v = pcem_linear_read_b((addr & gb->pcem_vram_mask) + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	uae_u8 	v = gb->gfxchip_linear->read_b((addr & gb->gfxchip_vram_mask) + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_vram_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_vram_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	uae_u16 v;
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
+	addr += gb->gfxchip_vram_offset;
 	if (addr & 0x800000) {
 		;
 	} else if (addr & 0x400000) {
@@ -4823,7 +5568,7 @@ static uae_u32 REGPARAM2 gfxboard_wget_vram_pcem(uaecptr addr)
 	} else {
 		addr ^= 2;
 	}
-	v = pcem_linear_read_w((addr & gb->pcem_vram_mask) + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	v = gb->gfxchip_linear->read_w((addr & gb->gfxchip_vram_mask) + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	if (addr & 0x800000) {
 		v = do_byteswap_16(v);
 	} else if (addr & 0x400000) {
@@ -4833,13 +5578,13 @@ static uae_u32 REGPARAM2 gfxboard_wget_vram_pcem(uaecptr addr)
 	}
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_vram_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_vram_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	uae_u32 v;
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	v = pcem_linear_read_l((addr & gb->pcem_vram_mask) + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	v = gb->gfxchip_linear->read_l((addr & gb->gfxchip_vram_mask) + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	if (addr & 0x800000) {
 		v = do_byteswap_32(v);
 	} else if (addr & 0x400000) {
@@ -4849,19 +5594,19 @@ static uae_u32 REGPARAM2 gfxboard_lget_vram_pcem(uaecptr addr)
 	}
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_vram_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_vram_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_b(addr + pcem_mapping_linear_offset, b, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_b(addr + gb->gfxchip_linear->offset, b, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_wput_vram_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_vram_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
+	addr += gb->gfxchip_vram_offset;
 	if (addr & 0x800000) {
 		w = do_byteswap_16(w);
 	} else if (addr & 0x400000) {
@@ -4869,14 +5614,14 @@ static void REGPARAM2 gfxboard_wput_vram_pcem(uaecptr addr, uae_u32 w)
 	} else {
 		addr ^= 2;
 	}
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_w(addr + pcem_mapping_linear_offset, w, pcem_mapping_linear_priv);
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_w(addr + gb->gfxchip_linear->offset, w, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_lput_vram_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_vram_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
+	addr += gb->gfxchip_vram_offset;
 	if (addr & 0x800000) {
 		l = do_byteswap_32(l);
 	} else if (addr & 0x400000) {
@@ -4884,30 +5629,30 @@ static void REGPARAM2 gfxboard_lput_vram_pcem(uaecptr addr, uae_u32 l)
 	} else {
 		;
 	}
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_l(addr + pcem_mapping_linear_offset, l, pcem_mapping_linear_priv);
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_l(addr + gb->gfxchip_linear->offset, l, gb->gfxchip_linear->priv);
 }
 
-static uae_u32 REGPARAM2 gfxboard_bget_vram_cv_1_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_vram_cv_1_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	uae_u8 	v = pcem_linear_read_b(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	uae_u8 	v = gb->gfxchip_linear->read_b(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_vram_cv_1_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_vram_cv_1_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	uae_u16 v;
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
+	addr += gb->gfxchip_vram_offset;
 	if (gb->device_data & 0x40) {
 		addr ^= 2;
 	} else if (gb->device_data & 0x20) {
 		;
 	}
-	v = pcem_linear_read_w(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	v = gb->gfxchip_linear->read_w(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	if (gb->device_data & 0x40) {
 		;
 	} else if (gb->device_data & 0x20) {
@@ -4917,13 +5662,13 @@ static uae_u32 REGPARAM2 gfxboard_wget_vram_cv_1_pcem(uaecptr addr)
 	}
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_vram_cv_1_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_vram_cv_1_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	uae_u32 v;
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	v = pcem_linear_read_l(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	v = gb->gfxchip_linear->read_l(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	if (gb->device_data & 0x40) {
 		;
 	} else if (gb->device_data & 0x20) {
@@ -4933,20 +5678,20 @@ static uae_u32 REGPARAM2 gfxboard_lget_vram_cv_1_pcem(uaecptr addr)
 	}
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_vram_cv_1_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_vram_cv_1_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
-	pcem_linear_write_b(addr + pcem_mapping_linear_offset, b, pcem_mapping_linear_priv);
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
+	gb->gfxchip_linear->write_b(addr + gb->gfxchip_linear->offset, b, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_wput_vram_cv_1_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_vram_cv_1_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
 	if (gb->device_data & 0x40) {
 		addr ^= 2;
 	} else if (gb->device_data & 0x20) {
@@ -4954,14 +5699,14 @@ static void REGPARAM2 gfxboard_wput_vram_cv_1_pcem(uaecptr addr, uae_u32 w)
 	} else {
 		w = do_byteswap_16(w);
 	}
-	pcem_linear_write_w(addr + pcem_mapping_linear_offset, w, pcem_mapping_linear_priv);
+	gb->gfxchip_linear->write_w(addr + gb->gfxchip_linear->offset, w, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_lput_vram_cv_1_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_vram_cv_1_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
-	addr &= gb->pcem_vram_mask;
+	addr += gb->gfxchip_vram_offset;
+	addr &= gb->gfxchip_vram_mask;
 	if (gb->device_data & 0x40) {
 		;
 	} else if (gb->device_data & 0x20) {
@@ -4969,7 +5714,7 @@ static void REGPARAM2 gfxboard_lput_vram_cv_1_pcem(uaecptr addr, uae_u32 l)
 	} else {
 		l = do_byteswap_32(l);
 	}
-	pcem_linear_write_l(addr + pcem_mapping_linear_offset, l, pcem_mapping_linear_priv);
+	gb->gfxchip_linear->write_l(addr + gb->gfxchip_linear->offset, l, gb->gfxchip_linear->priv);
 }
 
 
@@ -4988,36 +5733,36 @@ static int p4z2swap(struct rtggfxboard *gb, uaecptr addr)
 	return 0;
 }
 
-static uae_u32 REGPARAM2 gfxboard_bget_vram_p4z2_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_vram_p4z2_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	addr += gb->pcem_vram_offset;
+	addr += gb->gfxchip_vram_offset;
 	int swap = p4z2swap(gb, addr);
 	if (swap) {
 		addr ^= 1;
 	}
-	uae_u8 	v = pcem_linear_read_b(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	uae_u8 	v = gb->gfxchip_linear->read_b(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_vram_p4z2_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_vram_p4z2_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	uae_u16 v;
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	v = pcem_linear_read_w(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	v = gb->gfxchip_linear->read_w(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	int swap = p4z2swap(gb, addr);
 	if (swap == 0 || swap == 1) {
 		v = do_byteswap_16(v);
 	}
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_vram_p4z2_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_vram_p4z2_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	uae_u32 v;
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
-	v = pcem_linear_read_l(addr + pcem_mapping_linear_offset, pcem_mapping_linear_priv);
+	v = gb->gfxchip_linear->read_l(addr + gb->gfxchip_linear->offset, gb->gfxchip_linear->priv);
 	int swap = p4z2swap(gb, addr);
 	if (swap == 1) {
 		v = do_byteswap_32(v);
@@ -5028,7 +5773,7 @@ static uae_u32 REGPARAM2 gfxboard_lget_vram_p4z2_pcem(uaecptr addr)
 	}
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_vram_p4z2_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_vram_p4z2_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
@@ -5036,9 +5781,9 @@ static void REGPARAM2 gfxboard_bput_vram_p4z2_pcem(uaecptr addr, uae_u32 b)
 	if (swap) {
 		addr ^= 1;
 	}
-	pcem_linear_write_b(addr + pcem_mapping_linear_offset, b, pcem_mapping_linear_priv);
+	gb->gfxchip_linear->write_b(addr + gb->gfxchip_linear->offset, b, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_wput_vram_p4z2_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_vram_p4z2_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
@@ -5046,9 +5791,9 @@ static void REGPARAM2 gfxboard_wput_vram_p4z2_pcem(uaecptr addr, uae_u32 w)
 	if (swap == 0 || swap == 1) {
 		w = do_byteswap_16(w);
 	}
-	pcem_linear_write_w(addr + pcem_mapping_linear_offset, w, pcem_mapping_linear_priv);
+	gb->gfxchip_linear->write_w(addr + gb->gfxchip_linear->offset, w, gb->gfxchip_linear->priv);
 }
-static void REGPARAM2 gfxboard_lput_vram_p4z2_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_vram_p4z2_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	addr = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
@@ -5060,400 +5805,552 @@ static void REGPARAM2 gfxboard_lput_vram_p4z2_pcem(uaecptr addr, uae_u32 l)
 	} else {
 		l = (l >> 16) | (l << 16);
 	}
-	pcem_linear_write_l(addr + pcem_mapping_linear_offset, l, pcem_mapping_linear_priv);
+	gb->gfxchip_linear->write_l(addr + gb->gfxchip_linear->offset, l, gb->gfxchip_linear->priv);
 }
 
 
 
 
-static uae_u32 REGPARAM2 gfxboard_lget_io_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_io_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	uae_u32 v = get_io_pcem(addr, 2);
+	addr &= gb->gfxchip_io_mask;
+	uae_u32 v = get_io_gfxchip(gb->gfxchip, addr, 2);
 	v = do_byteswap_32(v);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_io_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_io_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	uae_u16 v = get_io_pcem(addr, 1);
+	addr &= gb->gfxchip_io_mask;
+	uae_u16 v = get_io_gfxchip(gb->gfxchip, addr, 1);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_bget_io_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_io_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	uae_u32 v = get_io_pcem(addr, 0);
+	addr &= gb->gfxchip_io_mask;
+	uae_u32 v = get_io_gfxchip(gb->gfxchip, addr, 0);
 	return v;
 }
-static void REGPARAM2 gfxboard_lput_io_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_io_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
+	addr &= gb->gfxchip_io_mask;
 	l = do_byteswap_32(l);
-	put_io_pcem(addr, l, 2);
+	put_io_gfxchip(gb->gfxchip, addr, l, 2);
 	picassoiv_checkswitch(gb);
 }
-static void REGPARAM2 gfxboard_wput_io_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_io_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	put_io_pcem(addr, w, 1);
+	addr &= gb->gfxchip_io_mask;
+	put_io_gfxchip(gb->gfxchip, addr, w, 1);
 	picassoiv_checkswitch(gb);
 }
-static void REGPARAM2 gfxboard_bput_io_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_io_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	put_io_pcem(addr, b, 0);
+	addr &= gb->gfxchip_io_mask;
+	put_io_gfxchip(gb->gfxchip, addr, b, 0);
 	picassoiv_checkswitch(gb);
 }
 
-static uae_u32 REGPARAM2 gfxboard_lget_io_swap_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_io_swap_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	uae_u32 v = get_io_pcem(addr, 2);
+	addr &= gb->gfxchip_io_mask;
+	uae_u32 v = get_io_gfxchip(gb->gfxchip, addr, 2);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_io_swap_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_io_swap_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	uae_u16 v = get_io_pcem(addr, 1);
+	addr &= gb->gfxchip_io_mask;
+	uae_u16 v = get_io_gfxchip(gb->gfxchip, addr, 1);
 	v = do_byteswap_16(v);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_bget_io_swap_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_io_swap_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	uae_u32 v = get_io_pcem(addr, 0);
+	addr &= gb->gfxchip_io_mask;
+	uae_u32 v = get_io_gfxchip(gb->gfxchip, addr, 0);
 	return v;
 }
-static void REGPARAM2 gfxboard_lput_io_swap_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_io_swap_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	put_io_pcem(addr, l, 2);
+	addr &= gb->gfxchip_io_mask;
+	put_io_gfxchip(gb->gfxchip, addr, l, 2);
 	picassoiv_checkswitch(gb);
 }
-static void REGPARAM2 gfxboard_wput_io_swap_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_io_swap_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
+	addr &= gb->gfxchip_io_mask;
 	w = do_byteswap_16(w);
-	put_io_pcem(addr, w, 1);
+	put_io_gfxchip(gb->gfxchip, addr, w, 1);
 	picassoiv_checkswitch(gb);
 }
-static void REGPARAM2 gfxboard_bput_io_swap_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_io_swap_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	put_io_pcem(addr, b, 0);
+	addr &= gb->gfxchip_io_mask;
+	put_io_gfxchip(gb->gfxchip, addr, b, 0);
 	picassoiv_checkswitch(gb);
 }
 
 
-static uae_u32 REGPARAM2 gfxboard_lget_io_swap2_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_io_swap2_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
-	uae_u32 v = get_io_pcem(addr, 2);
+	addr &= gb->gfxchip_io_mask;
+	uae_u32 v = get_io_gfxchip(gb->gfxchip, addr, 2);
 	v = do_byteswap_32(v);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_io_swap2_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_io_swap2_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
+	addr &= gb->gfxchip_io_mask;
 	addr ^= 2;
-	uae_u16 v = get_io_pcem(addr, 1);
+	uae_u16 v = get_io_gfxchip(gb->gfxchip, addr, 1);
 	v = do_byteswap_16(v);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_bget_io_swap2_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_io_swap2_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
+	addr &= gb->gfxchip_io_mask;
 	addr ^= 3;
-	uae_u32 v = get_io_pcem(addr, 0);
+	uae_u32 v = get_io_gfxchip(gb->gfxchip, addr, 0);
 	return v;
 }
-static void REGPARAM2 gfxboard_lput_io_swap2_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_io_swap2_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
+	addr &= gb->gfxchip_io_mask;
 	l = do_byteswap_32(l);
-	put_io_pcem(addr, l, 2);
+	put_io_gfxchip(gb->gfxchip, addr, l, 2);
 }
-static void REGPARAM2 gfxboard_wput_io_swap2_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_io_swap2_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
+	addr &= gb->gfxchip_io_mask;
 	addr ^= 2;
 	w = do_byteswap_16(w);
-	put_io_pcem(addr, w, 1);
+	put_io_gfxchip(gb->gfxchip, addr, w, 1);
 }
-static void REGPARAM2 gfxboard_bput_io_swap2_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_io_swap2_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_io_mask;
+	addr &= gb->gfxchip_io_mask;
 	addr ^= 3;
-	put_io_pcem(addr, b, 0);
+	put_io_gfxchip(gb->gfxchip, addr, b, 0);
 }
 
 
-void put_pci_pcem(uaecptr addr, uae_u8 v);
-uae_u8 get_pci_pcem(uaecptr addr);
 
-static uae_u32 REGPARAM2 gfxboard_bget_pci_pcem(uaecptr addr)
+static uae_u8 gfxchip_pci_bget(struct rtggfxboard *gb, uaecptr addr)
 {
 	addr ^= 3;
-	uae_u8 v = get_pci_pcem(addr & 0xfff);
-	return v;
+	return get_pci_gfxchip(gb->gfxchip, addr & 0xfff);
 }
-static uae_u32 REGPARAM2 gfxboard_wget_pci_pcem(uaecptr addr)
+static uae_u16 gfxchip_pci_wget(struct rtggfxboard *gb, uaecptr addr)
 {
 	uae_u16 v;
-	v = gfxboard_bget_pci_pcem(addr) << 8;
-	v |= gfxboard_bget_pci_pcem(addr + 1) << 0;
+	v = gfxchip_pci_bget(gb, addr) << 8;
+	v |= gfxchip_pci_bget(gb, addr + 1) << 0;
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_pci_pcem(uaecptr addr)
+static uae_u32 gfxchip_pci_lget(struct rtggfxboard *gb, uaecptr addr)
 {
 	uae_u32 v;
-	v = gfxboard_wget_pci_pcem(addr) << 16;
-	v |= gfxboard_wget_pci_pcem(addr + 2) << 0;
+	v = gfxchip_pci_wget(gb, addr) << 16;
+	v |= gfxchip_pci_wget(gb, addr + 2) << 0;
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_pci_pcem(uaecptr addr, uae_u32 b)
+static void gfxchip_pci_bput(struct rtggfxboard *gb, uaecptr addr, uae_u32 b)
 {
 	addr ^= 3;
-	put_pci_pcem(addr & 0xfff, b);
+	put_pci_gfxchip(gb->gfxchip, addr & 0xfff, b);
 }
-static void REGPARAM2 gfxboard_wput_pci_pcem(uaecptr addr, uae_u32 w)
+static void gfxchip_pci_wput(struct rtggfxboard *gb, uaecptr addr, uae_u32 w)
 {
-	gfxboard_bput_pci_pcem(addr, w >> 8);
-	gfxboard_bput_pci_pcem(addr + 1, w & 0xff);
+	gfxchip_pci_bput(gb, addr, w >> 8);
+	gfxchip_pci_bput(gb, addr + 1, w & 0xff);
 }
-static void REGPARAM2 gfxboard_lput_pci_pcem(uaecptr addr, uae_u32 l)
+static void gfxchip_pci_lput(struct rtggfxboard *gb, uaecptr addr, uae_u32 l)
 {
-	struct rtggfxboard *gb = getgfxboard(addr);
-	gfxboard_wput_pci_pcem(addr, l >> 16);
-	gfxboard_wput_pci_pcem(addr + 2, l & 0xffff);
+	gfxchip_pci_wput(gb, addr, l >> 16);
+	gfxchip_pci_wput(gb, addr + 2, l & 0xffff);
+}
+static uae_u32 REGPARAM2 gfxboard_bget_pci_gfxchip(uaecptr addr)
+{
+	return gfxchip_pci_bget(getgfxboard(addr), addr);
+}
+static uae_u32 REGPARAM2 gfxboard_wget_pci_gfxchip(uaecptr addr)
+{
+	return gfxchip_pci_wget(getgfxboard(addr), addr);
+}
+static uae_u32 REGPARAM2 gfxboard_lget_pci_gfxchip(uaecptr addr)
+{
+	return gfxchip_pci_lget(getgfxboard(addr), addr);
+}
+static void REGPARAM2 gfxboard_bput_pci_gfxchip(uaecptr addr, uae_u32 b)
+{
+	gfxchip_pci_bput(getgfxboard(addr), addr, b);
+}
+static void REGPARAM2 gfxboard_wput_pci_gfxchip(uaecptr addr, uae_u32 w)
+{
+	gfxchip_pci_wput(getgfxboard(addr), addr, w);
+}
+static void REGPARAM2 gfxboard_lput_pci_gfxchip(uaecptr addr, uae_u32 l)
+{
+	gfxchip_pci_lput(getgfxboard(addr), addr, l);
 }
 
 
-static uae_u32 REGPARAM2 gfxboard_bget_mmio_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_mmio_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 	addr ^= 3;
-	uae_u8 v = get_mem_pcem(addr, 0);
+	uae_u8 v = get_mem_gfxchip(gb->gfxchip, addr, 0);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_mmio_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_mmio_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 	addr ^= 2;
 	uae_u16 v;
-	v = get_mem_pcem(addr, 1);
+	v = get_mem_gfxchip(gb->gfxchip, addr, 1);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_mmio_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_mmio_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 	uae_u32 v;
-	v = get_mem_pcem(addr, 2);
+	v = get_mem_gfxchip(gb->gfxchip, addr, 2);
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_mmio_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_mmio_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 	addr ^= 3;
 #if 0
-	write_log(_T("gfxboard_bput_mmio_wbs_pcem(%08x, %08x)\n"), addr, b);
+	write_log(_T("gfxboard_bput_mmio_wbs_gfxchip(%08x, %08x)\n"), addr, b);
 #endif
-	put_mem_pcem(addr, b, 0);
+	put_mem_gfxchip(gb->gfxchip, addr, b, 0);
 }
-static void REGPARAM2 gfxboard_wput_mmio_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_mmio_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 	addr ^= 2;
 #if 0
-	write_log(_T("gfxboard_wput_mmio_wbs_pcem(%08x, %08x)\n"), addr, w);
+	write_log(_T("gfxboard_wput_mmio_wbs_gfxchip(%08x, %08x)\n"), addr, w);
 #endif
-	put_mem_pcem(addr, w, 1);
+	put_mem_gfxchip(gb->gfxchip, addr, w, 1);
 }
-static void REGPARAM2 gfxboard_lput_mmio_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_mmio_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 #if 0
-	write_log(_T("gfxboard_lput_mmio_wbs_pcem(%08x, %08x)\n"), addr, l);
+	write_log(_T("gfxboard_lput_mmio_wbs_gfxchip(%08x, %08x)\n"), addr, l);
 #endif
-	put_mem_pcem(addr, l, 2);
+	put_mem_gfxchip(gb->gfxchip, addr, l, 2);
 }
 
 
-static uae_u32 REGPARAM2 gfxboard_bget_mmio_wbs_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_mmio_wbs_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
-	uae_u8 v = get_mem_pcem(addr, 0);
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
+	uae_u8 v = get_mem_gfxchip(gb->gfxchip, addr, 0);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_mmio_wbs_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_mmio_wbs_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 	uae_u16 v;
-	v = get_mem_pcem(addr, 1);
+	v = get_mem_gfxchip(gb->gfxchip, addr, 1);
 	v = do_byteswap_16(v);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_mmio_wbs_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_mmio_wbs_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 	uae_u32 v;
-	v = get_mem_pcem(addr, 2);
+	v = get_mem_gfxchip(gb->gfxchip, addr, 2);
 	v = do_byteswap_32(v);
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_mmio_wbs_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_mmio_wbs_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 #if 0
-	write_log(_T("gfxboard_bput_mmio_wbs_pcem(%08x, %08x)\n"), addr, b);
+	write_log(_T("gfxboard_bput_mmio_wbs_gfxchip(%08x, %08x)\n"), addr, b);
 #endif
-	put_mem_pcem(addr, b, 0);
+	put_mem_gfxchip(gb->gfxchip, addr, b, 0);
 }
-static void REGPARAM2 gfxboard_wput_mmio_wbs_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_mmio_wbs_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 #if 0
-	write_log(_T("gfxboard_wput_mmio_wbs_pcem(%08x, %08x)\n"), addr, w);
+	write_log(_T("gfxboard_wput_mmio_wbs_gfxchip(%08x, %08x)\n"), addr, w);
 #endif
 	w = do_byteswap_16(w);
-	put_mem_pcem(addr, w, 1);
+	put_mem_gfxchip(gb->gfxchip, addr, w, 1);
 }
-static void REGPARAM2 gfxboard_lput_mmio_wbs_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_mmio_wbs_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 #if 0
-	write_log(_T("gfxboard_lput_mmio_wbs_pcem(%08x, %08x)\n"), addr, l);
+	write_log(_T("gfxboard_lput_mmio_wbs_gfxchip(%08x, %08x)\n"), addr, l);
 #endif
 	l = do_byteswap_32(l);
-	put_mem_pcem(addr, l, 2);
+	put_mem_gfxchip(gb->gfxchip, addr, l, 2);
 }
 
 
-static uae_u32 REGPARAM2 gfxboard_bget_mmio_lbs_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_bget_mmio_lbs_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
-	uae_u8 v = get_mem_pcem(addr, 0);
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
+	uae_u8 v = get_mem_gfxchip(gb->gfxchip, addr, 0);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_wget_mmio_lbs_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_wget_mmio_lbs_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 	uae_u16 v;
-	v = get_mem_pcem(addr, 1);
+	v = get_mem_gfxchip(gb->gfxchip, addr, 1);
 	return v;
 }
-static uae_u32 REGPARAM2 gfxboard_lget_mmio_lbs_pcem(uaecptr addr)
+static uae_u32 REGPARAM2 gfxboard_lget_mmio_lbs_gfxchip(uaecptr addr)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 	uae_u32 v;
-	v = get_mem_pcem(addr, 2);
+	v = get_mem_gfxchip(gb->gfxchip, addr, 2);
 	return v;
 }
-static void REGPARAM2 gfxboard_bput_mmio_lbs_pcem(uaecptr addr, uae_u32 b)
+static void REGPARAM2 gfxboard_bput_mmio_lbs_gfxchip(uaecptr addr, uae_u32 b)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 #if 0
-	write_log(_T("gfxboard_bput_mmio_wbs_pcem(%08x, %08x)\n"), addr, b);
+	write_log(_T("gfxboard_bput_mmio_wbs_gfxchip(%08x, %08x)\n"), addr, b);
 #endif
-	put_mem_pcem(addr, b, 0);
+	put_mem_gfxchip(gb->gfxchip, addr, b, 0);
 }
-static void REGPARAM2 gfxboard_wput_mmio_lbs_pcem(uaecptr addr, uae_u32 w)
+static void REGPARAM2 gfxboard_wput_mmio_lbs_gfxchip(uaecptr addr, uae_u32 w)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 #if 0
-	write_log(_T("gfxboard_wput_mmio_wbs_pcem(%08x, %08x)\n"), addr, w);
+	write_log(_T("gfxboard_wput_mmio_wbs_gfxchip(%08x, %08x)\n"), addr, w);
 #endif
-	put_mem_pcem(addr, w, 1);
+	put_mem_gfxchip(gb->gfxchip, addr, w, 1);
 }
-static void REGPARAM2 gfxboard_lput_mmio_lbs_pcem(uaecptr addr, uae_u32 l)
+static void REGPARAM2 gfxboard_lput_mmio_lbs_gfxchip(uaecptr addr, uae_u32 l)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
-	addr &= gb->pcem_mmio_mask;
-	addr += gb->pcem_mmio_offset;
+	addr &= gb->gfxchip_mmio_mask;
+	addr += gb->gfxchip_mmio_offset;
 #if 0
-	write_log(_T("gfxboard_lput_mmio_wbs_pcem(%08x, %08x)\n"), addr, l);
+	write_log(_T("gfxboard_lput_mmio_wbs_gfxchip(%08x, %08x)\n"), addr, l);
 #endif
-	put_mem_pcem(addr, l, 2);
+	put_mem_gfxchip(gb->gfxchip, addr, l, 2);
 }
 
+static uae_u8 get_io_merlin(struct rtggfxboard *gb, uae_u32 addr)
+{
+	uae_u8 v = 0;
 
-static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
+	if (addr < 0x5000) {
+		v = get_io_gfxchip(gb->gfxchip, addr, 0);
+	}
+
+	// 2M vs 4M config bits
+	if (addr == 0x3ca) {
+		v &= ~0x0c;
+		if (gb->gfxboard_bank_vram_gfxchip.allocated_size >= 0x400000) {
+			v |= 4;
+		}
+	} else if (addr == 0x3c2) {
+		v |= 0x20;
+	}
+	// serial eeprom?
+	if (addr == 0x81 || addr == 0x01) {
+		gb->extradata[2] >>= 1;
+		gb->extradata[1]++;
+		if (gb->extradata[1] <= 10) {
+			if (addr == 0x81) {
+				gb->extradata[2] |= 0x200;
+			}
+			if (gb->extradata[1] == 10) {
+				v = 0;
+				uae_u16 a = gb->extradata[2];
+				uae_u8 aa = a >> 3;
+				uae_u8 d = 0xff;
+				if ((a & 7) == 3) {
+					uae_u8 ser[4] = { (uae_u8)(gb->extradata[0] >> 24), (uae_u8)(gb->extradata[0] >> 16), (uae_u8)(gb->extradata[0] >> 8), (uae_u8)(gb->extradata[0] >> 0) };
+					if (aa == 0x7c) {
+						d = ser[0];
+					} else if (aa == 0x7d) {
+						d = ser[1];
+					} else if (aa == 0x7b) {
+						d = ser[2];
+					} else if (aa == 0x7e) {
+						d = ser[3];
+					} else if (aa == 0x7f) {
+						// checksum
+						d = 0;
+						for (int i = 0; i < 0x7f; i++) {
+							if (i == 0x7c) {
+								d += ser[0];
+							} else if (i == 0x7d) {
+								d += ser[1];
+							} else if (i == 0x7b) {
+								d += ser[2];
+							} else if (i == 0x7e) {
+								d += ser[3];
+							} else {
+								d += 0xff;
+							}
+						}
+						d = 0x100 - d;
+					}
+				}
+				gb->extradata[3] = d;
+				write_log("Merlin serial eeprom read address %04x (%02x) = %02x\n", a, aa, d);
+			}
+		} else {
+			v = ((gb->extradata[3] >> 7) & 1) ? 2 : 0;
+			gb->extradata[3] <<= 1;
+		}
+	}
+	if (addr == 0x0401) {
+		gb->extradata[2] = 0;
+		gb->extradata[1] = 0;
+	}
+
+	return v;
+}
+
+static void special_gfxchip_put(uaecptr addr, uae_u32 v, int size)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	int boardnum = gb->rbc->rtgmem_type;
 
 #if SPCDEBUG
-//	if ((addr & 0xfffff) != 0x40021)
-		write_log(_T("PCEM SPECIAL PUT %08x %08x %d PC=%08x\n"), addr, v, size, M68K_GETPC);
+	//if ((addr & 0xfffff) != 0x3da)
+		write_log(_T("GFXCHIP SPECIAL PUT %08x %08x %d PC=%08x\n"), addr, v, size, M68K_GETPC);
 #endif
 
-	if (boardnum == GFXBOARD_ID_PIXEL64) {
+	if (boardnum == GFXBOARD_ID_ALTAIS_Z3) {
+
+		if ((addr & 0xffff) < 0x100) {
+#ifdef WITH_DRACO
+			draco_bustimeout(addr);
+#endif
+			return;
+		}
+		addr &= 0xffff;
+		if (size == 2) {
+			gfxboard_lput_io_swap_gfxchip(addr, v);
+		} else if (size == 1) {
+			gfxboard_wput_io_swap_gfxchip(addr, v);
+		} else {
+			gfxboard_bput_io_swap_gfxchip(addr, v);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_RETINA_Z2) {
+	
+		addr &= 0x1ffff;
+		if (addr & 0x10000) {
+			// VRAM banks
+			uaecptr mem = addr & 0xffff;
+			if (size == 2) {
+				v = do_byteswap_32(v);
+			} else if (size == 1) {
+				v = do_byteswap_16(v);
+			}
+			put_mem_gfxchip(gb->gfxchip, mem + 0xa0000, v, size);
+		} else if (addr & 0x8000) {
+			// RAMDAC
+			int dac = (addr & 15) >> 1;
+			if (dac == 6) {
+				put_io_gfxchip(gb->gfxchip, 0x3c6, v, 0);
+			} else if (dac == 0) {
+				put_io_gfxchip(gb->gfxchip, 0x3c8, v, 0);
+			} else if (dac == 1) {
+				put_io_gfxchip(gb->gfxchip, 0x3c9, v, 0);
+			}
+		} else {
+			// IO
+			int io = addr & 0x3fff;
+			if (!(addr & 0x4000)) {
+				io++;
+			}
+			put_io_gfxchip(gb->gfxchip, io, v, 0);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_PIXEL64) {
 
 		addr &= 0xffff;
 		if (size) {
-			put_io_pcem(addr + 0, (v >> 8) & 0xff, 0);
-			put_io_pcem(addr + 1, (v >> 0) & 0xff, 0);
+			put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 8) & 0xff, 0);
+			put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 0) & 0xff, 0);
 		} else if (size == 0) {
-			put_io_pcem(addr, v & 0xff, 0);
+			put_io_gfxchip(gb->gfxchip, addr, v & 0xff, 0);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_OMNIBUS_ET4000) {
+
+		addr &= 0xffff;
+		if (size) {
+			put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 8) & 0xff, 0);
+			put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 0) & 0xff, 0);
+		} else if (size == 0) {
+			put_io_gfxchip(gb->gfxchip, addr, v & 0xff, 0);
 		}
 
 	} else if (boardnum == GFXBOARD_ID_CV643D_Z2) {
 
 		uaecptr addr2 = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
 		uaecptr addrd = addr2 + gb->gfxboardmem_start;
-		if (gb->pcem_pci_configured) {
+		if (gb->gfxchip_pci_configured) {
 			if (addr2 >= 0x3c0000 && addr2 < 0x3d0000) {
 				addrd &= 0x3fff;
 				if (size == 1) {
@@ -5461,16 +6358,16 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 				} else {
 					addrd ^= 3;
 				}
-				put_io_pcem(addrd, v, size);
+				put_io_gfxchip(gb->gfxchip, addrd, v, size);
 				return;
 			} else if (addr2 == 0x3a0000 + 4) {
 				// Z2 IO/MMIO (What does this do?)
-				gb->pcem_data[0] = v;
+				gb->gfxchip_data[0] = v;
 				return;
 			} else if (addr2 == 0x3a0000 + 8) {
 				// Z2 endian select
-				gb->pcem_data[1] = v;
-				gb->pcem_vram_offset = (v & 0xc0) << 16;
+				gb->gfxchip_data[1] = v;
+				gb->gfxchip_vram_offset = (v & 0xc0) << 16;
 				return;
 			} else if (addr2 == 0x3a0000 + 0) {
 				if (size == 1) {
@@ -5487,38 +6384,38 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 			if (addr2 >= 0x3c0000 && addr2 < 0x3c8000) {
 				addrd &= 0xfff;
 				if (size == 0)
-					gfxboard_bput_pci_pcem(addrd, v);
+					gfxchip_pci_bput(gb, addrd, v);
 				else if (size == 1)
-					gfxboard_wput_pci_pcem(addrd, v);
+					gfxchip_pci_wput(gb, addrd, v);
 				else
-					gfxboard_lput_pci_pcem(addrd, v);
+					gfxchip_pci_lput(gb, addrd, v);
 				if (size == 2) {
-					gb->pcem_pci_configured = true;
+					gb->gfxchip_pci_configured = true;
 				}
 				return;
 			}
 		}
 		if (addr2 >= 0x3c8000 && addr2 < 0x3d0000) {
 			if (size == 0)
-				gfxboard_bput_mmio_pcem(addrd, v);
+				gfxboard_bput_mmio_gfxchip(addrd, v);
 			else if (size == 1)
-				gfxboard_wput_mmio_pcem(addrd, v);
+				gfxboard_wput_mmio_gfxchip(addrd, v);
 			else
-				gfxboard_lput_mmio_pcem(addrd, v);
+				gfxboard_lput_mmio_gfxchip(addrd, v);
 		} else if (addr2 >= 0x3e8000 && addr2 < 0x3f0000) {
 			if (size == 0)
-				gfxboard_bput_mmio_pcem(addrd, v);
+				gfxboard_bput_mmio_gfxchip(addrd, v);
 			else if (size == 1)
-				gfxboard_wput_mmio_pcem(addrd, v);
+				gfxboard_wput_mmio_gfxchip(addrd, v);
 			else
-				gfxboard_lput_mmio_pcem(addrd, v);
+				gfxboard_lput_mmio_gfxchip(addrd, v);
 		} else if (addr2 >= 0x3e0000 && addr2 < 0x3e8000) {
 			if (size == 0)
-				gfxboard_bput_mmio_wbs_pcem(addrd, v);
+				gfxboard_bput_mmio_wbs_gfxchip(addrd, v);
 			else if (size == 1)
-				gfxboard_wput_mmio_wbs_pcem(addrd, v);
+				gfxboard_wput_mmio_wbs_gfxchip(addrd, v);
 			else
-				gfxboard_lput_mmio_wbs_pcem(addrd, v);
+				gfxboard_lput_mmio_wbs_gfxchip(addrd, v);
 		}
 
 	} else if (boardnum == GFXBOARD_ID_CV64_Z3) {
@@ -5583,10 +6480,10 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 			}
 			addr &= 0x0fff;
 			if (size == 1) {
-				put_io_pcem(addr + 0, (v >> 8) & 0xff, 0);
-				put_io_pcem(addr + 1, (v >> 0) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 8) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 0) & 0xff, 0);
 			} else if (size == 0) {
-				put_io_pcem(addr, v & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr, v & 0xff, 0);
 			}
 		}
 	} else if (boardnum == GFXBOARD_ID_PICCOLO_Z3 || boardnum == GFXBOARD_ID_PICCOLO_Z2 || boardnum == GFXBOARD_ID_SPECTRUM_Z3 || boardnum == GFXBOARD_ID_SPECTRUM_Z2
@@ -5597,15 +6494,15 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 		} else {
 			addr &= 0x0fff;
 			if (size == 1) {
-				put_io_pcem(addr + 0, (v >> 8) & 0xff, 0);
-				put_io_pcem(addr + 1, (v >> 0) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 8) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 0) & 0xff, 0);
 			} else if (size == 0) {
-				put_io_pcem(addr, v & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr, v & 0xff, 0);
 			} else if (size == 2) {
-				put_io_pcem(addr + 0, (v >> 24) & 0xff, 0);
-				put_io_pcem(addr + 1, (v >> 16) & 0xff, 0);
-				put_io_pcem(addr + 2, (v >> 8) & 0xff, 0);
-				put_io_pcem(addr + 3, (v >> 0) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 24) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 16) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 2, (v >> 8) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 3, (v >> 0) & 0xff, 0);
 			}
 		}
 	} else if (boardnum == GFXBOARD_ID_PICASSO4_Z3 || boardnum == GFXBOARD_ID_PICASSO4_Z2) {
@@ -5616,7 +6513,7 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 		write_log(_T("PicassoIV CL REG PUT %08x %02x PC=%08x\n"), addr, v, M68K_GETPC);
 #endif
 
-		if (addr >= 0x400000 || (gb->p4z2 && !(gb->picassoiv_bank & PICASSOIV_BANK_MAPRAM) && (gb->picassoiv_bank & PICASSOIV_BANK_UNMAPFLASH) && ((addr >= 0x800 && addr < 0xc00) || (addr >= 0x1000 && addr < 0x2000)))) {
+		if ((addr >= 0x400000 && addr < 0xa00000) || (gb->p4z2 && !(gb->picassoiv_bank & PICASSOIV_BANK_MAPRAM) && (gb->picassoiv_bank & PICASSOIV_BANK_UNMAPFLASH) && ((addr >= 0x800 && addr < 0xc00) || (addr >= 0x1000 && addr < 0x2000)))) {
 			uae_u32 addr2 = addr & 0xffff;
 			if (addr2 >= 0x0800 && addr2 < 0x840) {
 				addr2 -= 0x800;
@@ -5633,11 +6530,11 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 			} else if (addr2 >= 0x1000 && addr2 < 0x1040) {
 				addr2 -= 0x1000;
 				if (size == 0) {
-					gfxboard_bput_pci_pcem(addr2 ^ 3, v);
+					gfxchip_pci_bput(gb, addr2 ^ 3, v);
 				} else if (size == 1) {
-					gfxboard_wput_pci_pcem(addr2 ^ 3, v);
+					gfxchip_pci_wput(gb, addr2 ^ 3, v);
 				} else {
-					gfxboard_lput_pci_pcem(addr2 ^ 3, v);
+					gfxchip_pci_lput(gb, addr2 ^ 3, v);
 				}
 				//gb->cirrus_pci[addr2] = b;
 //				reset_pci(gb);
@@ -5646,7 +6543,7 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 #endif
 			}
 			return;
-			}
+		}
 		if (gb->picassoiv_bank & PICASSOIV_BANK_UNMAPFLASH) {
 			if (size == 0) {
 				if (addr == 0x404) {
@@ -5676,21 +6573,21 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 				} else if (size == 1) {
 					v = do_byteswap_16(v);
 				}
-				put_mem_pcem(addr + gb->pcem_mmio_offset, v, size);
+				put_mem_gfxchip(gb->gfxchip, addr + gb->gfxchip_mmio_offset, v, size);
 				picassoiv_checkswitch(gb);
 //				uae_u32 addr2 = addr - gb->p4_mmiobase;
 //				gb->vgammio->write(&gb->vga, addr2, b, 1);
 				goto end;
 			}
 		}
-		if (gb->p4z2 && addr >= 0x10000) {
+		if (gb->p4z2 && addr >= 0x10000 && (gb->picassoiv_bank & PICASSOIV_BANK_UNMAPFLASH)) {
 			addr -= 0x10000;
 			if (size == 2) {
 				v = do_byteswap_32(v);
 			} else if (size == 1) {
 				v = do_byteswap_16(v);
 			}
-			put_io_pcem(addr, v, size);
+			put_io_gfxchip(gb->gfxchip, addr, v, size);
 			picassoiv_checkswitch(gb);
 //			addr = mungeaddr(gb, addr, true);
 //			if (addr) {
@@ -5700,6 +6597,14 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 //			}
 			goto end;
 		}
+		if (!(gb->picassoiv_bank & PICASSOIV_BANK_UNMAPFLASH)) {
+			if (addr >= PICASSOIV_FLASH_OFFSET / 2) {
+				addr /= 2;
+				addr += ((gb->picassoiv_bank & PICASSOIV_BANK_FLASHBANK) ? PICASSOIV_FLASH_BANK : 0);
+				flash_write(gb->p4flashrom, addr, v);
+			}
+		}
+
 #if PICASSOIV_DEBUG_IO
 		write_log(_T("PicassoIV BPUT %08x %08X %d\n"), addr, v, size);
 #endif
@@ -5709,34 +6614,209 @@ static void special_pcem_put(uaecptr addr, uae_u32 v, int size)
 			}
 		}
 	end:;
+
+	} else if (boardnum == GFXBOARD_ID_VISIONA) {
+
+		addr &= 0xffff;
+		if (!(addr & (0x2000 | 0x40000))) {
+			gfxboard_lput_mmio_gfxchip(addr, v);
+		}
+		if (addr == 0x204c) {
+			gb->gfxboard_intena = (v & 1) != 0;
+		}
+		if (addr == 0x2054) {
+			gb->gfxboard_intreq_marked = false;
+		}
+
+	} else if (boardnum == GFXBOARD_ID_DOMINO) {
+
+		addr &= 0xffff;
+		if (addr & 0x1000) {
+			addr++;
+		}
+		addr &= 0xfff;
+		if (size) {
+			put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 8) & 0xff, 0);
+			put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 0) & 0xff, 0);
+		} else if (size == 0) {
+			put_io_gfxchip(gb->gfxchip, addr, v & 0xff, 0);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_MERLIN_Z2 || boardnum == GFXBOARD_ID_MERLIN_Z3) {
+
+		addr &= 0xffff;
+
+		if (addr == 0x401) {
+			set_monswitch(gb, (v & 0x01) != 0);
+			gb->extradata[2] = 0;
+		}
+		if (addr < 0x5000) {
+			if (size) {
+				put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 8) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 0) & 0xff, 0);
+			} else if (size == 0) {
+				put_io_gfxchip(gb->gfxchip, addr, v & 0xff, 0);
+			}
+		}
+
+	} else if (boardnum == GFXBOARD_ID_OMNIBUS_ET4000W32) {
+
+		addr &= 0xffff;
+
+		if (size) {
+			put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 8) & 0xff, 0);
+			put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 0) & 0xff, 0);
+		} else if (size == 0) {
+			put_io_gfxchip(gb->gfxchip, addr, v & 0xff, 0);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_EGS_110_24) {
+
+		addr &= 0xffff;
+		if (!(addr & (0x1000 | 0x2000 | 0x40000))) {
+			gfxboard_lput_mmio_gfxchip(addr, v);
+		}
+		if (addr == 0x2050) {
+			gb->gfxboard_intena = (v & 1) != 0;
+		}
+		if (addr == 0x2058) {
+			gb->gfxboard_intreq_marked = false;
+		}
+
+	} else if (boardnum == GFXBOARD_ID_RAINBOWIII) {
+
+		addr &= 0xffff;
+		if (!(addr & (0x2000 | 0x40000))) {
+			gfxboard_lput_mmio_gfxchip(addr, v);
+		}
+		if (addr == 0x2000) {
+			gb->gfxboard_intena = (v & 0x20) != 0;
+		}
+		if (addr == 0x2008) {
+			gb->gfxboard_intreq_marked = false;
+		}
+
+	} else if (boardnum == GFXBOARD_ID_GRAFFITY_Z2 || boardnum == GFXBOARD_ID_GRAFFITY_Z3) {
+
+		if (boardnum == GFXBOARD_ID_GRAFFITY_Z3) {
+			if (addr & 0x400000) {
+				if ((addr & 0x60) == 0x60) {
+					set_monswitch(gb, true);
+				} else if ((addr & 0x60) == 0x40) {
+					set_monswitch(gb, false);
+				}
+				return;
+			}
+		} else {
+			if (addr & 0x8000) {
+				if ((addr & 0x60) == 0x60) {
+					set_monswitch(gb, true);
+				} else if ((addr & 0x60) == 0x40) {
+					set_monswitch(gb, false);
+				}
+				return;
+			}
+		}
+
+		addr &= 0xffff;
+		if (addr < 0x4000) {
+			if (size == 1) {
+				put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 8) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 0) & 0xff, 0);
+			} else if (size == 0) {
+				put_io_gfxchip(gb->gfxchip, addr, v & 0xff, 0);
+			} else if (size == 2) {
+				put_io_gfxchip(gb->gfxchip, addr + 0, (v >> 24) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 1, (v >> 16) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 2, (v >> 8) & 0xff, 0);
+				put_io_gfxchip(gb->gfxchip, addr + 3, (v >> 0) & 0xff, 0);
+			}
+		}
 	}
 }
 
-static uae_u32 special_pcem_get(uaecptr addr, int size)
+static uae_u32 special_gfxchip_get(uaecptr addr, int size)
 {
 	struct rtggfxboard *gb = getgfxboard(addr);
 	int boardnum = gb->rbc->rtgmem_type;
 	uae_u32 v = 0;
 
 #if SPCDEBUG
-//	if ((addr & 0xfffff) != 0x40021)
-	write_log(_T("PCEM SPECIAL GET %08x %d PC=%08x\n"), addr, size, M68K_GETPC);
+	//if ((addr & 0xfffff) != 0x3da)
+		write_log(_T("GFXCHIP SPECIAL GET %08x %d PC=%08x\n"), addr, size, M68K_GETPC);
 #endif
 
-	if (boardnum == GFXBOARD_ID_PIXEL64) {
+	if (boardnum == GFXBOARD_ID_ALTAIS_Z3) {
+
+		if ((addr & 0xffff) < 0x100) {
+#ifdef WITH_DRACO
+			draco_bustimeout(addr);
+#endif
+			return v;
+		}
+		addr &= 0xffff;
+		if (size == 2) {
+			v = gfxboard_lget_io_swap_gfxchip(addr);
+		} else if (size == 1) {
+			v = gfxboard_wget_io_swap_gfxchip(addr);
+		} else {
+			v = gfxboard_bget_io_swap_gfxchip(addr);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_RETINA_Z2) {
+
+		addr &= 0x1ffff;
+		if (addr & 0x10000) {
+			// VRAM banks
+			uaecptr mem = addr & 0xffff;
+			v = get_mem_gfxchip(gb->gfxchip, mem + 0xa0000, size);
+			if (size == 2) {
+				v = do_byteswap_32(v);
+			} else if (size == 1) {
+				v = do_byteswap_16(v);
+			}
+		} else if (addr & 0x8000) {
+			// RAMDAC
+			int dac = (addr & 15) >> 1;
+			if (dac == 6) {
+				v = get_io_gfxchip(gb->gfxchip, 0x3c6, 0);
+			} else if (dac == 0) {
+				v = get_io_gfxchip(gb->gfxchip, 0x3c8, 0);
+			} else if (dac == 1) {
+				v = get_io_gfxchip(gb->gfxchip, 0x3c9, 0);
+			}
+		} else {
+			// IO
+			int io = addr & 0x3fff;
+			if (!(addr & 0x4000)) {
+				io++;
+			}
+			v = get_io_gfxchip(gb->gfxchip, io, 0);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_PIXEL64) {
 
 		if (size) {
-			v = get_io_pcem(addr + 0, 0) << 8;
-			v |= get_io_pcem(addr + 1, 0) << 0;
+			v = get_io_gfxchip(gb->gfxchip, addr + 0, 0) << 8;
+			v |= get_io_gfxchip(gb->gfxchip, addr + 1, 0) << 0;
 		} else if (size == 0) {
-			v = get_io_pcem(addr, 0);
+			v = get_io_gfxchip(gb->gfxchip, addr, 0);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_OMNIBUS_ET4000) {
+
+		if (size) {
+			v = get_io_gfxchip(gb->gfxchip, addr + 0, 0) << 8;
+			v |= get_io_gfxchip(gb->gfxchip, addr + 1, 0) << 0;
+		} else if (size == 0) {
+			v = get_io_gfxchip(gb->gfxchip, addr, 0);
 		}
 
 	} else if (boardnum == GFXBOARD_ID_CV643D_Z2) {
 
 		uaecptr addr2 = (addr - gb->gfxboardmem_start) & gb->banksize_mask;
 		uaecptr addrd = addr2 + gb->gfxboardmem_start;
-		if (gb->pcem_pci_configured) {
+		if (gb->gfxchip_pci_configured) {
 			// -> IO
 			if (addr2 >= 0x3c0000 && addr2 < 0x3c8000) {
 				addrd &= 0x3fff;
@@ -5745,39 +6825,39 @@ static uae_u32 special_pcem_get(uaecptr addr, int size)
 				} else if (size == 1) {
 					addrd ^= 2;
 				}
-				v = get_io_pcem(addrd, size);
+				v = get_io_gfxchip(gb->gfxchip, addrd, size);
 			}
 		} else {
 			if (addr2 >= 0x3c0000 && addr2 < 0x3c8000) {
 				if (size == 0)
-					v = gfxboard_bget_pci_pcem(addrd);
+					v = gfxchip_pci_bget(gb, addrd);
 				else if (size == 1)
-					v = gfxboard_wget_pci_pcem(addrd);
+					v = gfxchip_pci_wget(gb, addrd);
 				else
-					v = gfxboard_lget_pci_pcem(addrd);
+					v = gfxchip_pci_lget(gb, addrd);
 			}
 		}
 		if (addr2 >= 0x3c8000 && addr2 < 0x3d0000) {
 			if (size == 0)
-				v = gfxboard_bget_mmio_pcem(addrd);
+				v = gfxboard_bget_mmio_gfxchip(addrd);
 			else if (size == 1)
-				v = gfxboard_wget_mmio_pcem(addrd);
+				v = gfxboard_wget_mmio_gfxchip(addrd);
 			else
-				v = gfxboard_lget_mmio_pcem(addrd);
+				v = gfxboard_lget_mmio_gfxchip(addrd);
 		} else if (addr2 >= 0x3e8000 && addr2 < 0x3f0000) {
 			if (size == 0)
-				v = gfxboard_bget_mmio_pcem(addrd);
+				v = gfxboard_bget_mmio_gfxchip(addrd);
 			else if (size == 1)
-				v = gfxboard_wget_mmio_pcem(addrd);
+				v = gfxboard_wget_mmio_gfxchip(addrd);
 			else
-				v = gfxboard_lget_mmio_pcem(addrd);
+				v = gfxboard_lget_mmio_gfxchip(addrd);
 		} else if (addr2 >= 0x3e0000 && addr2 < 0x3e8000) {
 			if (size == 0)
-				v = gfxboard_bget_mmio_wbs_pcem(addrd);
+				v = gfxboard_bget_mmio_wbs_gfxchip(addrd);
 			else if (size == 1)
-				v = gfxboard_wget_mmio_wbs_pcem(addrd);
+				v = gfxboard_wget_mmio_wbs_gfxchip(addrd);
 			else
-				v = gfxboard_lget_mmio_wbs_pcem(addrd);
+				v = gfxboard_lget_mmio_wbs_gfxchip(addrd);
 		}
 
 	} else if (boardnum == GFXBOARD_ID_CV64_Z3) {
@@ -5798,25 +6878,25 @@ static uae_u32 special_pcem_get(uaecptr addr, int size)
 				addr |= 1;
 			addr &= 0x0fff;
 			if (size == 1) {
-				v = get_io_pcem(addr + 0, 0) << 8;
-				v |= get_io_pcem(addr + 1, 0) << 0;
+				v = get_io_gfxchip(gb->gfxchip, addr + 0, 0) << 8;
+				v |= get_io_gfxchip(gb->gfxchip, addr + 1, 0) << 0;
 			} else if (size == 0) {
-				v = get_io_pcem(addr, 0);
+				v = get_io_gfxchip(gb->gfxchip, addr, 0);
 			}
 		}
 	} else if (boardnum == GFXBOARD_ID_PICCOLO_Z3 || boardnum == GFXBOARD_ID_PICCOLO_Z2 || boardnum == GFXBOARD_ID_SPECTRUM_Z3 || boardnum == GFXBOARD_ID_SPECTRUM_Z2
 		|| boardnum == GFXBOARD_ID_SD64_Z2 || boardnum == GFXBOARD_ID_SD64_Z3) {
 		addr &= 0x0fff;
 		if (size == 1) {
-			v = get_io_pcem(addr + 0, 0) << 8;
-			v |= get_io_pcem(addr + 1, 0) << 0;
+			v = get_io_gfxchip(gb->gfxchip, addr + 0, 0) << 8;
+			v |= get_io_gfxchip(gb->gfxchip, addr + 1, 0) << 0;
 		} else if (size == 0) {
-			v = get_io_pcem(addr, 0);
+			v = get_io_gfxchip(gb->gfxchip, addr, 0);
 		} else if (size == 2) {
-			v = get_io_pcem(addr + 0, 0) << 24;
-			v |= get_io_pcem(addr + 1, 0) << 16;
-			v |= get_io_pcem(addr + 2, 0) << 8;
-			v |= get_io_pcem(addr + 3, 0) << 0;
+			v = get_io_gfxchip(gb->gfxchip, addr + 0, 0) << 24;
+			v |= get_io_gfxchip(gb->gfxchip, addr + 1, 0) << 16;
+			v |= get_io_gfxchip(gb->gfxchip, addr + 2, 0) << 8;
+			v |= get_io_gfxchip(gb->gfxchip, addr + 3, 0) << 0;
 		}
 	} else if (boardnum == GFXBOARD_ID_PICASSO4_Z3 || boardnum == GFXBOARD_ID_PICASSO4_Z2) {
 
@@ -5840,11 +6920,11 @@ static uae_u32 special_pcem_get(uaecptr addr, int size)
 #endif
 			} else if (addr2 >= 0x1000 && addr2 <= 0x1040) {
 				if (size == 0) {
-					v = gfxboard_bget_pci_pcem(addr2 ^ 3);
+					v = gfxchip_pci_bget(gb, addr2 ^ 3);
 				} else if (size == 1) {
-					v = gfxboard_wget_pci_pcem(addr2 ^ 3);
+					v = gfxchip_pci_wget(gb, addr2 ^ 3);
 				} else {
-					v = gfxboard_lget_pci_pcem(addr2 ^ 3);
+					v = gfxchip_pci_lget(gb, addr2 ^ 3);
 				}
 				//	addr2 -= 0x1000;
 				//	v = gb->cirrus_pci[addr2];
@@ -5866,7 +6946,7 @@ static uae_u32 special_pcem_get(uaecptr addr, int size)
 						addr -= 0x100;
 					}
 				}
-				v = get_mem_pcem(addr + gb->pcem_mmio_offset, size);
+				v = get_mem_gfxchip(gb->gfxchip, addr + gb->gfxchip_mmio_offset, size);
 				if (size == 2) {
 					v = do_byteswap_32(v);
 				} else if (size == 1) {
@@ -5908,7 +6988,7 @@ static uae_u32 special_pcem_get(uaecptr addr, int size)
 				v = gb->gfxboard_intreq ? 0x80 : 0;
 			} else if (gb->p4z2 && addr >= 0x10000) {
 				addr -= 0x10000;
-				v = get_io_pcem(addr, size);
+				v = get_io_gfxchip(gb->gfxchip, addr, size);
 				if (size == 2) {
 					v = do_byteswap_32(v);
 				} else if (size == 1) {
@@ -5928,71 +7008,159 @@ static uae_u32 special_pcem_get(uaecptr addr, int size)
 				write_log(_T("PicassoIV BGET %08x %02x\n"), addr, v);
 #endif
 		} else {
-			if (addr < PICASSOIV_FLASH_OFFSET) {
+			if (addr < PICASSOIV_FLASH_OFFSET / 2) {
 				v = gb->automemory[addr];
 				return v;
 			}
-			addr -= PICASSOIV_FLASH_OFFSET;
 			addr /= 2;
-			v = gb->automemory[addr + PICASSOIV_FLASH_OFFSET + ((gb->picassoiv_bank & PICASSOIV_BANK_FLASHBANK) ? 0x8000 : 0)];
+			addr += (gb->picassoiv_bank & PICASSOIV_BANK_FLASHBANK) ? PICASSOIV_FLASH_BANK : 0;
+			v = flash_read(gb->p4flashrom, addr);
 		}
 
-	}
-	return v;
-}
+	} else if (boardnum == GFXBOARD_ID_VISIONA) {
 
-static uae_u32 REGPARAM2 gfxboard_bget_special_pcem(uaecptr addr)
-{
-	uae_u32 v = special_pcem_get(addr, 0);
-	return v;
-}
-static uae_u32 REGPARAM2 gfxboard_wget_special_pcem(uaecptr addr)
-{
-	uae_u32 v = special_pcem_get(addr, 1);
-	return v;
-}
-static uae_u32 REGPARAM2 gfxboard_lget_special_pcem(uaecptr addr)
-{
-	uae_u32 v = special_pcem_get(addr, 2);
-	return v;
-}
-
-static void REGPARAM2 gfxboard_bput_special_pcem(uaecptr addr, uae_u32 b)
-{
-	special_pcem_put(addr, b, 0);
-}
-static void REGPARAM2 gfxboard_wput_special_pcem(uaecptr addr, uae_u32 w)
-{
-	special_pcem_put(addr, w, 1);
-}
-static void REGPARAM2 gfxboard_lput_special_pcem(uaecptr addr, uae_u32 l)
-{
-	special_pcem_put(addr, l, 2);
-}
-
-void *pcem_getvram(int size)
-{
-	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
-		struct rtggfxboard *gb = &rtggfxboards[i];
-		if (gb->pcemdev) {
-			return gb->vram;
+		addr &= 0xffff;
+		if (!(addr & (0x2000 | 0x40000))) {
+			if (size == 2) {
+				v = gfxboard_lget_mmio_gfxchip(addr);
+			} else if (size == 1) {
+				v = gfxboard_wget_mmio_gfxchip(addr);
+			} else {
+				v = gfxboard_bget_mmio_gfxchip(addr);
+			}
 		}
-	}
-	return NULL;
-}
-int pcem_getvramsize(void)
-{
-	for (int i = 0; i < MAX_RTG_BOARDS; i++) {
-		struct rtgboardconfig *c = &currprefs.rtgboards[i];
-		int type = c->rtgmem_type;
-		if (type >= GFXBOARD_HARDWARE) {
-			const struct gfxboard *gfxb = find_board(type);
-			if (gfxb->pcemdev) {
-				return c->rtgmem_size;
+		if (addr == 0x2044) {
+			v = gb->gfxboard_intreq_marked ? 4 : 0;
+		}
+
+	} else if (boardnum == GFXBOARD_ID_DOMINO) {
+
+		addr &= 0xffff;
+		if (addr & 0x1000) {
+			addr++;
+		}
+		addr &= 0xfff;
+		if (size) {
+			v = get_io_gfxchip(gb->gfxchip, addr + 0, 0) << 8;
+			v |= get_io_gfxchip(gb->gfxchip, addr + 1, 0) << 0;
+		} else if (size == 0) {
+			v = get_io_gfxchip(gb->gfxchip, addr, 0);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_MERLIN_Z2 || boardnum == GFXBOARD_ID_MERLIN_Z3) {
+
+		addr &= 0xffff;
+		if (size) {
+			v = get_io_merlin(gb, addr + 0) << 8;
+			v |= get_io_merlin(gb, addr + 1) << 0;
+		} else if (size == 0) {
+			v = get_io_merlin(gb, addr);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_OMNIBUS_ET4000W32) {
+
+		addr &= 0xffff;
+		if (size) {
+			v = get_io_gfxchip(gb->gfxchip, addr + 0, 0) << 8;
+			v |= get_io_gfxchip(gb->gfxchip, addr + 1, 0) << 0;
+		} else if (size == 0) {
+			v = get_io_gfxchip(gb->gfxchip, addr, 0);
+		}
+
+	} else if (boardnum == GFXBOARD_ID_EGS_110_24) {
+
+		addr &= 0xffff;
+		if (!(addr & (0x2000 | 0x40000))) {
+			if (size == 2) {
+				v = gfxboard_lget_mmio_gfxchip(addr);
+			} else if (size == 1) {
+				v = gfxboard_wget_mmio_gfxchip(addr);
+			} else {
+				v = gfxboard_bget_mmio_gfxchip(addr);
+			}
+		} else if (addr == 0x2044) {
+			v = gb->gfxboard_intreq_marked ? 4 : 0;
+		} else if (addr == 0x204c) {
+			v = 0xf0ffffff;
+		} else if (addr == 0x207c) {
+			v = 0xf9ffffff;
+		}
+
+	} else if (boardnum == GFXBOARD_ID_RAINBOWIII) {
+
+		addr &= 0xffff;
+		if (!(addr & (0x2000 | 0x40000))) {
+			if (size == 2) {
+				v = gfxboard_lget_mmio_gfxchip(addr);
+			} else if (size == 1) {
+				v = gfxboard_wget_mmio_gfxchip(addr);
+			} else {
+				v = gfxboard_bget_mmio_gfxchip(addr);
+			}
+		}
+		if (addr & 0x4000) {
+			v = gb->gfxboard_intreq_marked ? 0x80 : 00;
+		}
+	
+	} else if (boardnum == GFXBOARD_ID_GRAFFITY_Z2 || boardnum == GFXBOARD_ID_GRAFFITY_Z3) {
+
+		addr &= 0xffff;
+		if (addr < 0x1000) {
+			if (size == 1) {
+				v = get_io_gfxchip(gb->gfxchip, addr + 0, 0) << 8;
+				v |= get_io_gfxchip(gb->gfxchip, addr + 1, 0) << 0;
+			} else if (size == 0) {
+				v = get_io_gfxchip(gb->gfxchip, addr, 0);
+			} else if (size == 2) {
+				v = get_io_gfxchip(gb->gfxchip, addr + 0, 0) << 24;
+				v |= get_io_gfxchip(gb->gfxchip, addr + 1, 0) << 16;
+				v |= get_io_gfxchip(gb->gfxchip, addr + 2, 0) << 8;
+				v |= get_io_gfxchip(gb->gfxchip, addr + 3, 0) << 0;
 			}
 		}
 	}
-	return 0;
+
+	return v;
+}
+
+static uae_u32 REGPARAM2 gfxboard_bget_special_gfxchip(uaecptr addr)
+{
+	uae_u32 v = special_gfxchip_get(addr, 0);
+	return v;
+}
+static uae_u32 REGPARAM2 gfxboard_wget_special_gfxchip(uaecptr addr)
+{
+	uae_u32 v = special_gfxchip_get(addr, 1);
+	return v;
+}
+static uae_u32 REGPARAM2 gfxboard_lget_special_gfxchip(uaecptr addr)
+{
+	uae_u32 v = special_gfxchip_get(addr, 2);
+	return v;
+}
+
+static void REGPARAM2 gfxboard_bput_special_gfxchip(uaecptr addr, uae_u32 b)
+{
+	special_gfxchip_put(addr, b, 0);
+}
+static void REGPARAM2 gfxboard_wput_special_gfxchip(uaecptr addr, uae_u32 w)
+{
+	special_gfxchip_put(addr, w, 1);
+}
+static void REGPARAM2 gfxboard_lput_special_gfxchip(uaecptr addr, uae_u32 l)
+{
+	special_gfxchip_put(addr, l, 2);
+}
+
+uae_u8 *gfxboard_getvram(void *p)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)p;
+	return gb->vram;
+}
+int gfxboard_getvramsize(void *p)
+{
+	struct rtggfxboard *gb = (struct rtggfxboard *)p;
+	return gb->rbc->rtgmem_size;
 }
 
 
@@ -6020,8 +7188,9 @@ uae_u8 *gfxboard_getrtgbuffer(int monid, int *widthp, int *heightp, int *pitch, 
 	struct picasso_vidbuf_description *vidinfo = &picasso_vidinfo[monid];
 	struct picasso96_state_struct *state = &picasso96_state[monid];
 
-	if (!gb->pcemdev)
+	if (!gb->gfxchip) {
 		return NULL;
+	}
 
 	int width = state->VirtualWidth;
 	int height = state->VirtualHeight;
@@ -6034,7 +7203,7 @@ uae_u8 *gfxboard_getrtgbuffer(int monid, int *widthp, int *heightp, int *pitch, 
 
 	uae_u8 *d = dst;
 	for (int yy = 0; yy < height; yy++) {
-		uae_u8 *s = getpcembuffer32(32, 0, yy);
+		uae_u8 *s = gfxchip_getbuffer32(gb->gfxchip, 32, 0, yy);
 		memcpy(d, s, width * 4);
 		d += width * 4;
 	}

@@ -12,11 +12,9 @@
 #include "sysconfig.h"
 #include "sysdeps.h"
 
-#include <math.h>
-
 #include "options.h"
 #include "audio.h"
-#include "memory.h"
+#include "od-generic/sound_common.h"
 #include "events.h"
 #include "custom.h"
 #include "threaddep/thread.h"
@@ -30,24 +28,24 @@
 #include "xwin.h"
 
 #include <windows.h>
-#include <mmsystem.h>
 #include <mmreg.h>
 #include <dsound.h>
 #include <ks.h>
 #include <ksmedia.h>
 #include <Audioclient.h>
-#include <audiopolicy.h>
 #include <Mmdeviceapi.h>
 #include <Functiondiscoverykeys_devpkey.h>
+
+#ifdef WITH_OPENAL
 #include <al.h>
 #include <alc.h>
-#include <ntverp.h>
-
+#endif
+#ifdef WITH_PORTAUDIO
 #include <portaudio.h>
+#endif
 
 #include "sounddep/sound.h"
 
-#define USE_XAUDIO 0
 #define WASAPI_SESSION_NOTIFICATION 0
 
 struct sound_dp
@@ -66,6 +64,7 @@ struct sound_dp
 	int max_sndbufsize;
 	int snd_configsize;
 
+#ifdef WITH_OPENAL
 	// openal
 
 #define AL_BUFFERS 2
@@ -78,8 +77,9 @@ struct sound_dp
 	DWORD al_format;
 	uae_u8 *al_bigbuffer;
 	int al_bufsize, al_offset;
+#endif
 
-
+#ifdef WITH_PORTAUDIO
 	// portaudio
 
 #define PA_BUFFERSIZE (262144 * 4)
@@ -90,6 +90,7 @@ struct sound_dp
 	int paframesperbuffer;
 	PaStream *pastream;
 	int pavolume;
+#endif
 
 	// wasapi
 
@@ -116,8 +117,9 @@ struct sound_dp
 	uae_u8 *pullbuffer;
 	int pullbufferlen;
 	int pullbuffermaxlen;
+	bool gotpullevent;
 
-#if USE_XAUDIO
+#ifdef WITH_XAUDIO
 	// xaudio2
 
 #define XA_BUFFERS 8
@@ -154,9 +156,14 @@ static int statuscnt;
 #define SND_MAX_BUFFER2 524288
 #define SND_MAX_BUFFER 65536
 
-uae_u16 paula_sndbuffer[SND_MAX_BUFFER];
+#if SOUND_MODE_NG
+uae_u16 paula_sndbuffer[SND_MAX_BUFFER * 2 + 8];
+#else
+uae_u16 paula_sndbuffer[SND_MAX_BUFFER * 2 + 1024];
+#endif
 uae_u16 *paula_sndbufpt;
 int paula_sndbufsize;
+int active_sound_stereo;
 
 static uae_sem_t sound_sem, sound_init_sem;
 
@@ -180,16 +187,14 @@ int setup_sound (void)
 }
 
 float sound_sync_multiplier = 1.0;
-float scaled_sample_evtime_orig;
+
 extern float sampler_evtime;
 
 void update_sound (float clk)
 {
 	if (!have_sound)
 		return;
-	scaled_sample_evtime_orig = clk * (float)CYCLE_UNIT * sound_sync_multiplier / sdp->obtainedfreq;
-	scaled_sample_evtime = scaled_sample_evtime_orig;
-	sampler_evtime = clk * CYCLE_UNIT * sound_sync_multiplier;
+	host_sound_update_clock(clk, sdp->obtainedfreq, sound_sync_multiplier);
 }
 
 extern frame_time_t vsynctimebase_orig;
@@ -201,89 +206,28 @@ static int avioutput_audio;
 #define ADJUST_LIMIT 6
 #define ADJUST_LIMIT2 1
 
-void sound_setadjust (float v)
+static void docorrection(struct sound_dp *s, int sndbuf, float sync, int granularity)
 {
-	float mult;
-
-	if (v < -ADJUST_LIMIT)
-		v = -ADJUST_LIMIT;
-	if (v > ADJUST_LIMIT)
-		v = ADJUST_LIMIT;
-
-	mult = (1000.0f + v);
-	if (avioutput_audio && avioutput_enabled && avioutput_nosoundsync)
-		mult = 1000.0f;
-	if (isvsync_chipset () || (avioutput_audio && avioutput_enabled && !currprefs.cachesize)) {
-		vsynctimebase = vsynctimebase_orig;
-		scaled_sample_evtime = scaled_sample_evtime_orig * mult / 1000.0f;
-	} else if (currprefs.cachesize || currprefs.m68k_speed != 0) {
-		vsynctimebase = (int)(vsynctimebase_orig * mult / 1000.0f);
-		scaled_sample_evtime = scaled_sample_evtime_orig;
-	} else {
-		vsynctimebase = (int)(vsynctimebase_orig * mult / 1000.0f);
-		scaled_sample_evtime = scaled_sample_evtime_orig;
-	}
-}
-
-
-static void docorrection (struct sound_dp *s, int sndbuf, float sync, int granulaty)
-{
-	static int tfprev;
-
-	s->avg_correct += sync;
-	s->cnt_correct++;
-
-	if (granulaty < 10)
-		granulaty = 10;
-
-	if (tfprev != timeframes) {
-		float skipmode, avgskipmode;
-		float avg = s->avg_correct / s->cnt_correct;
-
-		skipmode = sync / 100.0f;
-		avgskipmode = avg / (10000.0f / granulaty);
-
-		if ((0 || sound_debug) && (tfprev % 10) == 0) {
-			write_log (_T("%+05d S=%7.1f AVG=%7.1f (IMM=%7.1f + AVG=%7.1f = %7.1f)\n"), sndbuf, sync, avg, skipmode, avgskipmode, skipmode + avgskipmode);
+	static unsigned long previous_frame;
+	unsigned long old_frame = previous_frame;
+	float adjustment;
+	if (host_sound_correct(&s->avg_correct, &s->cnt_correct, &previous_frame,
+		timeframes, sync, granularity, &adjustment)) {
+		if (sound_debug && (old_frame % 10) == 0) {
+			float average = s->avg_correct / s->cnt_correct;
+			float immediate = sync / 100.0f;
+			float correction = average / (10000.0f / (granularity < 10 ? 10 : granularity));
+			write_log(_T("%+05d S=%7.1f AVG=%7.1f (IMM=%7.1f + AVG=%7.1f = %7.1f)\n"),
+				sndbuf, sync, average, immediate, correction, immediate + correction);
 		}
 		gui_data.sndbuf = sndbuf;
-
-		if (skipmode > ADJUST_LIMIT2)
-			skipmode = ADJUST_LIMIT2;
-		if (skipmode < -ADJUST_LIMIT2)
-			skipmode = -ADJUST_LIMIT2;
-
-		sound_setadjust (skipmode + avgskipmode);
-		tfprev = timeframes;
+		sound_setadjust(adjustment);
 	}
 }
 
-
-static float sync_sound (float m)
+static float sync_sound(float error)
 {
-	float skipmode;
-	if (isvsync ()) {
-
-		skipmode = (float)pow(m < 0 ? -m : m, EXPVS) / 2.0f;
-		if (m < 0)
-			skipmode = -skipmode;
-		if (skipmode < -ADJUST_VSSIZE)
-			skipmode = -ADJUST_VSSIZE;
-		if (skipmode > ADJUST_VSSIZE)
-			skipmode = ADJUST_VSSIZE;
-
-	} else if (1) {
-
-		skipmode = (float)pow(m < 0 ? -m : m, EXP) / 2.0f;
-		if (m < 0)
-			skipmode = -skipmode;
-		if (skipmode < -ADJUST_SIZE)
-			skipmode = -ADJUST_SIZE;
-		if (skipmode > ADJUST_SIZE)
-			skipmode = ADJUST_SIZE;
-	}
-
-	return skipmode;
+	return host_sound_sync(error, isvsync() != 0);
 }
 
 static void clearbuffer_ds (struct sound_data *sd)
@@ -316,7 +260,7 @@ static void clearbuffer (struct sound_data *sd)
 	}
 }
 
-#if USE_XAUDIO
+#ifdef WITH_XAUDIO
 static void pause_audio_xaudio2 (struct sound_data *sd)
 {
 	struct sound_dp *s = sd->data;
@@ -448,6 +392,7 @@ static void resume_audio_ds (struct sound_data *sd)
 	s->avg_correct = 0;
 	s->cnt_correct = 0;
 }
+#ifdef WITH_PORTAUDIO
 static void pause_audio_pa (struct sound_data *sd)
 {
 	struct sound_dp *s = sd->data;
@@ -466,6 +411,8 @@ static void resume_audio_pa (struct sound_data *sd)
 		write_log (_T("PASOUND: Pa_StartStream() error %d (%s)\n"), err, Pa_GetErrorText (err));
 	sd->paused = 0;
 }
+#endif
+#ifdef WITH_OPENAL
 static void pause_audio_al (struct sound_data *sd)
 {
 	struct sound_dp *s = sd->data;
@@ -478,7 +425,7 @@ static void resume_audio_al (struct sound_data *sd)
 	sd->waiting_for_buffer = 1;
 	s->al_offset = 0;
 }
-
+#endif
 static int restore_ds (struct sound_data *sd, DWORD hr)
 {
 	struct sound_dp *s = sd->data;
@@ -520,12 +467,19 @@ void set_volume_sound_device (struct sound_data *sd, int volume, int mute)
 {
 	struct sound_dp *s = sd->data;
 	HRESULT hr;
+	if (!s) {
+		return;
+	}
+#ifdef WITH_OPENAL
 	if (sd->devicetype == SOUND_DEVICE_AL) {
 		float vol = 0.0f;
 		if (volume < 100.0f && !mute)
 			vol = (100.0f - volume) / 100.0f;
 		alSourcef (s->al_Source, AL_GAIN, vol);
-	} else if (sd->devicetype == SOUND_DEVICE_DS) {
+
+	}
+#endif
+	if (sd->devicetype == SOUND_DEVICE_DS) {
 		LONG vol = DSBVOLUME_MIN;
 		if (volume < 100 && !mute)
 			vol = (LONG)((DSBVOLUME_MIN / 2) + (-DSBVOLUME_MIN / 2) * log (1 + (2.718281828 - 1) * (1 - volume / 100.0)));
@@ -546,33 +500,31 @@ void set_volume_sound_device (struct sound_data *sd, int volume, int mute)
 				write_log (_T("pAudioVolume->SetMute(%d) failed: %08Xs\n"), mute, hr);
 		}
 #endif
-	} else if (sd->devicetype == SOUND_DEVICE_PA) {
+	}
+#ifdef WITH_PORTAUDIO
+	if (sd->devicetype == SOUND_DEVICE_PA) {
 		s->pavolume = volume;
-#if USE_XAUDIO
-	} else if (sd->devicetype == SOUND_DEVICE_XAUDIO2) {
+	}
+#endif
+#ifdef WITH_XAUDIO
+	if (sd->devicetype == SOUND_DEVICE_XAUDIO2) {
 		s->xmaster->SetVolume (mute ? 0.0 : (float)(100 - volume) / 100.0);
 #endif
-	} else if (sd->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE || sd->devicetype == SOUND_DEVICE_WASAPI) {
+	if (sd->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE || sd->devicetype == SOUND_DEVICE_WASAPI) {
 		sd->softvolume = -1;
 		hr = s->pAudioVolume->SetMasterVolume (1.0, NULL);
 		wasapi_check_state(sd, hr);
 		if (FAILED (hr))
 			write_log (_T("AudioVolume->SetMasterVolume(1.0) failed: %08Xs\n"), hr);
-		if (volume < 100 && !mute) {
-			sd->softvolume = (int)((100.0f - volume) * 32768.0f / 100.0f);
-			if (sd->softvolume >= 32768)
-				sd->softvolume = -1;
-		}
-		if (mute || volume >= 100)
-			sd->softvolume = 0;
+		sd->softvolume = host_sound_gain(volume, mute != 0);
 	}
 
 }
 
-void set_volume (int volume, int mute)
+void set_volume(int volume, int mute)
 {
-	set_volume_sound_device (sdp, volume, mute);
-	setvolume_ahi (volume);
+	set_volume_sound_device(sdp, volume, mute);
+	setvolume_ahi(volume);
 	config_changed = 1;
 }
 
@@ -682,6 +634,7 @@ static void finish_sound_buffer_pull(struct sound_data *sd, uae_u16 *sndbuffer)
 	s->pullbufferlen += sd->sndbufsize;
 }
 
+#ifdef WITH_PORTAUDIO
 static void finish_sound_buffer_pa (struct sound_data *sd, uae_u16 *sndbuffer)
 {
 	struct sound_dp *s = sd->data;
@@ -695,7 +648,9 @@ static void finish_sound_buffer_pa (struct sound_data *sd, uae_u16 *sndbuffer)
 	}
 	finish_sound_buffer_pull(sd, sndbuffer);
 }
+#endif
 
+#ifdef WITH_PORTAUDIO
 static int _cdecl portAudioCallback (const void *inputBuffer, void *outputBuffer,
 	unsigned long framesPerBuffer,
 	const PaStreamCallbackTimeInfo* timeInfo,
@@ -849,7 +804,9 @@ end:
 	close_audio_pa (sd);
 	return 0;
 }
+#endif
 
+#ifdef WITH_OPENAL
 static void close_audio_al (struct sound_data *sd)
 {
 	struct sound_dp *s = sd->data;
@@ -932,6 +889,7 @@ error:
 	close_audio_al (sd);
 	return 0;
 }
+#endif
 
 static void setwavfmt (WAVEFORMATEXTENSIBLE *wavfmt, struct sound_data *sd, DWORD channelmask)
 {
@@ -948,7 +906,7 @@ static void setwavfmt (WAVEFORMATEXTENSIBLE *wavfmt, struct sound_data *sd, DWOR
 	wavfmt->Format.nAvgBytesPerSec = wavfmt->Format.nBlockAlign * wavfmt->Format.nSamplesPerSec;
 }
 
-#if USE_XAUDIO
+#ifdef WITH_XAUDIO
 static void close_audio_xaudio2 (struct sound_data *sd)
 {
 	struct sound_dp *s = sd->data;
@@ -1099,6 +1057,8 @@ public:
 			return S_OK;
 		if (flow != eConsole && flow != eMultimedia)
 			return S_OK;
+		if (!s)
+			return S_OK;
 		if (s->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE) {
 			write_log(_T("WASAPI EX OnDefaultDeviceChanged '%s'\n"), pwstrDeviceId);
 			return S_OK;
@@ -1110,9 +1070,14 @@ public:
 		// default wasapi device selected?
 		if (sound_devices[s->index]->alname != NULL)
 			return S_OK;
-		if (!_tcscmp(current, pwstrDeviceId))
-			return S_OK;
-		_tcscpy(current, pwstrDeviceId);
+		if (pwstrDeviceId) {
+			if (!_tcscmp(current, pwstrDeviceId))
+				return S_OK;
+		} else {
+			if (!current[0])
+				return S_OK;
+		}
+		_tcscpy(current, pwstrDeviceId ? pwstrDeviceId : _T(""));
 		write_log(_T("WASAPI OnDefaultDeviceChanged '%s'\n"), current);
 		set_reset(s);
 		return S_OK;
@@ -1127,6 +1092,8 @@ public:
 	}
 	HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR pwstrDeviceId, DWORD dwNewState)
 	{
+		if (!s)
+			return S_OK;
 		if (s->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE || s->devicetype == SOUND_DEVICE_WASAPI) {
 			;// write_log(_T("WASAPI OnDeviceStateChanged '%s' %08x\n"), pwstrDeviceId, dwNewState);
 		}
@@ -1134,6 +1101,8 @@ public:
 	}
 	HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR pwstrDeviceId, const PROPERTYKEY key)
 	{
+		if (!s)
+			return S_OK;
 		if (s->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE || s->devicetype == SOUND_DEVICE_WASAPI) {
 			;// write_log(_T("WASAPI OnPropertyValueChanged '%s'\n"), pwstrDeviceId);
 		}
@@ -1291,7 +1260,7 @@ static int open_audio_wasapi (struct sound_data *sd, int index, int exclusive)
 	WAVEFORMATEX *pwfx = NULL;
 	WAVEFORMATEX *pwfx_saved = NULL;
 	WAVEFORMATEXTENSIBLE wavfmt;
-	int final;
+	int finalround, startchannel, chmask;
 	LPWSTR name = NULL;
 	int rn[4], rncnt;
 	AUDCLNT_SHAREMODE sharemode;
@@ -1303,6 +1272,8 @@ static int open_audio_wasapi (struct sound_data *sd, int index, int exclusive)
 	UINT32  RequestedDuration;
 	UINT32 DefaultDevicePeriod;
 
+	startchannel = sd->channels;
+	chmask = 0;
 retry:
 	sd->devicetype = exclusive ? SOUND_DEVICE_WASAPI_EXCLUSIVE : SOUND_DEVICE_WASAPI;
 	s->wasapiexclusive = exclusive;
@@ -1372,17 +1343,21 @@ retry:
 		goto error;
 	}
 
-	final = 0;
+	finalround = 0;
 	rncnt = 0;
 	for (;;) {
 
-		if (sd->channels == 6) {
-			rn[0] = KSAUDIO_SPEAKER_5POINT1;
-			rn[1] = KSAUDIO_SPEAKER_5POINT1_SURROUND;
+		if (sd->channels == 8) {
+			rn[0] = KSAUDIO_SPEAKER_7POINT1_SURROUND;
+			rn[1] = KSAUDIO_SPEAKER_7POINT1;
+			rn[2] = 0;
+		} else if (sd->channels == 6) {
+			rn[0] = KSAUDIO_SPEAKER_5POINT1_SURROUND;
+			rn[1] = KSAUDIO_SPEAKER_5POINT1;
 			rn[2] = 0;
 		} else if (sd->channels == 4) {
-			rn[0] = KSAUDIO_SPEAKER_QUAD;
-			rn[1] = KSAUDIO_SPEAKER_QUAD_SURROUND;
+			rn[0] = KSAUDIO_SPEAKER_QUAD_SURROUND;
+			rn[1] = KSAUDIO_SPEAKER_QUAD;
 			rn[2] = KSAUDIO_SPEAKER_SURROUND;
 			rn[3] = 0;
 		} else if (sd->channels == 2) {
@@ -1398,13 +1373,16 @@ retry:
 		CoTaskMemFree (pwfx);
 		pwfx = NULL;
 		hr = s->pAudioClient->IsFormatSupported (sharemode, &wavfmt.Format, &pwfx);
-		if (SUCCEEDED (hr) && hr != S_FALSE)
+
+		write_log(_T("WASAPI: IsFormatSupported(CH=%d,FREQ=%d,BITS=%d,%08x) (CH=%d,FREQ=%d,BITS=%d) %08X %d %d\n"),
+			wavfmt.Format.nChannels, wavfmt.Format.nSamplesPerSec, wavfmt.Format.wBitsPerSample, rn[rncnt],
+			pwfx ? pwfx->nChannels : -1, pwfx ? pwfx->nSamplesPerSec : -1, pwfx ? pwfx->wBitsPerSample : -1,
+			hr, rncnt, finalround);
+
+		if (SUCCEEDED (hr) && hr != S_FALSE) {
 			break;
-		write_log (_T("WASAPI: IsFormatSupported(%d,%08X,%d) (%d,%d) %08X\n"),
-			sd->channels, rn[rncnt], sd->freq,
-			pwfx ? pwfx->nChannels : -1, pwfx ? pwfx->nSamplesPerSec : -1,
-			hr);
-		if (final && SUCCEEDED (hr)) {
+		}
+		if (finalround && SUCCEEDED (hr)) {
 			if (pwfx_saved) {
 				sd->channels = pwfx_saved->nChannels;
 				sd->freq = pwfx_saved->nSamplesPerSec;
@@ -1420,8 +1398,9 @@ retry:
 				goto retry;
 			}
 		}
-		if (hr != AUDCLNT_E_UNSUPPORTED_FORMAT && hr != S_FALSE)
+		if (hr != AUDCLNT_E_UNSUPPORTED_FORMAT && hr != E_INVALIDARG && hr != S_FALSE) {
 			goto error;
+		}
 		if (hr == S_FALSE && pwfx_saved == NULL) {
 			pwfx_saved = pwfx;
 			pwfx = NULL;
@@ -1429,9 +1408,30 @@ retry:
 		rncnt++;
 		if (rn[rncnt])
 			continue;
-		if (final)
+		if (finalround)
 			goto error;
 		rncnt = 0;
+		bool chmasked = chmask == 15;
+		if (sd->channels == 1 || sd->channels == 2) {
+			sd->channels = 8;
+			chmask |= 1;
+		} else if (sd->channels == 4) {
+			sd->channels = 2;
+			chmask |= 2;
+		} else if (sd->channels == 6) {
+			sd->channels = 4;
+			chmask |= 4;
+		} else if (sd->channels == 8) {
+			sd->channels = 6;
+			chmask |= 8;
+		} else {
+			chmask = 15;
+			chmasked = true;
+		}
+		if (!chmasked && sd->channels != startchannel) {
+			continue;
+		}
+		chmask = 0;
 		if (sd->freq < 44100) {
 			sd->freq = 44100;
 			continue;
@@ -1440,11 +1440,7 @@ retry:
 			sd->freq = 48000;
 			continue;
 		}
-		if (sd->channels != 2) {
-			sd->channels = 2;
-			continue;
-		}
-		final = 1;
+		finalround = 1;
 		if (pwfx_saved == NULL)
 			goto error;
 		sd->channels = pwfx_saved->nChannels;
@@ -1477,6 +1473,7 @@ retry:
 			write_log(_T("WASAPI: GetSharedModeEnginePeriod() DPIF=%u FPIF=%u MinPIF=%u MaxPIF=%d\n"),
 				DefaultPeriodInFrames, FundamentalPeriodInFrames, MinPeriodInFrames, MaxPeriodInFrames);
 		}
+		CoTaskMemFree(outwfx);
 	}
 
 
@@ -1848,17 +1845,26 @@ int open_sound_device (struct sound_data *sd, int index, int bufsize, int freq, 
 	sd->channels = channels;
 	sd->paused = 1;
 	sd->index = index;
-	if (type == SOUND_DEVICE_AL)
+#ifdef WITH_OPENAL
+	if (type == SOUND_DEVICE_AL) {
 		ret = open_audio_al (sd, index);
-	else if (type == SOUND_DEVICE_DS)
+	}
+#endif
+	if (type == SOUND_DEVICE_DS) {
 		ret = open_audio_ds (sd, index);
-	else if (type == SOUND_DEVICE_PA)
+	}
+#ifdef WITH_PORTAUDIO
+	if (type == SOUND_DEVICE_PA) {
 		ret = open_audio_pa (sd, index);
-	else if (type == SOUND_DEVICE_WASAPI || type == SOUND_DEVICE_WASAPI_EXCLUSIVE)
+	}
+#endif
+	if (type == SOUND_DEVICE_WASAPI || type == SOUND_DEVICE_WASAPI_EXCLUSIVE) {
 		ret = open_audio_wasapi (sd, index, type == SOUND_DEVICE_WASAPI_EXCLUSIVE);
-#if USE_XAUDIO
-	else if (type == SOUND_DEVICE_XAUDIO2)
+	}
+#ifdef WITH_XAUDIO
+	if (type == SOUND_DEVICE_XAUDIO2) {
 		ret = open_audio_xaudio2 (sd, index);
+	}
 #endif
 	sd->samplesize = sd->channels * 2;
 	sd->sndbufframes = sd->sndbufsize / sd->samplesize;
@@ -1867,17 +1873,26 @@ int open_sound_device (struct sound_data *sd, int index, int bufsize, int freq, 
 void close_sound_device (struct sound_data *sd)
 {
 	pause_sound_device (sd);
-	if (sd->devicetype == SOUND_DEVICE_AL)
+#ifdef WITH_OPENAL
+	if (sd->devicetype == SOUND_DEVICE_AL) {
 		close_audio_al (sd);
-	else if (sd->devicetype == SOUND_DEVICE_DS)
+	}
+#endif
+	if (sd->devicetype == SOUND_DEVICE_DS) {
 		close_audio_ds (sd);
-	else if (sd->devicetype == SOUND_DEVICE_PA)
+	}
+#ifdef WITH_PORTAUDIO
+	if (sd->devicetype == SOUND_DEVICE_PA) {
 		close_audio_pa (sd);
-	else if (sd->devicetype == SOUND_DEVICE_WASAPI || sd->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE)
+	}
+#endif
+	if (sd->devicetype == SOUND_DEVICE_WASAPI || sd->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE) {
 		close_audio_wasapi (sd);
-#if USE_XAUDIO
-	else if (sd->devicetype == SOUND_DEVICE_XAUDIO2)
+	}
+#ifdef WITH_XAUDIO
+	if (sd->devicetype == SOUND_DEVICE_XAUDIO2) {
 		close_audio_xaudio2 (sd);
+	}
 #endif
 	xfree (sd->data);
 	sd->data = NULL;
@@ -1889,17 +1904,26 @@ void pause_sound_device (struct sound_data *sd)
 	sd->paused = 1;
 	gui_data.sndbuf_status = 0;
 	gui_data.sndbuf = 0;
-	if (sd->devicetype == SOUND_DEVICE_AL)
+#ifdef WITH_OPENAL
+	if (sd->devicetype == SOUND_DEVICE_AL) {
 		pause_audio_al (sd);
-	else if (sd->devicetype == SOUND_DEVICE_DS)
+	}
+#endif
+	if (sd->devicetype == SOUND_DEVICE_DS) {
 		pause_audio_ds (sd);
-	else if (sd->devicetype == SOUND_DEVICE_PA)
+	}
+#ifdef WITH_PORTAUDIO
+	if (sd->devicetype == SOUND_DEVICE_PA) {
 		pause_audio_pa (sd);
-	else if (sd->devicetype == SOUND_DEVICE_WASAPI || sd->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE)
+	}
+#endif
+	if (sd->devicetype == SOUND_DEVICE_WASAPI || sd->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE) {
 		pause_audio_wasapi (sd);
-#if USE_XAUDIO
-	else if (sd->devicetype == SOUND_DEVICE_XAUDIO2)
+	}
+#ifdef WITH_XAUDIO
+	if (sd->devicetype == SOUND_DEVICE_XAUDIO2) {
 		pause_audio_xaudio2 (sd);
+	}
 #endif
 	if (s->pullevent)
 		ResetEvent(s->pullevent);
@@ -1909,17 +1933,26 @@ void pause_sound_device (struct sound_data *sd)
 void resume_sound_device (struct sound_data *sd)
 {
 	struct sound_dp *s = sd->data;
-	if (sd->devicetype == SOUND_DEVICE_AL)
+#ifdef WITH_OPENAL
+	if (sd->devicetype == SOUND_DEVICE_AL) {
 		resume_audio_al (sd);
-	else if (sd->devicetype == SOUND_DEVICE_DS)
+	}
+#endif
+	if (sd->devicetype == SOUND_DEVICE_DS) {
 		resume_audio_ds (sd);
-	else if (sd->devicetype == SOUND_DEVICE_PA)
+	}
+#ifdef WITH_PORTAUDIO
+	if (sd->devicetype == SOUND_DEVICE_PA) {
 		resume_audio_pa (sd);
-	else if (sd->devicetype == SOUND_DEVICE_WASAPI || sd->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE)
+	}
+#endif
+	if (sd->devicetype == SOUND_DEVICE_WASAPI || sd->devicetype == SOUND_DEVICE_WASAPI_EXCLUSIVE) {
 		resume_audio_wasapi (sd);
-#if USE_XAUDIO
-	else if (sd->devicetype == SOUND_DEVICE_XAUDIO2)
+	}
+#ifdef WITH_XAUDIO
+	if (sd->devicetype == SOUND_DEVICE_XAUDIO2) {
 		resume_audio_xaudio2 (sd);
+	}
 #endif
 	if (s->pullevent)
 		ResetEvent(s->pullevent);
@@ -1946,24 +1979,25 @@ static int open_sound (void)
 	size &= ~63;
 
 	sdp->softvolume = -1;
-	num = enumerate_sound_devices ();
-	if (currprefs.win32_soundcard >= num)
-		currprefs.win32_soundcard = changed_prefs.win32_soundcard = 0;
+	num = enumerate_sound_devices();
+	if (currprefs.host_soundcard >= num)
+		currprefs.host_soundcard = changed_prefs.host_soundcard = 0;
 	if (num == 0)
 		return 0;
-	ch = get_audio_nativechannels (currprefs.sound_stereo);
-	ret = open_sound_device (sdp, currprefs.win32_soundcard, size, currprefs.sound_freq, ch);
+	ch = get_audio_nativechannels(active_sound_stereo);
+	ret = open_sound_device (sdp, currprefs.host_soundcard, size, currprefs.sound_freq, ch);
 	if (!ret)
 		return 0;
 	currprefs.sound_freq = changed_prefs.sound_freq = sdp->freq;
-	if (ch != sdp->channels)
-		currprefs.sound_stereo = changed_prefs.sound_stereo = get_audio_stereomode (sdp->channels);
+	if (ch != sdp->channels) {
+		active_sound_stereo = get_audio_stereomode (sdp->channels);
+	}
 
 	set_volume (currprefs.sound_volume_master, sdp->mute);
-	if (get_audio_amigachannels (currprefs.sound_stereo) == 4)
+	if (get_audio_amigachannels(active_sound_stereo) == 4)
 		sample_handler = sample16ss_handler;
 	else
-		sample_handler = get_audio_ismono (currprefs.sound_stereo) ? sample16_handler : sample16s_handler;
+		sample_handler = get_audio_ismono(active_sound_stereo) ? sample16_handler : sample16s_handler;
 
 	sdp->obtainedfreq = currprefs.sound_freq;
 
@@ -2043,8 +2077,8 @@ int init_sound (void)
 	reset_sound ();
 	resume_sound ();
 	if (!started &&
-		(currprefs.win32_start_minimized && currprefs.win32_iconified_nosound ||
-		currprefs.win32_start_uncaptured && currprefs.win32_inactive_nosound))
+		(currprefs.win32_start_minimized && currprefs.host_iconified_nosound ||
+		currprefs.win32_start_uncaptured && currprefs.host_inactive_nosound))
 		pause_sound ();
 	started = true;
 	return 1;
@@ -2101,6 +2135,7 @@ void restart_sound_buffer (void)
 	restart_sound_buffer2 (sdp);
 }
 
+#ifdef WITH_OPENAL
 static int alcheck (struct sound_data *sd, int v)
 {
 	struct sound_dp *s = sd->data;
@@ -2227,8 +2262,9 @@ static void finish_sound_buffer_al (struct sound_data *sd, uae_u16 *sndbuffer)
 
 	alcheck (sd, 0);
 }
+#endif
 
-#if USE_XAUDIO
+#ifdef WITH_XAUDIO
 static void finish_sound_buffer_xaudio2 (struct sound_data *sd, uae_u16 *sndbuffer)
 {
 	struct sound_dp *s = sd->data;
@@ -2338,6 +2374,8 @@ static bool finish_sound_buffer_wasapi_pull_do(struct sound_data *sd)
 	struct sound_dp *s = sd->data;
 	HRESULT hr;
 	BYTE *pData;
+
+	s->gotpullevent = false;
 
 	if (s->pullbufferlen <= 0)
 		return false;
@@ -2576,30 +2614,6 @@ static void finish_sound_buffer_ds (struct sound_data *sd, uae_u16 *sndbuffer)
 	cf (s->writepos);
 }
 
-static void channelswap (uae_s16 *sndbuffer, int len)
-{
-	int i;
-	for (i = 0; i < len; i += 2) {
-		uae_s16 t;
-		t = sndbuffer[i];
-		sndbuffer[i] = sndbuffer[i + 1];
-		sndbuffer[i + 1] = t;
-	}
-}
-static void channelswap6 (uae_s16 *sndbuffer, int len)
-{
-	int i;
-	for (i = 0; i < len; i += 6) {
-		uae_s16 t;
-		t = sndbuffer[i + 0];
-		sndbuffer[i + 0] = sndbuffer[i + 1];
-		sndbuffer[i + 1] = t;
-		t = sndbuffer[i + 4];
-		sndbuffer[i + 4] = sndbuffer[i + 5];
-		sndbuffer[i + 5] = t;
-	}
-}
-
 static bool send_sound_do(struct sound_data *sd)
 {
 	int type = sd->devicetype;
@@ -2607,6 +2621,7 @@ static bool send_sound_do(struct sound_data *sd)
 		return finish_sound_buffer_wasapi_pull_do(sd);
 	} else if (type == SOUND_DEVICE_PA) {
 		struct sound_dp *s = sd->data;
+		s->gotpullevent = false;
 		ResetEvent(s->pullevent);
 		SetEvent(s->pullevent2);
 	}
@@ -2620,23 +2635,28 @@ static void send_sound (struct sound_data *sd, uae_u16 *sndbuffer)
 		return;
 	if (sd->paused)
 		return;
-	if (sd->softvolume >= 0) {
-		uae_s16 *p = (uae_s16*)sndbuffer;
-		for (int i = 0; i < sd->sndbufsize / 2; i++) {
-			p[i] = p[i] * sd->softvolume / 32768;
-		}
-	}
-	if (type == SOUND_DEVICE_AL)
+	host_sound_apply_gain((uae_s16 *)sndbuffer, sd->sndbufsize / 2, sd->softvolume);
+
+#ifdef WITH_OPENAL
+	if (type == SOUND_DEVICE_AL) {
 		finish_sound_buffer_al (sd, sndbuffer);
-	else if (type == SOUND_DEVICE_DS)
+	}
+#endif
+	if (type == SOUND_DEVICE_DS) {
 		finish_sound_buffer_ds (sd, sndbuffer);
-	else if (type == SOUND_DEVICE_PA)
+	}
+#ifdef WITH_PORTAUDIO
+	if (type == SOUND_DEVICE_PA) {
 		finish_sound_buffer_pa (sd, sndbuffer);
-	else if (type == SOUND_DEVICE_WASAPI || type == SOUND_DEVICE_WASAPI_EXCLUSIVE)
+	}
+#endif
+	if (type == SOUND_DEVICE_WASAPI || type == SOUND_DEVICE_WASAPI_EXCLUSIVE) {
 		finish_sound_buffer_wasapi (sd, sndbuffer);
-#if USE_XAUDIO
-	else if (type == SOUND_DEVICE_XAUDIO2)
+	}
+#ifdef WITH_XAUDIO
+	if (type == SOUND_DEVICE_XAUDIO2) {
 		finish_sound_buffer_xaudio2 (sd, sndbuffer);
+	}
 #endif
 }
 
@@ -2654,18 +2674,36 @@ HANDLE get_sound_event(void)
 	return 0;
 }
 
+static frame_time_t prevtime;
+
+void audio_got_pull_event(void)
+{
+	struct sound_dp *s = sdp->data;
+	if (s && !s->gotpullevent) {
+		frame_time_t cyc = read_processor_time();
+		//write_log("%lld\n", cyc - prevtime);
+		prevtime = cyc;
+		s->gotpullevent = true;
+	}
+}
+
 bool audio_is_event_frame_possible(int ms)
 {
 	int type = sdp->devicetype;
-	if (sdp->paused || sdp->deactive || sdp->reset)
+	if (sdp->paused || sdp->deactive || sdp->reset) {
 		return false;
+	}
 	if (type == SOUND_DEVICE_WASAPI || type == SOUND_DEVICE_WASAPI_EXCLUSIVE || type == SOUND_DEVICE_PA) {
+#if 0
+		return true;
+#else
 		struct sound_dp *s = sdp->data;
 		int bufsize = (int)((uae_u8*)paula_sndbufpt - (uae_u8*)paula_sndbuffer);
 		bufsize /= sdp->samplesize;
 		int todo = s->bufferFrameCount - bufsize;
 		int samplesperframe = (int)(sdp->obtainedfreq / vblank_hz);
 		return samplesperframe >= todo - samplesperframe;
+#endif
 	}
 	return false;
 }
@@ -2673,8 +2711,9 @@ bool audio_is_event_frame_possible(int ms)
 int audio_is_pull(void)
 {
 	int type = sdp->devicetype;
-	if (sdp->reset)
+	if (sdp->reset) {
 		return 0;
+	}
 	if (type == SOUND_DEVICE_WASAPI || type == SOUND_DEVICE_WASAPI_EXCLUSIVE || type == SOUND_DEVICE_PA) {
 		struct sound_dp *s = sdp->data;
 		if (s && s->pullmode) {
@@ -2689,15 +2728,17 @@ int audio_pull_buffer(void)
 	int cnt = 0;
 	int type = sdp->devicetype;
 	
-	if (sdp->paused || sdp->deactive || sdp->reset)
+	if (sdp->paused || sdp->deactive || sdp->reset) {
 		return 0;
+	}
 	if (type == SOUND_DEVICE_WASAPI || type == SOUND_DEVICE_WASAPI_EXCLUSIVE || type == SOUND_DEVICE_PA) {
 		struct sound_dp *s = sdp->data;
 		if (s->pullbufferlen > 0) {
 			cnt++;
 			int size = (int)((uae_u8*)paula_sndbufpt - (uae_u8*)paula_sndbuffer);
-			if (size > sdp->sndbufsize * 2 / 3)
+			if (size > sdp->sndbufsize * 2 / 3) {
 				cnt++;
+			}
 		}
 	}
 	return cnt;
@@ -2706,12 +2747,20 @@ int audio_pull_buffer(void)
 bool audio_is_pull_event(void)
 {
 	int type = sdp->devicetype;
-	if (sdp->paused || sdp->deactive || sdp->reset)
+	if (sdp->paused || sdp->deactive || sdp->reset) {
 		return false;
+	}
 	if (type == SOUND_DEVICE_WASAPI || type == SOUND_DEVICE_WASAPI_EXCLUSIVE || type == SOUND_DEVICE_PA) {
 		struct sound_dp *s = sdp->data;
 		if (s->pullmode) {
-			return WaitForSingleObject(s->pullevent, 0) == WAIT_OBJECT_0;
+			if (!s->gotpullevent) {
+				if (WaitForSingleObject(s->pullevent, 0) == WAIT_OBJECT_0) {
+					audio_got_pull_event();
+					return true;
+				}
+				return false;
+			}
+			return true;
 		}
 	}
 	return false;
@@ -2722,9 +2771,11 @@ bool audio_finish_pull(void)
 	int type = sdp->devicetype;
 	if (sdp->paused || sdp->deactive || sdp->reset)
 		return false;
-	if (type != SOUND_DEVICE_WASAPI && type != SOUND_DEVICE_WASAPI_EXCLUSIVE && type != SOUND_DEVICE_PA)
+	if (type != SOUND_DEVICE_WASAPI && type != SOUND_DEVICE_WASAPI_EXCLUSIVE && type != SOUND_DEVICE_PA) {
 		return false;
-	if (audio_pull_buffer() && audio_is_pull_event()) {
+	}
+	int apb = audio_pull_buffer();
+	if (apb >= 2 || (apb = 1 && audio_is_pull_event())) {
 		return send_sound_do(sdp);
 	}
 	return false;
@@ -2745,11 +2796,11 @@ static void handle_reset(void)
 		if (sdp->resetcnt <= 0) {
 			write_log(_T("Reopen sound failed. Retrying with default device.\n"));
 			close_sound();
-			int type = sound_devices[currprefs.win32_soundcard]->type;
+			int type = sound_devices[currprefs.host_soundcard]->type;
 			int max = enumerate_sound_devices();
 			for (int i = 0; i < max; i++) {
 				if (sound_devices[i]->alname == NULL && sound_devices[i]->type == type) {
-					currprefs.win32_soundcard = changed_prefs.win32_soundcard = i;
+					currprefs.host_soundcard = changed_prefs.host_soundcard = i;
 					if (open_sound())
 						return;
 					break;
@@ -2770,7 +2821,7 @@ static void handle_reset(void)
 void finish_sound_buffer (void)
 {
 	static unsigned long tframe;
-	int bufsize = (int)((uae_u8*)paula_sndbufpt - (uae_u8*)paula_sndbuffer);
+	int bufsize = addrdiff((uae_u8*)paula_sndbufpt, (uae_u8*)paula_sndbuffer);
 
 	if (sdp->reset) {
 		handle_reset();
@@ -2778,21 +2829,13 @@ void finish_sound_buffer (void)
 		return;
 	}
 
-	if (currprefs.turbo_emulation) {
-		paula_sndbufpt = paula_sndbuffer;
-		return;
-	}
-	if (currprefs.sound_stereo_swap_paula) {
-		if (get_audio_nativechannels (currprefs.sound_stereo) == 2 || get_audio_nativechannels (currprefs.sound_stereo) == 4)
-			channelswap((uae_s16*)paula_sndbuffer, bufsize / 2);
-		else if (get_audio_nativechannels (currprefs.sound_stereo) == 6)
-			channelswap6((uae_s16*)paula_sndbuffer, bufsize / 2);
-	}
-#ifdef DRIVESOUND
-	driveclick_mix((uae_s16*)paula_sndbuffer, bufsize / 2, currprefs.dfxclickchannelmask);
-#endif
-	// must be after driveclick_mix
+	bufsize = host_sound_prepare((uae_s16 *)paula_sndbuffer, bufsize,
+		get_audio_nativechannels(active_sound_stereo), currprefs.sound_stereo_swap_paula,
+		currprefs.turbo_emulation);
 	paula_sndbufpt = paula_sndbuffer;
+	if (!bufsize)
+		return;
+
 #ifdef AVIOUTPUT
 	if (avioutput_audio) {
 		if (AVIOutput_WriteAudio((uae_u8*)paula_sndbuffer, bufsize)) {
@@ -2950,6 +2993,7 @@ static void wasapi_enum (struct sound_device **sdp)
 
 }
 
+#ifdef WITH_OPENAL
 static void OpenALEnumerate (struct sound_device **sds, const char *pDeviceNames, const char *ppDefaultDevice, int skipdetect)
 {
 	while (pDeviceNames && *pDeviceNames) {
@@ -3012,8 +3056,9 @@ static void OpenALEnumerate (struct sound_device **sds, const char *pDeviceNames
 			pDeviceNames += strlen (pDeviceNames) + 1;
 	}
 }
+#endif
 
-#if USE_XAUDIO
+#ifdef WITH_XAUDIO
 static void xaudioenumerate (struct sound_device **sds)
 {
 	IXAudio2 *xaudio2 = NULL;
@@ -3050,8 +3095,7 @@ static void xaudioenumerate (struct sound_device **sds)
 }
 #endif
 
-#define PORTAUDIO 1
-#if PORTAUDIO
+#ifdef WITH_PORTAUDIO
 static void PortAudioEnumerate (struct sound_device **sds)
 {
 	int num;
@@ -3108,7 +3152,7 @@ int enumerate_sound_devices (void)
 {
 	if (!num_sound_devices) {
 		HMODULE l = NULL;
-		if (sounddrivermask & SOUNDDRIVER_WASAPI) {
+		if ((sounddrivermask & SOUNDDRIVER_WASAPI) || !sounddrivermask) {
 			wasapi_enum(sound_devices);
 		}
 		if ((1 || force_directsound) && (sounddrivermask & SOUNDDRIVER_DS)) {
@@ -3116,10 +3160,11 @@ int enumerate_sound_devices (void)
 			DirectSoundEnumerate ((LPDSENUMCALLBACK)DSEnumProc, sound_devices);
 			DirectSoundCaptureEnumerate((LPDSENUMCALLBACK)DSEnumProc, record_devices);
 		}
-#if USE_XAUDIO
+#ifdef WITH_XAUDIO
 		if (sounddrivermask & SOUNDDRIVE_XAUDIO2)
 			xaudioenumerate (sound_devices);
 #endif
+#ifdef WITH_OPENAL
 		if (sounddrivermask & SOUNDDRIVER_OPENAL) {
 			__try {
 				if (isdllversion (_T("openal32.dll"), 6, 14, 357, 22)) {
@@ -3142,7 +3187,8 @@ int enumerate_sound_devices (void)
 				flush_log ();
 			}
 		}
-#if PORTAUDIO
+#endif
+#ifdef WITH_PORTAUDIO
 		if (sounddrivermask & SOUNDDRIVER_PORTAUDIO) {
 			__try {
 #ifdef CPU_64_BIT
@@ -3348,17 +3394,9 @@ void sound_mute (int newmute)
 
 void sound_volume (int dir)
 {
-	currprefs.sound_volume_master -= dir * 10;
-	currprefs.sound_volume_cd -= dir * 10;
-	if (currprefs.sound_volume_master < 0)
-		currprefs.sound_volume_master = 0;
-	if (currprefs.sound_volume_master > 100)
-		currprefs.sound_volume_master = 100;
+	currprefs.sound_volume_master = host_sound_volume_step(currprefs.sound_volume_master, dir);
+	currprefs.sound_volume_cd = host_sound_volume_step(currprefs.sound_volume_cd, dir);
 	changed_prefs.sound_volume_master = currprefs.sound_volume_master;
-	if (currprefs.sound_volume_cd < 0)
-		currprefs.sound_volume_cd = 0;
-	if (currprefs.sound_volume_cd > 100)
-		currprefs.sound_volume_cd = 100;
 	changed_prefs.sound_volume_cd = currprefs.sound_volume_cd;
 	set_volume (currprefs.sound_volume_master, sdp->mute);
 	config_changed = 1;

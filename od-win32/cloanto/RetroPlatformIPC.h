@@ -2,14 +2,14 @@
  Name    : RetroPlatformIPC.h
  Project : RetroPlatform Player
  Support : http://www.retroplatform.com
- Legal   : Copyright 2007-2022 Cloanto Corporation - All rights reserved. This
+ Legal   : Copyright 2007-2026 Cloanto Corporation - All rights reserved. This
          : file is multi-licensed under the terms of the Mozilla Public License
          : version 2.0 as published by Mozilla Corporation and the GNU General
          : Public License, version 2 or later, as published by the Free
          : Software Foundation.
  Authors : os, m
  Created : 2007-08-27 13:55:49
- Updated : 2022-12-06 12:23:10
+ Updated : 2026-10-17 14:23:10
  Comment : RetroPlatform Player interprocess communication include file
  *****************************************************************************/
 
@@ -18,9 +18,9 @@
 
 #include <windows.h>
 
-#define RETROPLATFORM_API_VER       "10.1"
-#define RETROPLATFORM_API_VER_MAJOR  10
-#define RETROPLATFORM_API_VER_MINOR  1
+#define RETROPLATFORM_API_VER       "11.4"
+#define RETROPLATFORM_API_VER_MAJOR  11
+#define RETROPLATFORM_API_VER_MINOR  4
 
 #define RPIPC_HostWndClass   "RetroPlatformHost%s"
 #define RPIPC_GuestWndClass  "RetroPlatformGuest%d"
@@ -59,7 +59,7 @@
 #define RP_IPC_TO_HOST_DEVICECONTENT	    (WM_APP + 27) // extended in RetroPlatform API 3.0
 #define RP_IPC_TO_HOST_KEYBOARDLAYOUT		(WM_APP + 30) // introduced in RetroPlatform API 7.1
 #define RP_IPC_TO_HOST_PRIVATE_SHAREDEVENT  (WM_APP + 31) // introduced in RetroPlatform API 7.2
-#define RP_IPC_TO_HOST_PRIVATE_TYPECLIPDONE (WM_APP + 32) // introduced in RetroPlatform API 7.2
+#define RP_IPC_TO_HOST_PRIVATE_TYPETEXTDONE (WM_APP + 32) // introduced in RetroPlatform API 7.2
 #define RP_IPC_TO_HOST_PRIVATE_KEYEVENT     (WM_APP + 33) // introduced in RetroPlatform API 7.2
 #define RP_IPC_TO_HOST_PRIVATE_GUESTEVENT   (WM_APP + 34) // introduced in RetroPlatform API 7.2
 #define RP_IPC_TO_HOST_PRIVATE_KEYREMINDER  (WM_APP + 35) // introduced in RetroPlatform API 7.2
@@ -79,6 +79,13 @@
 #define RP_IPC_TO_HOST_PRIVATE_CANTYPECLIPB (WM_APP + 49) // introduced in RetroPlatform API 10.0
 #define RP_IPC_TO_HOST_DEVICEWRITEBYTES     (WM_APP + 50) // introduced in RetroPlatform API 10.1
 #define RP_IPC_TO_HOST_DEVICESETSIGNALS     (WM_APP + 51) // introduced in RetroPlatform API 10.1
+#define	RP_IPC_TO_HOST_PRIVATE_GUESTDLLSTARTUP (WM_APP + 52) // introduced in RetroPlatform API 10.3
+#define	RP_IPC_TO_HOST_PRIVATE_FRAMEWINDOW  (WM_APP + 53) // introduced in RetroPlatform API 10.3
+#define	RP_IPC_TO_HOST_TOPWINDOW			(WM_APP + 54) // introduced in RetroPlatform API 10.3
+#define	RP_IPC_TO_HOST_PRIVATE_PRINTERATTR	(WM_APP + 55) // introduced in RetroPlatform API 11.1
+#define	RP_IPC_TO_HOST_STATUS				(WM_APP + 56) // introduced in RetroPlatform API 11.2
+#define	RP_IPC_TO_HOST_CURRENTDISPLAY       (WM_APP + 57) // introduced in RetroPlatform API 11.3
+#define	RP_IPC_TO_HOST_OUTPUTDISPLAY        (WM_APP + 58) // introduced in RetroPlatform API 11.3
 
 // ****************************************************************************
 //  Host-to-Guest Messages
@@ -131,6 +138,10 @@
 #define RP_IPC_TO_GUEST_EXECUTE              (WM_APP + 248) // introduced in RetroPlatform API 10.0
 #define RP_IPC_TO_GUEST_DEVICEWRITEBYTE      (WM_APP + 249) // introduced in RetroPlatform API 10.1
 #define RP_IPC_TO_GUEST_DEVICESETSIGNALS     (WM_APP + 250) // introduced in RetroPlatform API 10.1
+#define	RP_IPC_TO_GUEST_PRIVATE_FRAMEWINDOW  (WM_APP + 251) // introduced in RetroPlatform API 10.3
+#define	RP_IPC_TO_GUEST_PRIVATE_TYPETEXT     (WM_APP + 252) // introduced in RetroPlatform API 10.4
+#define	RP_IPC_TO_GUEST_PRIVATE_DEVICECOMMAND (WM_APP + 253) // introduced in RetroPlatform API 11.0
+#define RP_IPC_TO_GUEST_SCREEN1X             (WM_APP + 254) // introduced in RetroPlatform API 11.4
 
 // ****************************************************************************
 //  Message Data Structures and Defines
@@ -202,7 +213,7 @@ typedef struct RPScreenMode
 #define RP_SCREENMODE_DISPLAY(m)			(((m) & RP_SCREENMODE_DISPLAYMASK) >> 8) // returns the display number (1-255) or 0 if full screen is not active
 
 // Fullscreen Type: Hardware (Exclusive) vs. Software (Shared) Fullscreen (both are only used with RP_SCREENMODE_DISPLAY_FULLSCREEN_x)
-#define RP_SCREENMODE_FULLSCREEN_EXCLUSIVE	0x00000000 // use display card video modes (aka "real fullscreen", may change resolution/frequency); must have RP_SCREENMODE_DISPLAY_FULLSCREEN_n and RP_SCREENMODE_SCALE_MAX set
+#define RP_SCREENMODE_FULLSCREEN_EXCLUSIVE	0x00000000 // use graphics card video modes (aka "real fullscreen", may change resolution/frequency); must have RP_SCREENMODE_DISPLAY_FULLSCREEN_n and RP_SCREENMODE_SCALE_MAX set
 #define RP_SCREENMODE_FULLSCREEN_SHARED		0x00010000 // use "full window" (desktop size) when in fullscreen (no gfx card fullscreen); must have RP_SCREENMODE_DISPLAY_FULLSCREEN_n and RP_SCREENMODE_SCALE_MAX set
 #define RP_SCREENMODE_FULLSCREENMASK       	0x00010000
 #define RP_SCREENMODE_FULLSCREEN(m)       	((m) & RP_SCREENMODE_FULLSCREENMASK) // returns RP_SCREENMODE_FULLSCREEN_EXCLUSIVE or RP_SCREENMODE_FULLSCREEN_SHARED
@@ -219,6 +230,7 @@ typedef struct RPScreenMode
 #define RP_SCREENMODE_SCALING_SUBPIXEL 		0x00100000 // use sub-pixel (non-integer) scaling in RP_SCREENMODE_SCALE_TARGET or RP_SCREENMODE_SCALE_MAX modes; if not set, up to four black bars may be added; if set, up to two black bars may be added
 #define RP_SCREENMODE_SCALING_STRETCH  		0x00200000 // "stretch to fill" (do not preserve original ratio) in RP_SCREENMODE_SCALE_TARGET or RP_SCREENMODE_SCALE_MAX modes; if set, no black bars are added
 #define RP_SCREENMODE_PIXEL_ORIGINAL_RATIO	0x00400000 // use pixel original ratio (when not set, square pixel ratio or a multiple thereof is used, which grants optimal sharpness and avoids screen distortions)
+#define RP_SCREENMODE_INTERPOLATION         0x00800000 // scale image using bilinear interpolation (introduced in RetroPlatform API 10.2)
 
 // Clip Flags (used only from host to guest, never from guest to host)
 #define RP_CLIPFLAGS_AUTOCLIP				0x00000001 // ignore all 4 Clip values (same as all values = -1) and use "smart" offset and size
@@ -523,11 +535,11 @@ typedef struct RPScreenCapture
 #define RP_SHARED_EVENT_PRESSED_DEFERRED 0x0002
 #define	RP_SHARED_EVENT_RELEASED		 0x0001
 
-// RP_IPC_TO_GUEST_PRIVATE_TYPECLIP return code
-#define PRIVATETYPECLIP_NOTIMPL		0
-#define PRIVATETYPECLIP_FAILED		1
-#define PRIVATETYPECLIP_SUCCEDED	2
-#define PRIVATETYPECLIP_INPROGRESS	3 // a RP_IPC_TO_HOST_PRIVATE_TYPECLIPDONE will be sent when done
+// RP_IPC_TO_GUEST_PRIVATE_TYPECLIP and RP_IPC_TO_GUEST_PRIVATE_TYPETEXT return code
+#define PRIVATETYPETEXT_NOTIMPL		0
+#define PRIVATETYPETEXT_FAILED		1
+#define PRIVATETYPETEXT_SUCCEEDED	2
+#define PRIVATETYPETEXT_INPROGRESS	3 // a RP_IPC_TO_HOST_PRIVATE_TYPETEXTDONE will be sent when done
 
 
 // RPScreenOverlay (used by RP_IPC_TO_GUEST_SCREENOVERLAY)
@@ -659,8 +671,71 @@ typedef struct RPExecuteResult
 #define RP_SIGNAL_DTR  0x00000020 // Data Terminal Ready
 
 
+// RP_IPC_TO_GUEST_PRIVATE_TYPETEXT
+
+typedef struct RPTypeText
+{
+	DWORD cbSize;           // the size of this structure, in bytes (not including the extra size of the szText array)
+	DWORD dwTypematicRate;  // characters per second or 0
+	DWORD dwGuestFeatures;  // RP_FEATURE_* flags
+	DWORD dwTextLength;     // length of the output string (not including the terminating null character)
+	WCHAR szText[1];        // output string (variable-sized array)
+} RPTYPETEXT;
+
+
+// RP_IPC_TO_GUEST_PRIVATE_DEVICECOMMAND - RP_DEVICECATEGORY_PRINTER
+#define RP_PDCMD_SHOW_PREVIEW	1
+#define RP_PDCMD_PRINT_LIST		2
+// RP_IPC_TO_GUEST_PRIVATE_DEVICECOMMAND - RP_DEVICECATEGORY_KEYBOARD
+#define RP_PDCMD_UPDATE_KIDATA	1
+#define RP_PDCMD_GET_STATE		2
+// RP_PDCMD_PRINT_LIST option
+#define RP_PDCMD_PRINT_LIST_AUTOMATIC	0
+#define RP_PDCMD_PRINT_LIST_GRAPHICS	1
+#define RP_PDCMD_PRINT_LIST_BUSINESS	2
+
+#define PRIVATEDEVICECOMMAND_NOTIMPL     PRIVATETYPETEXT_NOTIMPL
+#define PRIVATEDEVICECOMMAND_FAILED      PRIVATETYPETEXT_FAILED
+#define PRIVATEDEVICECOMMAND_SUCCEEDED   PRIVATETYPETEXT_SUCCEEDED
+#define PRIVATEDEVICECOMMAND_INPROGRESS  PRIVATETYPETEXT_INPROGRESS	// a RP_IPC_TO_HOST_PRIVATE_TYPETEXTDONE will be sent when done
+
+typedef struct RPPrivateDeviceCommand
+{
+	DWORD cbSize;           // the size of this structure, in bytes (not including the extra size of the dwParams array)
+	BYTE  btDeviceCategory; // RP_PDCMD_* value
+	BYTE  btDeviceNumber;   // device number
+	DWORD dwCommand;        // RP_DEVCMD_* value
+	DWORD dwParamCount;     // count of the dwParams array
+	DWORD dwParams[1];
+} RPPRIVATEDEVICECOMMAND;
+
+
+// RP_IPC_TO_HOST_PRIVATE_PRINTERATTR
+
+typedef struct RPPrinterAttribute
+{
+	DWORD cbSize;           // the size of this structure, in bytes
+	WCHAR szPort[100];      // printer port
+    int   nUnit;            // printer unit, or -1
+	WCHAR szAttribute[100]; // attribute name
+	WCHAR szValue[100];     // attribute value
+} RPPRINTERATTRIBUTE;
+
+
+// RP_IPC_TO_HOST_STATUS
+
+#define RP_STATUS_PARTITION_TABLE_WRITE_ERROR	1
+
+
+
 // Legacy Compatibility
 #ifndef RP_NO_LEGACY
+// Changed in 10.4
+#define RP_IPC_TO_HOST_PRIVATE_TYPECLIPDONE RP_IPC_TO_HOST_PRIVATE_TYPETEXTDONE
+#define PRIVATETYPECLIP_NOTIMPL		PRIVATETYPETEXT_NOTIMPL
+#define PRIVATETYPECLIP_FAILED		PRIVATETYPETEXT_FAILED
+#define PRIVATETYPECLIP_SUCCEEDED	PRIVATETYPETEXT_SUCCEEDED
+#define PRIVATETYPECLIP_INPROGRESS	PRIVATETYPETEXT_INPROGRESS
 // Changed in 7.0
 #define RP_MOUSECAPTURE_MAGICMOUSE RP_MOUSECAPTURE_INTEGRATED
 // Changed in 3.0

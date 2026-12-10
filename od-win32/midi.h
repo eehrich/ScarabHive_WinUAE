@@ -31,18 +31,6 @@
 #define MIDI_STOP       0xFC
 #define MIDI_SENSE      0xFE
 
-typedef struct mos
-{
-    BYTE status;
-    BYTE byte1;
-    BYTE byte2;
-    int length;
-    int posn;
-    int sysex;
-    int timecode;
-    int unknown;
-} MidiOutStatus;
-
 typedef enum
 {
     midi_input,
@@ -51,11 +39,15 @@ typedef enum
 
 extern BOOL midi_ready;
 
-extern int Midi_Parse (midi_direction_e direction, BYTE *c);
-extern int Midi_Open (void);
-extern void Midi_Close (void);
+extern int Midi_Parse(midi_direction_e direction, BYTE *c);
+extern int Midi_Open(void);
+extern void Midi_Close(void);
+extern void Midi_Reopen(void);
 extern LONG getmidibyte(void);
 extern int ismidibyte(void);
+
+int getmidioutdeviceid(int index);
+int getmidiindeviceid(int index);
 
 #endif
 

@@ -4,8 +4,6 @@
 
 #include <windows.h>
 
-#include <stdio.h>
-
 #include "sysconfig.h"
 #include "sysdeps.h"
 #include "options.h"
@@ -21,6 +19,7 @@
 #include "fsdb.h"
 #include "zfile.h"
 #include "gfxboard.h"
+#include "od-generic/screenshot_common.h"
 
 #include "png.h"
 
@@ -31,29 +30,10 @@ int screenshot_clipmode = 0;
 int screenshot_multi = 0;
 
 extern bool need_genlock_data;
-extern uae_u8 **row_map_genlock;
 
 static bool usealpha(void)
 {
-	return need_genlock_data != 0 && row_map_genlock && currprefs.genlock_image && currprefs.genlock_alpha;
-}
-
-static void namesplit (TCHAR *s)
-{
-	int l;
-
-	l = uaetcslen(s) - 1;
-	while (l >= 0) {
-		if (s[l] == '.')
-			s[l] = 0;
-		if (s[l] == '\\' || s[l] == '/' || s[l] == ':' || s[l] == '?') {
-			l++;
-			break;
-		}
-		l--;
-	}
-	if (l > 0)
-		memmove (s, s + l, (uaetcslen(s + l) + 1) * sizeof (TCHAR));
+	return need_genlock_data != 0 && get_row_genlock(0, 0) && currprefs.genlock_image && currprefs.genlock_alpha;
 }
 
 static int toclipboard (BITMAPINFO *bi, void *bmp)
@@ -120,6 +100,7 @@ static int screenshot_prepare(int monid, int imagemode, struct vidbuffer *vb, bo
 	int bits;
 	int depth = usealpha() ? 32 : 24;
 	bool renderTarget = true;
+	bool locked = false;
 
 	lockrtg();
 
@@ -146,7 +127,7 @@ static int screenshot_prepare(int monid, int imagemode, struct vidbuffer *vb, bo
 		int rgb_bs2, rgb_gs2, rgb_rs2, rgb_as2;
 		uae_u8 pal[256 * 3];
 		int screenshot_width = 0, screenshot_height = 0;
-		int screenshot_xoffset = -1, screenshot_yoffset = -1;
+		int dx = 0, dy = 0;
 
 		if (gfxboard_isgfxboardscreen(monid)) {
 			src = mem = gfxboard_getrtgbuffer(monid, &width, &height, &spitch, &bits, pal);
@@ -174,7 +155,7 @@ static int screenshot_prepare(int monid, int imagemode, struct vidbuffer *vb, bo
 			rgb_rs2 = rgb_rs;
 			rgb_as2 = rgb_as;
 		} else {
-			src = mem = getfilterbuffer(monid, &width, &height, &spitch, &bits);
+			src = mem = getfilterbuffer(monid, &width, &height, &spitch, &bits, &locked, &dx, &dy);
 			needfree = true;
 			rgb_bb2 = rgb_bb;
 			rgb_gb2 = rgb_gb;
@@ -195,81 +176,18 @@ static int screenshot_prepare(int monid, int imagemode, struct vidbuffer *vb, bo
 				if (WIN32GFX_IsPicassoScreen(mon))
 					gfxboard_freertgbuffer(0, mem);
 				else
-					freefilterbuffer(0, mem);
+					freefilterbuffer(0, mem, locked);
 			}
 			goto donormal;
 		}
 
-		int screenshot_xmult = 1;
-		int screenshot_ymult = 1;
-
-		screenshot_width = width;
-		screenshot_height = height;
-		if (!standard) {
-			screenshot_xmult = currprefs.screenshot_xmult + 1;
-			screenshot_ymult = currprefs.screenshot_ymult + 1;
-			if (currprefs.screenshot_width > 0)
-				screenshot_width = currprefs.screenshot_width;
-			if (currprefs.screenshot_height > 0)
-				screenshot_height = currprefs.screenshot_height;
-			screenshot_xoffset = currprefs.screenshot_xoffset;
-			screenshot_yoffset = currprefs.screenshot_yoffset;
-		}
-
-		if (!WIN32GFX_IsPicassoScreen(mon) && screenshot_clipmode == 1) {
-			int cw, ch, cx, cy, crealh = 0;
-			if (get_custom_limits(&cw, &ch, &cx, &cy, &crealh)) {
-				int maxw = currprefs.screenshot_max_width << currprefs.gfx_resolution;
-				int maxh = currprefs.screenshot_max_height << currprefs.gfx_vresolution;
-				int minw = currprefs.screenshot_min_width << currprefs.gfx_resolution;
-				int minh = currprefs.screenshot_min_height << currprefs.gfx_vresolution;
-				if (minw > AMIGA_WIDTH_MAX << currprefs.gfx_resolution)
-					minw = AMIGA_WIDTH_MAX << currprefs.gfx_resolution;
-				if (minh > AMIGA_HEIGHT_MAX << currprefs.gfx_resolution)
-					minh = AMIGA_HEIGHT_MAX << currprefs.gfx_resolution;
-				if (maxw < minw)
-					maxw = minw;
-				if (maxh < minh)
-					maxh = minh;
-				screenshot_width = cw;
-				screenshot_height = ch;
-				screenshot_xoffset = cx;
-				screenshot_yoffset = cy;
-				if (screenshot_width < minw && minw > 0) {
-					screenshot_xoffset -= (minw - screenshot_width) / 2;
-					screenshot_width = minw;
-				}
-				if (screenshot_height < minh && minh > 0) {
-					screenshot_yoffset -= (minh - screenshot_height) / 2;
-					screenshot_height = minh;
-				}
-				if (screenshot_width > maxw && maxw > 0) {
-					screenshot_xoffset += (screenshot_width - maxw) / 2;
-					screenshot_width = maxw;
-				}
-				if (screenshot_height > maxh && maxh > 0) {
-					screenshot_yoffset += (screenshot_height - maxh) / 2;
-					screenshot_height = maxh;
-				}
-			}
-		}
-
-		if (screenshot_xmult < 1)
-			screenshot_xmult = 1;
-		if (screenshot_ymult < 1)
-			screenshot_ymult = 1;
-
-		int maxw_output = standard ? 0 : currprefs.screenshot_output_width;
-		int maxh_output = standard ? 0 : currprefs.screenshot_output_height;
-		while (maxw_output > screenshot_width * screenshot_xmult && screenshot_xmult < 8) {
-			screenshot_xmult++;
-		}
-		while (maxh_output > screenshot_height * screenshot_ymult && screenshot_ymult < 8) {
-			screenshot_ymult++;
-		}
-
-		int xoffset = screenshot_xoffset < 0 ? (screenshot_width - width) / 2 : -screenshot_xoffset;
-		int yoffset = screenshot_yoffset < 0 ? (screenshot_height - height) / 2 : -screenshot_yoffset;
+		struct screenshot_crop sc;
+		screenshot_get_crop(&sc, width, height, dx, dy, standard, !WIN32GFX_IsPicassoScreen(mon) && screenshot_clipmode == 1);
+		int screenshot_xmult = sc.xmult;
+		int screenshot_ymult = sc.ymult;
+		int xoffset = sc.xoffset, yoffset = sc.yoffset;
+		screenshot_width = sc.width;
+		screenshot_height = sc.height;
 
 		ZeroMemory (bi, sizeof(bi));
 		bi->bmiHeader.biClrUsed = bits <= 8 ? (1 << bits) : 0;
@@ -296,7 +214,7 @@ static int screenshot_prepare(int monid, int imagemode, struct vidbuffer *vb, bo
 				if (WIN32GFX_IsPicassoScreen(mon))
 					gfxboard_freertgbuffer(monid, mem);
 				else
-					freefilterbuffer(monid, mem);
+					freefilterbuffer(monid, mem, locked);
 			}
 			goto oops;
 		}
@@ -307,13 +225,15 @@ static int screenshot_prepare(int monid, int imagemode, struct vidbuffer *vb, bo
 		dst = (uae_u8*)lpvBits;
 		dst += dpitch * screenshot_height;
 		if (yoffset > 0) {
-			if (yoffset >= screenshot_height - height)
-				yoffset = screenshot_height - height;
+			if (yoffset >= screenshot_height - height && screenshot_height > height) {
+				screenshot_height -= yoffset - (screenshot_height - height);
+			}
 			dst -= dpitch * yoffset;
 		} else if (yoffset < 0) {
 			yoffset = -yoffset;
-			if (yoffset >= height - screenshot_height)
-				yoffset = height - screenshot_height;
+			if (yoffset >= height - screenshot_height && height > screenshot_height) {
+				screenshot_height -= yoffset - (height - screenshot_height);
+			}
 			src += spitch * yoffset;
 		}
 
@@ -321,8 +241,17 @@ static int screenshot_prepare(int monid, int imagemode, struct vidbuffer *vb, bo
 		if (xoffset < 0) {
 			xoffset2 = -xoffset;
 			xoffset = 0;
+			if (xoffset2 >= screenshot_width - width && screenshot_width > width) {
+				screenshot_width -= xoffset2 - (screenshot_width - width);
+				xoffset2 = 0;
+			}
+		} else {
+			if (xoffset >= width - screenshot_width && width > screenshot_width) {
+				screenshot_width -= xoffset - (width - screenshot_width);
+			}
 		}
-		int dbpx = bits / 8;
+
+		int dbpx = depth / 8;
 		int sbpx = bits / 8;
 		if (sbpx == 3)
 			sbpx = 4;
@@ -415,7 +344,7 @@ static int screenshot_prepare(int monid, int imagemode, struct vidbuffer *vb, bo
 			if (gfxboard_isgfxboardscreen(monid))
 				gfxboard_freertgbuffer(monid, mem);
 			else
-				freefilterbuffer(monid, mem);
+				freefilterbuffer(monid, mem, locked);
 		}
 
 	} else {
@@ -428,10 +357,11 @@ donormal:
 			width = state->Width;
 			height = state->Height;
 		}
+#ifdef WITH_DIRECT3D11
 		if (D3D_isenabled(0) == 2) {
-			int w, h, pitch, bits = 32;
+			int w, h, bits, pitch;
 			void *data;
-			bool got = D3D11_capture(monid, &data, &w, &h, &pitch, renderTarget);
+			bool got = D3D11_capture(monid, &data, &w, &h, &bits, &pitch, renderTarget);
 
 			int dpitch = (((width * depth + 31) & ~31) / 8);
 			lpvBits = xmalloc(uae_u8, dpitch * height);
@@ -449,7 +379,7 @@ donormal:
 			bi->bmiHeader.biClrUsed = 0;
 			bi->bmiHeader.biClrImportant = 0;
 
-			if (got && lpvBits) {
+			if (got && lpvBits && bits <= 32) {
 				for (int y = 0; y < h && y < height; y++) {
 					uae_u8 *d = (uae_u8*)lpvBits + (height - y - 1) * dpitch;
 					uae_u32 *s = (uae_u32*)((uae_u8*)data + y * pitch);
@@ -468,10 +398,12 @@ donormal:
 				}
 			}
 			if (got)
-				D3D11_capture(monid, NULL, NULL, NULL, NULL, renderTarget);
+				D3D11_capture(monid, NULL, NULL, NULL, NULL, NULL, renderTarget);
 			d3dcaptured = true;
-
-		} else if (D3D_isenabled(0) == 1) {
+		}
+#endif
+#ifdef WITH_DIRECT3D9
+		if (D3D_isenabled(0) == 1) {
 			int w, h, bits;
 			HRESULT hr;
 			D3DLOCKED_RECT l;
@@ -496,41 +428,19 @@ donormal:
 					bi->bmiHeader.biClrImportant = 0;
 
 					if (lpvBits) {
-						if (bits == 32) {
-							for (int y = 0; y < h && y < height; y++) {
-								uae_u8 *d = (uae_u8*)lpvBits + (height - y - 1) * dpitch;
-								uae_u32 *s = (uae_u32*)((uae_u8*)l.pBits + y * l.Pitch);
-								for (int x = 0; x < w && x < width; x++) {
-									uae_u32 v = *s++;
-									d[0] = v >> 0;
-									d[1] = v >> 8;
-									d[2] = v >> 16;
-									if (depth == 32) {
-										d[3] = v >> 24;
-										d += 4;
-									} else {
-										d += 3;
-									}
-								}
-							}
-						} else if (bits == 16 || bits == 15) {
-							for (int y = 0; y < h && y < height; y++) {
-								uae_u8 *d = (uae_u8*)lpvBits + (height - y - 1) * dpitch;
-								uae_u16 *s = (uae_u16*)((uae_u8*)l.pBits + y * l.Pitch);
-								for (int x = 0; x < w && x < width; x++) {
-									uae_u16 v = s[x];
-									uae_u16 v2 = v;
-									if (bits == 16) {
-										v2 = v & 31;
-										v2 |= ((v & (31 << 5)) << 1) | (((v >> 5) & 1) << 5);
-										v2 |= (v & (31 << 10)) << 1;
-									} else {
-										v2 = v & 31;
-										v2 |= (v >> 1) & (31 << 5);
-										v2 |= (v >> 1) & (31 << 10);
-									}
-									((uae_u16*)d)[0] = v2;
-									d += 2;
+						for (int y = 0; y < h && y < height; y++) {
+							uae_u8 *d = (uae_u8*)lpvBits + (height - y - 1) * dpitch;
+							uae_u32 *s = (uae_u32*)((uae_u8*)l.pBits + y * l.Pitch);
+							for (int x = 0; x < w && x < width; x++) {
+								uae_u32 v = *s++;
+								d[0] = v >> 0;
+								d[1] = v >> 8;
+								d[2] = v >> 16;
+								if (depth == 32) {
+									d[3] = v >> 24;
+									d += 4;
+								} else {
+									d += 3;
 								}
 							}
 						}
@@ -539,8 +449,8 @@ donormal:
 					d3dcaptured = true;
 				}
 			}
-
 		}
+#endif
 		if (!d3dcaptured) {
 			surface_dc = gethdc(monid);
 			surface_dc_monid = monid;
@@ -630,166 +540,51 @@ void Screenshot_RGBinfo (int rb, int gb, int bb, int ab, int rs, int gs, int bs,
 	rgb_as = as;
 }
 
-extern bool get_custom_color_reg(int colreg, uae_u8 *r, uae_u8 *g, uae_u8 *b);
-
 static uae_u32 uniquecolors[256] = { 0 };
 static int uniquecolorcount, uniquecolordepth;
 static uae_u8 *palettebm;
 
+static uae_u32 windows_palette_pixel(void *context, int x, int y)
+{
+	int width = bi->bmiHeader.biWidth;
+	const uae_u8 *pixel = (const uae_u8 *)context +
+		(size_t)y * ((((width * 24) + 31) & ~31) / 8) + x * 3;
+	return (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
+}
+
 static void count_colors(bool alpha)
 {
-	int h = bi->bmiHeader.biHeight;
-	int w = bi->bmiHeader.biWidth;
-	int d = bi->bmiHeader.biBitCount;
-	uae_u32 customcolors[256] = { 0 };
-	bool uniquecolorsa[256] = { 0 };
-	bool palettea[256] = { 0 };
-	uae_u32 palette[256] = { 0 };
-	uae_u8 indextab[256] = { 0 };
-	int palettecount = 0;
-
 	uniquecolorcount = 0;
 	if (!screenshot_paletteindexed || alpha) {
 		uniquecolorcount = -1;
 		return;
 	}
-	if (d <= 8) {
+	if (bi->bmiHeader.biBitCount <= 8)
 		return;
-	}
-	palettebm = xcalloc(uae_u8, w * h);
-	if (!palettebm) {
-		return;
-	}
-	for (int i = 0; i < h; i++) {
-		uae_u8 *p = (uae_u8*)lpvBits + i * ((((w * 24) + 31) & ~31) / 8);
-		for (int j = 0; j < w; j++) {
-			uae_u32 co = (p[0] << 16) | (p[1] << 8) | (p[2] << 0);
-			p += 3;
-			int c = 0;
-			if (palettecount >= 1 && co == palette[palettecount - 1]) {
-				c = palettecount - 1;
-			} else {
-				for (c = 0; c < palettecount; c++) {
-					if (palette[c] == co) {
-						break;
-					}
-				}
-			}
-			if (c >= palettecount) {
-				if (palettecount >= 256) {
-					// run out of palette slots
-					write_log("Run out of palette slots when counting colors.");
-					uniquecolorcount = -1;
-					xfree(palettebm);
-					palettebm = NULL;
-					return;
-				}
-				palettea[palettecount] = true;
-				c = palettecount++;
-				palette[c] = co;
-			}
-		}
-	}
-	write_log("Screenshot color count: %d\n", palettecount);
-
-	// get custom colors
-	int customcolorcnt = 0;
+	uae_u32 preferred[256];
+	int preferred_count = 0;
 	for (int i = 0; i < 256; i++) {
-		uniquecolors[i] = 0;
-		uniquecolorsa[i] = false;
 		uae_u8 r, g, b;
-		if (get_custom_color_reg(i, &r, &g, &b)) {
-			uniquecolors[i] = (b << 16) | (g << 8) | r;
-			customcolorcnt = i + 1;
-		}
+		if (!get_custom_color_reg(i, &r, &g, &b))
+			break;
+		preferred[preferred_count++] = (b << 16) | (g << 8) | r;
 	}
-	// find matching colors from bitmap and allocate colors
-	int match = 0;
-	for (int i = 0; i < palettecount; i++) {
-		if (palettea[i]) {
-			uae_u32 cc = palette[i];
-			for (int j = 0; j < customcolorcnt; j++) {
-				uae_u32 cc2 = uniquecolors[j];
-				if (!uniquecolorsa[i] && cc == cc2) {
-					uniquecolorsa[i] = true;
-					if (i >= uniquecolorcount) {
-						uniquecolorcount = i + 1;
-					}
-					palettea[i] = false;
-					match++;
-					break;
-				}
-			}
-		}
+	screenshot_palette indexed;
+	if (!screenshot_build_palette(&indexed, bi->bmiHeader.biWidth,
+		bi->bmiHeader.biHeight, windows_palette_pixel, lpvBits,
+		preferred, preferred_count, screenshotmode == 2 ? 0 : 32)) {
+		uniquecolorcount = -1;
+		return;
 	}
-	write_log("Screenshot custom register color matches: %d\n", match);
-	// add remaining colors not yet matched
-	match = 0;
-	// use all unused colors if IFF mode to keep total colors as small as possible
-	// if not iff: try to preserve first 32 colors.
-	int safecolors = screenshotmode == 2 ? 0 : 32;
-	if (uniquecolorcount < safecolors) {
-		uniquecolorcount = safecolors;
+	palettebm = xmalloc(uae_u8, indexed.indices.size());
+	if (!palettebm) {
+		uniquecolorcount = -1;
+		return;
 	}
-	for (int i = 0; i < 256; i++) {
-		if (palettea[i]) {
-			int j = 0;
-			for (j = safecolors; j < 256 + safecolors; j++) {
-				int jj = j & 255;
-				if (!uniquecolorsa[jj]) {
-					uniquecolors[jj] = palette[i];
-					uniquecolorsa[jj] = true;
-					palettea[i] = false;
-					if (jj > uniquecolorcount) {
-						uniquecolorcount = jj + 1;
-					}
-					match++;
-					break;
-				}
-			}
-			if (j >= 256 + safecolors) {
-				// run out of palette slots
-				write_log("Run out of palette slots when adding remaining colors.");
-				uniquecolorcount = -1;
-				xfree(palettebm);
-				palettebm = NULL;
-				return;
-			}
-		}
-	}
-	write_log("Screenshot non-custom register matched colors: %d\n", match);
-	// create image
-	int prevc = -1;
-	for (int i = 0; i < h; i++) {
-		uae_u8 *p = (uae_u8 *)lpvBits + i * ((((w * 24) + 31) & ~31) / 8);
-		uae_u8 *dp = palettebm + w * i;
-		for (int j = 0; j < w; j++) {
-			uae_u32 co = (p[0] << 16) | (p[1] << 8) | (p[2] << 0);
-			p += 3;
-			int c = 0;
-			if (prevc >= 0 && co == uniquecolors[prevc]) {
-				c = prevc;
-			} else {
-				for (c = 0; c < uniquecolorcount; c++) {
-					if (uniquecolors[c] == co) {
-						prevc = c;
-						break;
-					}
-				}
-				if (c >= uniquecolorcount) {
-					c++;
-				}
-			}
-			*dp++ = (uae_u8)c;
-		}
-	}
-	// select depth
-	uniquecolordepth = 1;
-	for (int i = 0; i < 8; i++) {
-		if (uniquecolorcount > (1 << i)) {
-			uniquecolordepth = i + 1;
-		}
-	}
+	memcpy(palettebm, indexed.indices.data(), indexed.indices.size());
+	memcpy(uniquecolors, indexed.colors, sizeof uniquecolors);
+	uniquecolorcount = indexed.count;
+	uniquecolordepth = indexed.depth;
 }
 
 #if PNG_SCREENSHOTS > 0
@@ -1108,15 +903,6 @@ static void screenshot_prepare_multi(void)
 static int filenumber = 0;
 static int dirnumber = 1;
 
-static void getscreenshotfilename(TCHAR *name)
-{
-	if (currprefs.floppyslots[0].dfxtype >= 0 && currprefs.floppyslots[0].df[0]) {
-		_tcscpy(name, currprefs.floppyslots[0].df);
-	} else if (currprefs.cdslots[0].inuse) {
-		_tcscpy(name, currprefs.cdslots[0].name);
-	}
-}
-
 /*
 Captures the Amiga display (GDI, D3D) surface and saves it to file as a 24bit bitmap.
 */
@@ -1125,8 +911,6 @@ int screenshotf(int monid, const TCHAR *spath, int mode, int doprepare, int imag
 	static int recursive;
 	FILE *fp = NULL;
 	int failed = 0;
-	int screenshot_max = 1000; // limit 999 iterations / screenshots
-	const TCHAR *format = _T("%s%s%s%03d.%s");
 	bool alpha = usealpha();
 
 	HBITMAP offscreen_bitmap = NULL; // bitmap that is converted to a DIB
@@ -1151,7 +935,6 @@ int screenshotf(int monid, const TCHAR *spath, int mode, int doprepare, int imag
 		TCHAR filename[MAX_DPATH];
 		TCHAR path[MAX_DPATH];
 		TCHAR name[MAX_DPATH];
-		TCHAR underline[] = _T("_");
 
 		if (spath) {
 			fp = _tfopen (spath, _T("wb"));
@@ -1186,8 +969,6 @@ int screenshotf(int monid, const TCHAR *spath, int mode, int doprepare, int imag
 					break;
 				dirnumber++;
 			}
-			format = _T("%s%s%s%05d.%s");
-			screenshot_max = 100000;
 			screenshot_multi_start = 0;
 			if (dirnumber == 1000) {
 				failed = 1;
@@ -1196,15 +977,10 @@ int screenshotf(int monid, const TCHAR *spath, int mode, int doprepare, int imag
 			CreateDirectory(path, NULL);
 		}
 
-		name[0] = 0;
-		getscreenshotfilename(name);
-		if (!name[0])
-			underline[0] = 0;
-		namesplit (name);
+		screenshot_get_name(name);
 
-		while(++filenumber < screenshot_max)
+		while (screenshot_get_filename(filename, sizeof(filename) / sizeof(TCHAR), path, name, ++filenumber, screenshot_multi != 0, screenshotmode == 2 ? _T("iff") : (screenshotmode ? _T("png") : _T("bmp"))))
 		{
-			_stprintf (filename, format, path, name, underline, filenumber, screenshotmode == 2 ? _T("iff") : (screenshotmode ? _T("png") : _T("bmp")));
 			if ((fp = _tfopen (filename, _T("rb"))) == NULL) // does file not exist?
 			{
 				int nok = 0;
@@ -1247,8 +1023,10 @@ oops:
 
 	recursive--;
 
-	if (failed)
+	if (failed) {
 		screenshot_multi = 0;
+		video_recording_active &= ~2;
+	}
 
 	return failed == 0;
 }
@@ -1263,13 +1041,16 @@ void screenshot(int monid, int mode, int doprepare)
 
 	if (mode == 2) {
 		screenshot_multi = 10;
+		video_recording_active |= 2;
 		screenshot_prepare_multi();
 	} else if (mode == 3) {
 		screenshot_multi = -1;
 		screenshot_prepare_multi();
+		video_recording_active &= ~2;
 	} else if (mode == 4) {
 		screenshot_multi = 0;
 		filenumber = 0;
+		video_recording_active &= ~2;
 	} else {
 		screenshotf(monid, NULL, mode, doprepare, -1, NULL);
 	}
@@ -1278,6 +1059,25 @@ void screenshot(int monid, int mode, int doprepare)
 void screenshot_reset(void)
 {
 	screenshot_free();
+}
+
+bool screenshot_save(int monid, const TCHAR *path)
+{
+	int original = screenshot_originalsize, clip = screenshot_clipmode;
+	bool prepared = screenshot_prepare(monid, -1, nullptr, true) != 0;
+	screenshot_originalsize = original;
+	screenshot_clipmode = clip;
+	bool ok = false;
+	if (prepared) {
+		FILE* file = _tfopen(path, _T("wb"));
+		if (file) {
+			ok = savepng(file, usealpha()) == 0;
+			if (fclose(file)) ok = false;
+			if (!ok) _tunlink(path);
+		}
+	}
+	screenshot_free();
+	return ok;
 }
 
 uae_u8 *save_screenshot(int monid, size_t *len)

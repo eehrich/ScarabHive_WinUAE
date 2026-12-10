@@ -12,10 +12,12 @@
 
 #define DRIVESOUND
 #define GFXFILTER
-#if defined(_M_ARM64) || defined(_M_ARM64EC)
+
+#if defined(_M_ARM64)
 #define __arm__
 #define MSVC_LONG_DOUBLE
 #else
+#define SUPPORT_LONG_DOUBLE
 #define X86_MSVC_ASSEMBLY
 //#define OPTIMIZED_FLAGS
 #define MSVC_LONG_DOUBLE
@@ -23,18 +25,19 @@
 #define __i386__
 #endif
 #endif
+
 #define WINDOWS
-#define ZLIB_WINAPI
+#define ZEXPORT _cdecl
 #define PACKAGE_STRING "WinUAE"
 
 #ifndef UAE_MINI
 
-#if !defined(_M_ARM64) && !defined(_M_ARM64EC)
 #define JIT /* JIT compiler support */
 #define USE_JIT_FPU
-#endif
 
 #define DEBUGGER
+// BARTO: Bartman's barto_gdbserver serves debugging_features=gdbserver and its port;
+// the official GDB server (gdb_server.cpp) stays out so the two never compete for both
 //#define GDBSERVER
 #define FILESYS /* filesys emulation */
 #define UAE_FILESYS_THREADS
@@ -48,13 +51,13 @@
 #define WINDDK /* Windows DDK available, keyboard leds and harddrive support */
 #define CATWEASEL /* Catweasel MK2/3 support */
 #define AHI /* AHI sound emulation */
+//#define AHI_v2 // AHI v2 was never completed on the Amiga-side
 #define ENFORCER /* UAE Enforcer */
 #define ECS_DENISE /* ECS DENISE new features */
 #define AGA /* AGA chipset emulation (ECS_DENISE must be enabled) */
 #define CD32 /* CD32 emulation */
 #define CDTV /* CDTV emulation */
 #define D3D /* D3D display filter support */
-//#define OPENGL /* OpenGL display filter support */
 #define PARALLEL_PORT /* parallel port emulation */
 #define PARALLEL_DIRECT /* direct parallel port emulation */
 #define SERIAL_PORT /* serial port emulation */
@@ -115,8 +118,17 @@
 #define WITH_PCI
 #define WITH_X86
 #define WITH_THREADED_CPU
+#define WITH_SOFTFLOAT
 #define FLOPPYBRIDGE
-
+#define WITH_MIDIEMU
+#define WITH_DSP
+#define WITH_DRACO
+#define WITH_MIDI
+#define WITH_PORTAUDIO
+#define WITH_OPENAL
+#define WITH_LIBMPEG2
+#define WITH_DIRECT3D11
+#define WITH_DIRECT3D9
 
 #else
 
@@ -134,12 +146,35 @@
 #define CPUEMU_13
 #define CPUEMU_11
 
+#endif
+
+#ifdef ARM64
+
+#undef SERIAL_ENET
+#undef WITH_OPENAL
+#undef WITH_LUA
+#undef WITH_DIRECT3D9
 
 #endif
 
 #define WITH_SCSI_IOCTL
 #define WITH_SCSI_SPTI
 
+// Sound boards support
+#define WITH_SNDBOARD
+
+// CPU accelerator board support
+#define WITH_CPUBOARD
+
+// Special Monitors support
+#define WITH_SPECIALMONITORS
+
+#define VIDEOGRAB 1
+
+// Beam racing support
+#define WITH_BEAMRACER
+
+#define WITH_ARCHIVES
 #define A_ZIP
 #define A_RAR
 #define A_7Z
@@ -151,8 +186,6 @@
 #ifndef PATH_MAX
 #define PATH_MAX MAX_DPATH
 #endif
-
-#define UAE_RAND_MAX RAND_MAX
 
 #ifndef GFXFILTER
 #undef OPENGL
@@ -201,9 +234,6 @@ typedef long uae_atomic;
 /* Define if your struct stat has st_blocks.  */
 /* #undef HAVE_ST_BLOCKS */
 
-/* Define if utime(file, NULL) sets file's timestamp to the present.  */
-#define HAVE_UTIME_NULL 1
-
 /* Define as __inline if that's what the C compiler calls it.  */
 /* #undef inline */
 #define __inline__ __inline
@@ -219,14 +249,8 @@ typedef long uae_atomic;
 /* Define to `int' if <sys/types.h> doesn't define.  */
 /* #undef pid_t */
 
-/* Define if you need to in order for stat and other things to work.  */
-/* #undef _POSIX_SOURCE */
-
 /* Define as the return type of signal handlers (int or void).  */
 #define RETSIGTYPE void
-
-/* Define if you have the ANSI C header files.  */
-#define STDC_HEADERS 1
 
 /* Define if you can safely include both <sys/time.h> and <time.h>.  */
 #ifdef __GNUC__
@@ -239,9 +263,6 @@ typedef long uae_atomic;
 
 /* Define if your <sys/time.h> declares struct tm.  */
 /* #undef TM_IN_SYS_TIME */
-
-/* Define if the X Window System is missing or not being used.  */
-#define X_DISPLAY_MISSING 1
 
 /* Define if you have the Andrew File System.  */
 /* #undef AFS */
@@ -342,7 +363,13 @@ typedef long uae_atomic;
 #define isnan _isnan
 
 #ifndef LT_MODULE_EXT
+#ifdef _WIN32
 #define LT_MODULE_EXT _T(".dll")
+#elif __MACH__
+#define LT_MODULE_EXT _T(".dylib")
+#else
+#define LT_MODULE_EXT _T(".so")
+#endif
 #endif
 
 /* Define if you have the bcopy function.  */
@@ -398,17 +425,11 @@ typedef long uae_atomic;
 /* Define if you have the mkfifo function.  */
 /* #undef HAVE_MKFIFO */
 
-/* Define if you have the readdir_r function.  */
-/* #undef HAVE_READDIR_R */
-
 /* Define if you have the rmdir function.  */
 #define HAVE_RMDIR 1
 
 /* Define if you have the select function.  */
 /* #undef HAVE_SELECT */
-
-/* Define if you have the sigaction function.  */
-/* #undef HAVE_SIGACTION */
 
 /* Define if you have the strchr function.  */
 /* #undef HAVE_STRCHR */
@@ -437,20 +458,6 @@ typedef long uae_atomic;
 /* Define if you have the vsprintf function.  */
 #define HAVE_VSPRINTF 1
 
-/* Define if you have the <curses.h> header file.  */
-/* #undef HAVE_CURSES_H */
-
-/* Define if you have the <cybergraphx/cybergraphics.h> header file.  */
-/* #undef HAVE_CYBERGRAPHX_CYBERGRAPHICS_H */
-
-/* Define if you have the <ddraw.h> header file.  */
-#ifndef _WIN32_WCE
-#define HAVE_DDRAW_H 1
-#endif
-
-/* Define if you have the <devices/ahi.h> header file.  */
-/* #undef HAVE_DEVICES_AHI_H */
-
 /* Define if you have the <dirent.h> header file.  */
 /* #define HAVE_DIRENT_H 1 */
 
@@ -458,12 +465,6 @@ typedef long uae_atomic;
 #ifndef _WIN32_WCE
 #define HAVE_FCNTL_H 1
 #endif
-
-/* Define if you have the <features.h> header file.  */
-/* #undef HAVE_FEATURES_H */
-
-/* Define if you have the <getopt.h> header file.  */
-/* #undef HAVE_GETOPT_H */
 
 /* Define if you have the <ggi/libggi.h> header file.  */
 /* #undef HAVE_GGI_LIBGGI_H */
@@ -515,12 +516,6 @@ typedef long uae_atomic;
 /* Define if you have the <sys/fs/s5param.h> header file.  */
 /* #undef HAVE_SYS_FS_S5PARAM_H */
 
-/* Define if you have the <sys/fs_types.h> header file.  */
-/* #undef HAVE_SYS_FS_TYPES_H */
-
-/* Define if you have the <sys/fstyp.h> header file.  */
-/* #undef HAVE_SYS_FSTYP_H */
-
 /* Define if you have the <sys/ioctl.h> header file.  */
 /* #undef HAVE_SYS_IOCTL_H */
 
@@ -535,12 +530,6 @@ typedef long uae_atomic;
 
 /* Define if you have the <sys/param.h> header file.  */
 /* #undef HAVE_SYS_PARAM_H */
-
-/* Define if you have the <sys/shm.h> header file.  */
-/* #undef HAVE_SYS_SHM_H */
-
-/* Define if you have the <sys/soundcard.h> header file.  */
-/* #undef HAVE_SYS_SOUNDCARD_H */
 
 /* Define if you have the <sys/stat.h> header file.  */
 #ifndef _WIN32_WCE

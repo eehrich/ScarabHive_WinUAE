@@ -25,6 +25,8 @@
 #include "ide.h"
 #include "ini.h"
 
+#include <atomic>
+
 /* STATUS bits */
 #define IDE_STATUS_ERR 0x01		// 0
 #define IDE_STATUS_IDX 0x02		// 1
@@ -355,18 +357,29 @@ bool ide_isdrive (struct ide_hdf *ide)
 	return ide && (ide->hdhfd.size != 0 || ide->atapi);
 }
 
-static void ide_interrupt (struct ide_hdf *ide)
+/* Read/write and ATAPI commands complete on the "ide" thread, which fills
+ * secbuf, the registers and intdrq and then arms irq_delay. The CPU thread
+ * polls irq_delay in ide_interrupt_hsync() and only then builds the status
+ * from that state. The release/acquire fences make the thread's writes
+ * visible first: on weakly ordered hosts (ARM64) the CPU thread could
+ * otherwise see the armed delay but a stale intdrq, raise the interrupt
+ * without DRQ, and leave scsi.device polling for DRQ forever. */
+static void ide_arm_interrupt (struct ide_hdf *ide, int delay)
 {
 	ide->regs.ide_status |= IDE_STATUS_BSY;
 	ide->regs.ide_status &= ~IDE_STATUS_DRQ;
-	ide->irq_delay = 2;
+	std::atomic_thread_fence(std::memory_order_release);
+	*(volatile int*)&ide->irq_delay = delay;
+}
+
+static void ide_interrupt (struct ide_hdf *ide)
+{
+	ide_arm_interrupt (ide, 2);
 }
 
 static void ide_fast_interrupt (struct ide_hdf *ide)
 {
-	ide->regs.ide_status |= IDE_STATUS_BSY;
-	ide->regs.ide_status &= ~IDE_STATUS_DRQ;
-	ide->irq_delay = 1;
+	ide_arm_interrupt (ide, 1);
 }
 
 static bool ide_interrupt_do (struct ide_hdf *ide)
@@ -380,7 +393,7 @@ static bool ide_interrupt_do (struct ide_hdf *ide)
 		write_log (_T("IDE INT %02X -> %02X\n"), os, ide->regs.ide_status);
 	ide->intdrq = false;
 	ide->irq_delay = 0;
-	if (ide->regs.ide_devcon & 2)
+	if ((ide->regs.ide_devcon & 2) || ide->irq_inhibit)
 		return false;
 	ide->irq_new = true;
 	ide->irq = 1;
@@ -423,9 +436,11 @@ bool ide_interrupt_hsync(struct ide_hdf *idep)
 	for (int i = 0; idep && i < 2; i++) {
 		struct ide_hdf *ide = i == 0 ? idep : idep->pair;
 		if (ide) {
-			if (ide->irq_delay > 0) {
-				ide->irq_delay--;
-				if (ide->irq_delay == 0) {
+			const int delay = *(volatile int*)&ide->irq_delay;
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (delay > 0) {
+				ide->irq_delay = delay - 1;
+				if (delay == 1) {
 					ide_interrupt_do (ide);
 				}
 			}
@@ -443,6 +458,8 @@ static void ide_fail_err (struct ide_hdf *ide, uae_u8 err)
 		ide->pair->regs.ide_status |= IDE_STATUS_ERR;
 	}
 	ide->regs.ide_status |= IDE_STATUS_ERR;
+	ide->intdrq = false;
+	ide->data_multi = 0;
 	ide_interrupt (ide);
 }
 
@@ -956,9 +973,9 @@ static void do_process_packet_command (struct ide_hdf *ide)
 				ide->intdrq = true;
 			} else {
 				if (IDE_LOG > 1)
-					write_log(_T("IDE%d ATAPI write finished, %d bytes\n"), ide->num, ide->data_size);
-				memcpy (&ide->scsi->buffer, ide->secbuf, ide->data_size);
-				ide->scsi->data_len = ide->data_size;
+					write_log(_T("IDE%d ATAPI write finished, %d bytes\n"), ide->num, ide->packet_data_size);
+				memcpy (ide->scsi->buffer, ide->secbuf, ide->packet_data_size);
+				ide->scsi->data_len = ide->packet_data_size;
 				scsi_emulate_cmd (ide->scsi);
 			}
 		}
@@ -976,6 +993,7 @@ static void do_process_rw_command (struct ide_hdf *ide)
 	unsigned int cyl, head, sec, nsec, nsec_total;
 	uae_u64 lba;
 	bool last = true;
+	uae_u32 error = 0;
 
 	ide->data_offset = 0;
 
@@ -1016,9 +1034,14 @@ static void do_process_rw_command (struct ide_hdf *ide)
 			write_log (_T("IDE%d write, %d/%d bytes, buffer offset %d\n"), ide->num, nsec * ide->blocksize, nsec_total * ide->blocksize, ide->buffer_offset);
 	} else {
 		if (ide->buffer_offset == 0) {
-			hdf_read(&ide->hdhfd.hfd, ide->secbuf, ide->start_lba * ide->blocksize, ide->start_nsec * ide->blocksize);
+			hdf_read(&ide->hdhfd.hfd, ide->secbuf, ide->start_lba * ide->blocksize, ide->start_nsec * ide->blocksize, &error);
 			if (IDE_LOG > 1)
 				write_log(_T("IDE%d initial read, %d bytes\n"), ide->num, nsec_total * ide->blocksize);
+			if (error) {
+				ide_data_ready(ide);
+				ide_fail_err(ide, IDE_ERR_IDNF);
+				return;
+			}
 		}
 		if (IDE_LOG > 1)
 			write_log (_T("IDE%d read, read %d/%d bytes, buffer offset=%d\n"), ide->num, nsec * ide->blocksize, nsec_total * ide->blocksize, ide->buffer_offset);
@@ -1033,7 +1056,12 @@ static void do_process_rw_command (struct ide_hdf *ide)
 		if (IDE_LOG > 1)
 			write_log(_T("IDE%d write finished, %d bytes\n"), ide->num, ide->start_nsec * ide->blocksize);
 		ide->intdrq = false;
-		hdf_write (&ide->hdhfd.hfd, ide->secbuf, ide->start_lba * ide->blocksize, ide->start_nsec * ide->blocksize);
+		hdf_write(&ide->hdhfd.hfd, ide->secbuf, ide->start_lba * ide->blocksize, ide->start_nsec * ide->blocksize, &error);
+		if (error) {
+			ide_data_ready(ide);
+			ide_fail_err(ide, IDE_ERR_IDNF);
+			return;
+		}
 	}
 
 end:

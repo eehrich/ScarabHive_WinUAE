@@ -10,7 +10,6 @@ Copyright(c) 2001 - 2002; §ane
 
 #include <windows.h>
 
-#include <mmsystem.h>
 #include <vfw.h>
 #include <msacm.h>
 #include <ks.h>
@@ -24,8 +23,6 @@ Copyright(c) 2001 - 2002; §ane
 #include "options.h"
 #include "audio.h"
 #include "custom.h"
-#include "memory.h"
-#include "newcpu.h"
 #include "picasso96.h"
 #include "render.h"
 #include "win32.h"
@@ -35,12 +32,16 @@ Copyright(c) 2001 - 2002; §ane
 #include "gfxfilter.h"
 #include "xwin.h"
 #include "avioutput.h"
+#include "od-generic/avsync.h"
 #include "registry.h"
 #include "fsdb.h"
 #include "threaddep/thread.h"
 #include "zfile.h"
 #include "savestate.h"
 #include "gfxboard.h"
+#include "drawing.h"
+
+void WIN32GUI_LoadUIString(DWORD id, TCHAR *string, DWORD dwStringLen);
 
 #define MAX_AVI_SIZE (0x80000000 - 0x1000000)
 
@@ -65,6 +66,7 @@ int avioutput_audio, avioutput_video, avioutput_enabled, avioutput_requested;
 static int videoallocated;
 
 static int aviout_width_out, aviout_height_out;
+static int aviout_width_in, aviout_height_in;
 static int aviout_xoffset_out, aviout_yoffset_out;
 int avioutput_width, avioutput_height, avioutput_bits;
 static int avioutput_bitmode = 24;
@@ -106,11 +108,12 @@ static int FirstAudio;
 static bool audio_validated;
 static DWORD dwAudioInputRemaining;
 static unsigned int StreamSizeAudio; // audio write position
-static float StreamSizeAudioExpected, StreamSizeAudioGot;
+static avi_audio_clock audio_clock;
 static PAVISTREAM AVIAudioStream = NULL; // compressed stream pointer
 static HACMSTREAM has = NULL; // stream handle that can be used to perform conversions
 static ACMSTREAMHEADER ash;
 static ACMFORMATCHOOSE acmopt;
+static TCHAR acmopt_title[MAX_PATH];
 static WAVEFORMATEXTENSIBLE wfxSrc; // source audio format
 static LPWAVEFORMATEX pwfxDst = NULL; // pointer to destination audio format
 static DWORD wfxMaxFmtSize;
@@ -131,11 +134,10 @@ static LPBITMAPINFOHEADER lpbi;
 static PCOMPVARS pcompvars;
 
 extern bool need_genlock_data;
-extern uae_u8 **row_map_genlock;
 
 static bool usealpha(void)
 {
-	return need_genlock_data != 0 && row_map_genlock && currprefs.genlock_image && currprefs.genlock_alpha;
+	return need_genlock_data != 0 && get_row_genlock(0, 0) && currprefs.genlock_image && currprefs.genlock_alpha;
 }
 
 void avi_message (const TCHAR *format,...)
@@ -174,8 +176,9 @@ static void freeavientry (struct avientry *ae)
 static struct avientry *allocavientry_audio (uae_u8 *snd, int size, int expectedsize)
 {
 	struct avientry *ae = xcalloc (struct avientry, 1);
-	ae->lpAudio = xmalloc (uae_u8, size);
-	memcpy (ae->lpAudio, snd, size);
+	ae->lpAudio = xmalloc (uae_u8, size ? size : 1);
+	if (size)
+		memcpy (ae->lpAudio, snd, size);
 	ae->sndsize = size;
 	ae->expectedsize = expectedsize;
 	return ae;
@@ -356,7 +359,8 @@ static int AVIOutput_AllocateAudio (bool immediate)
 	acmopt.fdwStyle = ACMFORMATCHOOSE_STYLEF_INITTOWFXSTRUCT;
 	acmopt.pwfx = pwfxDst;
 	acmopt.cbwfx = wfxMaxFmtSize;
-	acmopt.pszTitle  = _T("Choose Audio Codec");
+	WIN32GUI_LoadUIString(IDS_CHOOSE_AUDIO_CODEC, acmopt_title, sizeof(acmopt_title) / sizeof(TCHAR));
+	acmopt.pszTitle = acmopt_title;
 
 	//acmopt.szFormatTag =; // not valid until the format is chosen
 	//acmopt.szFormat =; // not valid until the format is chosen
@@ -528,6 +532,9 @@ void AVIOutput_ReleaseVideo(void)
 static int AVIOutput_AllocateVideo(void)
 {
 	struct AmigaMonitor *mon = &AMonitors[aviout_monid];
+	bool locked = false;
+	int dx = 0, dy = 0;
+
 	avioutput_width = avioutput_height = avioutput_bits = 0;
 	aviout_width_out = aviout_height_out = 0;
 	aviout_xoffset_out = aviout_yoffset_out = 0;
@@ -538,7 +545,8 @@ static int AVIOutput_AllocateVideo(void)
 	if (avioutput_originalsize || WIN32GFX_IsPicassoScreen(mon)) {
 		int pitch;
 		if (!gfxboard_isgfxboardscreen(0)) {
-			getfilterbuffer(0, &avioutput_width, &avioutput_height, &pitch, &avioutput_bits);
+			uae_u8 *p = getfilterbuffer(0, &avioutput_width, &avioutput_height, &pitch, &avioutput_bits, &locked, &dx, &dy);
+			freefilterbuffer(0, p, locked);
 		} else {
 			gfxboard_freertgbuffer(0, gfxboard_getrtgbuffer(0, &avioutput_width, &avioutput_height, &pitch, &avioutput_bits, NULL));
 		}
@@ -547,7 +555,7 @@ static int AVIOutput_AllocateVideo(void)
 	if (avioutput_width == 0 || avioutput_height == 0 || avioutput_bits == 0) {
 		avioutput_width = WIN32GFX_GetWidth(mon);
 		avioutput_height = WIN32GFX_GetHeight(mon);
-		avioutput_bits = WIN32GFX_GetDepth(mon, 0);
+		avioutput_bits = 32;
 		if (WIN32GFX_IsPicassoScreen(mon) && avioutput_originalsize) {
 			struct picasso96_state_struct *state = &picasso96_state[aviout_monid];
 			avioutput_width = state->Width;
@@ -555,6 +563,8 @@ static int AVIOutput_AllocateVideo(void)
 		}
 	}
 
+	aviout_width_in = avioutput_width;
+	aviout_height_in = avioutput_height;
 	aviout_width_out = avioutput_width + 15;
 	aviout_width_out &= ~15;
 	aviout_height_out = avioutput_height + 1;
@@ -565,7 +575,7 @@ static int AVIOutput_AllocateVideo(void)
 	if (avioutput_width == 0 || avioutput_height == 0) {
 		avioutput_width = workprefs.gfx_monitor[0].gfx_size.width;
 		avioutput_height = workprefs.gfx_monitor[0].gfx_size.height;
-		avioutput_bits = WIN32GFX_GetDepth(mon, 0);
+		avioutput_bits = 32;
 	}
 	if (!aviout_height_out)
 		aviout_height_out = avioutput_height;
@@ -699,6 +709,9 @@ int AVIOutput_GetVideoCodec(TCHAR *name, int len)
 
 int AVIOutput_ChooseVideoCodec (HWND hwnd, TCHAR *s, int len)
 {
+	TCHAR tmp1[MAX_PATH];
+	char tmp2[MAX_PATH];
+
 	AVIOutput_Initialize();
 
 	AVIOutput_End();
@@ -717,7 +730,9 @@ int AVIOutput_ChooseVideoCodec (HWND hwnd, TCHAR *s, int len)
 	pcompvars->lQ = 10000; // 10000 is maximum quality setting or ICQUALITY_DEFAULT for default
 	pcompvars->lKey = avioutput_fps; // default to one key frame per second, every (FPS) frames
 	pcompvars->dwFlags = 0;
-	if (ICCompressorChoose (hwnd, ICMF_CHOOSE_DATARATE | ICMF_CHOOSE_KEYFRAME, lpbi, NULL, pcompvars, "Choose Video Codec") == TRUE) {
+	WIN32GUI_LoadUIString(IDS_CHOOSE_VIDEO_CODEC, tmp1, sizeof(tmp1) / sizeof(TCHAR));
+	ua_copy(tmp2, sizeof(tmp2), tmp1);
+	if (ICCompressorChoose(hwnd, ICMF_CHOOSE_DATARATE | ICMF_CHOOSE_KEYFRAME, lpbi, NULL, pcompvars, tmp2) == TRUE) {
 		UAEREG *avikey;
 		LRESULT ss;
 		uae_u8 *state;
@@ -801,7 +816,7 @@ static void AVIOuput_AVIWriteAudio (uae_u8 *sndbuffer, int sndbufsize, int expec
 		AVIOutput_End ();
 		return;
 	}
-	if (!sndbufsize)
+	if (!sndbufsize && !expectedsize)
 		return;
 	checkAVIsize(false, true);
 	if (avioutput_needs_restart)
@@ -812,25 +827,22 @@ static void AVIOuput_AVIWriteAudio (uae_u8 *sndbuffer, int sndbufsize, int expec
 }
 
 
-typedef short          HWORD;
-typedef unsigned short UHWORD;
-typedef int            LWORD;
-typedef unsigned int   ULWORD;
-static int resampleFast(float factor, HWORD *in, HWORD *out, int inCount, int outCount, int nChans);
-
 static uae_u8 *hack_resample(uae_u8 *srcbuffer, int gotSize, int wantedSize)
 {
-	uae_u8 *outbuf;
-	int ch = wfxSrc.Format.nChannels;
-	int bytesperframe = ch * 2;
-
-	int gotSamples = gotSize / bytesperframe;
-	int wantedSamples = wantedSize / bytesperframe;
-
-	float factor = (float)wantedSamples / gotSamples;
-	outbuf = xmalloc(uae_u8, wantedSize + bytesperframe);
-	resampleFast(factor, (HWORD*)srcbuffer, (HWORD*)outbuf, gotSamples, wantedSamples, ch);
-	return outbuf;
+	int channels = wfxSrc.Format.nChannels;
+	int stride = channels * (int)sizeof(uae_s16);
+	if (stride <= 0 || gotSize < 0 || wantedSize <= 0 ||
+		gotSize % stride || wantedSize % stride)
+		return NULL;
+	uae_u8 *output = xmalloc(uae_u8, wantedSize);
+	if (!output)
+		return NULL;
+	if (!avi_audio_resample((uae_s16 *)srcbuffer, gotSize / stride,
+		(uae_s16 *)output, wantedSize / stride, channels)) {
+		xfree(output);
+		return NULL;
+	}
+	return output;
 }
 
 static int AVIOutput_AVIWriteAudio_Thread (struct avientry *ae)
@@ -854,6 +866,8 @@ static int AVIOutput_AVIWriteAudio_Thread (struct avientry *ae)
 		// size didn't match, resample it to keep AV sync.
 		if (ae->expectedsize && ae->expectedsize != ae->sndsize) {
 			srcbuffer = hack_resample(srcbuffer, ae->sndsize, ae->expectedsize);
+			if (!srcbuffer)
+				goto error;
 			srcbuffersize = ae->expectedsize;
 			freebuffer = srcbuffer;
 		}
@@ -962,10 +976,10 @@ static void AVIOuput_WAVWriteAudio(uae_u8 *sndbuffer, int sndbufsize)
 static int getFromRenderTarget11(struct avientry *avie, bool renderTarget)
 {
 	int ok = 0;
-	int w, h, pitch, bits = 32;
+	int w, h, pitch, bits = 32, d;
 	void *data;
 
-	bool got = D3D11_capture(aviout_monid, &data, &w, &h, &pitch, renderTarget);
+	bool got = D3D11_capture(aviout_monid, &data, &w, &h, &d, &pitch, renderTarget);
 	if (got) {
 		int dpitch = ((aviout_width_out * avioutput_bits + 31) & ~31) / 8;
 		for (int y = 0; y < h && y < aviout_height_out; y++) {
@@ -984,12 +998,13 @@ static int getFromRenderTarget11(struct avientry *avie, bool renderTarget)
 				}
 			}
 		}
-		D3D11_capture(aviout_monid, NULL, NULL, NULL, NULL, renderTarget);
+		D3D11_capture(aviout_monid, NULL, NULL, NULL, NULL, NULL, renderTarget);
 		ok = 1;
 	}
 	return ok;
 }
 
+#ifdef WITH_DIRECT3D9
 static int getFromRenderTarget(struct avientry *avie, bool renderTarget)
 {
 	int ok = 0;
@@ -1002,10 +1017,10 @@ static int getFromRenderTarget(struct avientry *avie, bool renderTarget)
 		if (SUCCEEDED(hr)) {
 			int dpitch = ((aviout_width_out * avioutput_bits + 31) & ~31) / 8;
 			if (bits == 32) {
-				for (int y = 0; y < h && y < aviout_height_out; y++) {
+				for (int y = 0; y < h && y < aviout_height_out && y < aviout_height_in; y++) {
 					uae_u8 *d = (uae_u8*)avie->lpVideo + (aviout_height_out - y - 1) * dpitch;
 					uae_u32 *s = (uae_u32*)((uae_u8*)l.pBits + y * l.Pitch);
-					for (int x = 0; x < w && x < aviout_width_out; x++) {
+					for (int x = 0; x < w && x < aviout_width_out && x < aviout_width_in; x++) {
 						uae_u32 v = *s++;
 						d[0] = v >> 0;
 						d[1] = v >> 8;
@@ -1019,10 +1034,10 @@ static int getFromRenderTarget(struct avientry *avie, bool renderTarget)
 					}
 				}
 			} else if (bits == 16 || bits == 15) {
-				for (int y = 0; y < h && y < aviout_height_out; y++) {
+				for (int y = 0; y < h && y < aviout_height_out && y < aviout_height_in; y++) {
 					uae_u8 *d = (uae_u8*)avie->lpVideo + (aviout_height_out - y - 1) * dpitch;
 					uae_u16 *s = (uae_u16*)((uae_u8*)l.pBits + y * l.Pitch);
-					for (int x = 0; x < w && x < aviout_width_out; x++) {
+					for (int x = 0; x < w && x < aviout_width_out && x < aviout_width_in; x++) {
 						uae_u16 v = s[x];
 						uae_u16 v2 = v;
 						if (bits == 16) {
@@ -1045,6 +1060,7 @@ static int getFromRenderTarget(struct avientry *avie, bool renderTarget)
 	}
 	return ok;
 }
+#endif
 
 static int getFromDC(struct avientry *avie)
 {
@@ -1091,51 +1107,66 @@ void AVIOutput_RGBinfo (int rb, int gb, int bb, int ab, int rs, int gs, int bs, 
 }
 
 #if defined (GFXFILTER)
-extern uae_u8 *bufmem_ptr;
 
 static int getFromBuffer(struct avientry *ae, int original)
 {
 	struct AmigaMonitor *mon = &AMonitors[aviout_monid];
 	struct vidbuf_description *vidinfo = &adisplays[aviout_monid].gfxvidinfo;
-	int x, y, w, h, d;
-	uae_u8 *src, *mem;
+	int x, y, w, h, d, dx, dy;
+	bool locked = false;
+	uae_u8 *src = NULL, *mem = NULL;
 	uae_u8 *dst = ae->lpVideo;
-	int spitch, dpitch;
+	int spitch, dpitch, dbpx;
 	int maxw, maxh;
+	int freed = 0;
 
-	mem = NULL;
 	dpitch = ((aviout_width_out * avioutput_bits + 31) & ~31) / 8;
+	dbpx = avioutput_bits / 8;
+	int sbpx = avioutput_bits / 8;
+	if (sbpx == 3) {
+		sbpx = 4;
+	}
+
+	maxw = aviout_width_out;
+	maxh = aviout_height_out;
 	if (original || WIN32GFX_IsPicassoScreen(mon)) {
 		if (!gfxboard_isgfxboardscreen(aviout_monid)) {
-			src = getfilterbuffer(aviout_monid, &w, &h, &spitch, &d);
-			maxw = vidinfo->outbuffer->outwidth;
-			maxh = vidinfo->outbuffer->outheight;
+			src = mem = getfilterbuffer(aviout_monid, &w, &h, &spitch, &d, &locked, &dx, &dy);
+			maxw = w;
+			maxh = h;
+			freed = 1;
 		} else {
 			src = mem = gfxboard_getrtgbuffer(aviout_monid, &w, &h, &spitch, &d, NULL);
 			maxw = w;
 			maxh = h;
+			freed = 2;
 		}
-	} else {
-		spitch = vidinfo->outbuffer->rowbytes;
-		src = bufmem_ptr;
-		maxw = vidinfo->outbuffer->outwidth;
-		maxh = vidinfo->outbuffer->outheight;
 	}
-	if (!src)
+	if (!src) {
 		return 0;
+	}
 
 	int xoffset = currprefs.aviout_xoffset < 0 ? (aviout_width_out - avioutput_width) / 2 : -currprefs.aviout_xoffset;
 	int yoffset = currprefs.aviout_yoffset < 0 ? (aviout_height_out - avioutput_height) / 2 : -currprefs.aviout_yoffset;
 
 	dst += dpitch * aviout_height_out;
+	if (aviout_width_out >= maxw) {
+		dst += ((aviout_width_out - maxw) / 2) * dbpx;
+	}
+	if (aviout_height_out >= maxh) {
+		dst -= ((aviout_height_out - maxh) / 2) * dpitch;
+	}
+
 	if (yoffset > 0) {
-		if (yoffset >= aviout_height_out - avioutput_height)
+		if (yoffset >= aviout_height_out - avioutput_height) {
 			yoffset = aviout_height_out - avioutput_height;
+		}
 		dst -= dpitch * yoffset;
 	} else if (yoffset < 0) {
 		yoffset = -yoffset;
-		if (yoffset >= avioutput_height - aviout_height_out)
+		if (yoffset >= avioutput_height - aviout_height_out) {
 			yoffset = avioutput_height - aviout_height_out;
+		}
 		src += spitch * yoffset;
 	}
 	int xoffset2 = 0;
@@ -1143,22 +1174,17 @@ static int getFromBuffer(struct avientry *ae, int original)
 		xoffset2 = -xoffset;
 		xoffset = 0;
 	}
-	int dbpx = avioutput_bits / 8;
-	int sbpx = avioutput_bits / 8;
-	if (sbpx == 3)
-		sbpx = 4;
 
-	for (y = 0; y < avioutput_height && y < maxh && y < aviout_height_out; y++) {
-		uae_u8 *s, *d;
+	for (y = 0; y < avioutput_height && y < maxh && y < aviout_height_out && y < aviout_height_in; y++) {
 		dst -= dpitch;
-		d = dst;
-		s = src;
+		uae_u8 *d = dst;
+		uae_u8 *s = src;
 		if (xoffset > 0) {
 			d += xoffset * dbpx;
 		} else if (xoffset2 > 0) {
 			s += xoffset2 * sbpx;
 		}
-		for (x = 0; x < avioutput_width && x < maxw && x < aviout_width_out; x++) {
+		for (x = 0; x < avioutput_width && x < maxw && x < aviout_width_out && x < aviout_width_in; x++) {
 			if (avioutput_bits == 8) {
 				*d++ = s[x];
 			} else if (avioutput_bits == 16) {
@@ -1181,15 +1207,20 @@ static int getFromBuffer(struct avientry *ae, int original)
 				d += 4;
 			} else if (avioutput_bits == 24) {
 				uae_u32 v = ((uae_u32*)s)[x];
-				*d++ = v;
+				*d++ = v >> 0;
 				*d++ = v >> 8;
 				*d++ = v >> 16;
 			}
 		}
 		src += spitch;
 	}
-	if (mem)
-		gfxboard_freertgbuffer(aviout_monid, mem);
+	if (mem) {
+		if (freed == 2) {
+			gfxboard_freertgbuffer(aviout_monid, mem);
+		} else if (freed == 1) {
+			freefilterbuffer(aviout_monid, mem, locked);
+		}
+	}
 	return 1;
 }
 #endif
@@ -1214,18 +1245,29 @@ static void AVIOutput_WriteVideo(void)
 	if (avioutput_originalsize) {
 		v = getFromBuffer (ae, 1);
 		if (!v) {
+#ifdef WITH_DIRECT3D11
 			if (D3D_isenabled(0) == 2) {
 				v = getFromRenderTarget11(ae, false);
-			} else if (D3D_isenabled(0) == 1) {
+			}
+#endif
+#ifdef WITH_DIRECT3D9
+			if (D3D_isenabled(0) == 1) {
 				v = getFromRenderTarget(ae, false);
 			}
+#endif
 		}
 	} else {
+#ifdef WITH_DIRECT3D11
 		if (D3D_isenabled(0) == 2) {
 			v = getFromRenderTarget11(ae, true);
-		} else if (D3D_isenabled(0) == 1) {
+		}
+#endif
+#ifdef WITH_DIRECT3D9
+		if (D3D_isenabled(0) == 1) {
 			v = getFromRenderTarget(ae, true);
-		} else {
+		}
+#endif
+		if (D3D_isenabled(0) == 0) {
 			v = getFromDC (ae);
 		}
 	}
@@ -1364,8 +1406,7 @@ static void AVIOutput_End2(bool fullrestart)
 	}
 
 	StreamSizeAudio = frame_count = 0;
-	StreamSizeAudioExpected = 0;
-	StreamSizeAudioGot = 0;
+	audio_clock = avi_audio_clock{};
 	if (fullrestart) {
 		partcnt = 0;
 		avi_sndbuffered = 0;
@@ -1379,6 +1420,7 @@ static void AVIOutput_End2(bool fullrestart)
 		fclose (wavfile);
 		wavfile = 0;
 	}
+	video_recording_active &= ~1;
 }
 
 void AVIOutput_End(void)
@@ -1583,6 +1625,7 @@ static void AVIOutput_Begin2(bool fullstart, bool immediate)
 	fps_in_use = avioutput_fps;
 	uae_start_thread(_T("aviworker"), AVIOutput_worker, NULL, NULL);
 	write_log(_T("AVIOutput enabled: monitor=%d video=%d audio=%d path='%s'\n"), aviout_monid, avioutput_video, avioutput_audio, avioutput_filename_inuse);
+	video_recording_active |= 1;
 	return;
 
 error:
@@ -1813,22 +1856,10 @@ bool frame_drawn(int monid)
 		if (first_frame == 0 || first_frame == -1) {
 			int bytesperframe;
 			bytesperframe = wfxSrc.Format.nChannels * 2;
-			StreamSizeAudioGot += avi_sndbuffered / bytesperframe;
-			unsigned int lastexpected = (unsigned int)StreamSizeAudioExpected;
-			StreamSizeAudioExpected += ((float)wfxSrc.Format.nSamplesPerSec) / fps_in_use;
-			if (avioutput_video) {
-				int idiff = (int)(StreamSizeAudioGot - StreamSizeAudioExpected);
-				if ((timeframes % 5) == 0)
-					write_log(_T("%.1f %.1f %d\n"), StreamSizeAudioExpected, StreamSizeAudioGot, idiff);
-				if (idiff) {
-					StreamSizeAudioGot = StreamSizeAudioExpected;
-					AVIOuput_AVIWriteAudio(avi_sndbuffer, avi_sndbuffered, (int)(StreamSizeAudioExpected - lastexpected) * bytesperframe);
-				} else {
-					AVIOuput_AVIWriteAudio(avi_sndbuffer, avi_sndbuffered, 0);
-				}
-			} else {
-				AVIOuput_AVIWriteAudio(avi_sndbuffer, avi_sndbuffered, 0);
-			}
+			int expected = avioutput_video ? avi_audio_samples(&audio_clock,
+				(int)wfxSrc.Format.nSamplesPerSec, fps_in_use) : 0;
+			AVIOuput_AVIWriteAudio(avi_sndbuffer, avi_sndbuffered,
+				expected > 0 ? expected * bytesperframe : 0);
 		}
 		avi_sndbuffered = 0;
 	}
@@ -1846,178 +1877,4 @@ bool frame_drawn(int monid)
 
 	AVIOutput_WriteVideo();
 	return true;
-}
-
-/* Resampler from:
- * Digital Audio Resampling Home Page located at
- * http://ccrma.stanford.edu/~jos/resample/.
- */
-
-#define Nhc       8
-#define Na        7
-#define Np       (Nhc+Na)
-#define Npc      (1<<Nhc)
-#define Amask    ((1<<Na)-1)
-#define Pmask    ((1<<Np)-1)
-#define Nh       16
-#define Nb       16
-#define Nhxn     14
-#define Nhg      (Nh-Nhxn)
-#define NLpScl   13
-
-#define MAX_HWORD (32767)
-#define MIN_HWORD (-32768)
-
-STATIC_INLINE HWORD WordToHword(LWORD v, int scl)
-{
-	HWORD out;
-	LWORD llsb = (1 << (scl - 1));
-	v += llsb;          /* round */
-	v >>= scl;
-	if (v > MAX_HWORD) {
-		v = MAX_HWORD;
-	} else if (v < MIN_HWORD) {
-		v = MIN_HWORD;
-	}
-	out = (HWORD)v;
-	return out;
-}
-
-static int SrcLinear(HWORD X[], HWORD Y[], float factor, ULWORD *Time, UHWORD Nx)
-{
-	HWORD iconst;
-	HWORD *Xp, *Ystart;
-	LWORD v, x1, x2;
-
-	float dt;                  /* Step through input signal */
-	ULWORD dtb;                  /* Fixed-point version of Dt */
-	ULWORD endTime;              /* When Time reaches EndTime, return to user */
-
-	dt = 1.0f / factor;            /* Output sampling period */
-	dtb = (ULWORD)(dt*(1 << Np) + 0.5);     /* Fixed-point representation */
-
-	Ystart = Y;
-	endTime = *Time + (1 << Np)*(LWORD)Nx;
-	while (*Time < endTime) {
-		iconst = (*Time) & Pmask;
-		Xp = &X[(*Time) >> Np];      /* Ptr to current input sample */
-		x1 = *Xp++;
-		x2 = *Xp;
-		x1 *= ((1 << Np) - iconst);
-		x2 *= iconst;
-		v = x1 + x2;
-		*Y++ = WordToHword(v, Np);   /* Deposit output */
-		*Time += dtb;               /* Move to next sample by time increment */
-	}
-	return (int)(Y - Ystart);            /* Return number of output samples */
-}
-
-#define IBUFFSIZE 4096                         /* Input buffer size */
-#define OBUFFSIZE 8192                         /* Output buffer size */
-
-static int resampleFast(  /* number of output samples returned */
-	float factor,              /* factor = Sndout/Sndin */
-	HWORD *in,                   /* input and output file descriptors */
-	HWORD *out,
-	int inCount,                /* number of input samples to convert */
-	int outCount,               /* number of output samples to compute */
-	int nChans)                 /* number of sound channels (1 or 2) */
-{
-	ULWORD Time, Time2;          /* Current time/pos in input sample */
-	UHWORD Xp, Ncreep, Xoff, Xread;
-	HWORD X1[IBUFFSIZE], Y1[OBUFFSIZE]; /* I/O buffers */
-	HWORD X2[IBUFFSIZE], Y2[OBUFFSIZE]; /* I/O buffers */
-	UHWORD Nout, Nx;
-	int i, Ycount, last;
-	int inseekpos = 0;
-	int outseekpos = 0;
-
-	Xoff = 10;
-
-	Nx = IBUFFSIZE - 2 * Xoff;     /* # of samples to process each iteration */
-	last = 0;                   /* Have not read last input sample yet */
-	Ycount = 0;                 /* Current sample and length of output file */
-
-	Xp = Xoff;                  /* Current "now"-sample pointer for input */
-	Xread = Xoff;               /* Position in input array to read into */
-	Time = (Xoff << Np);          /* Current-time pointer for converter */
-
-	for (i = 0; i<Xoff; X1[i++] = 0); /* Need Xoff zeros at begining of sample */
-	for (i = 0; i<Xoff; X2[i++] = 0); /* Need Xoff zeros at begining of sample */
-
-	do {
-		if (!last)              /* If haven't read last sample yet */
-		{
-			int idx = Xread;
-			while (inCount > 0 && idx < IBUFFSIZE) {
-				if (nChans == 2) {
-					X1[idx] = in[inseekpos * 2 + 0];
-					X2[idx] = in[inseekpos * 2 + 1];
-				} else {
-					X1[idx] = in[inseekpos];
-				}
-				inCount--;
-				idx++;
-				inseekpos++;
-			}
-			if (inCount == 0)
-				last = idx;
-			if (last && (last - Xoff<Nx)) { /* If last sample has been read... */
-				Nx = last - Xoff; /* ...calc last sample affected by filter */
-				if (Nx <= 0)
-					break;
-			}
-		}
-
-		/* Resample stuff in input buffer */
-		Time2 = Time;
-		Nout = SrcLinear(X1, Y1, factor, &Time, Nx);
-		if (nChans == 2)
-			Nout = SrcLinear(X2, Y2, factor, &Time2, Nx);
-
-		Time -= (Nx << Np);       /* Move converter Nx samples back in time */
-		Xp += Nx;               /* Advance by number of samples processed */
-		Ncreep = (Time >> Np) - Xoff; /* Calc time accumulation in Time */
-		if (Ncreep) {
-			Time -= (Ncreep << Np);    /* Remove time accumulation */
-			Xp += Ncreep;            /* and add it to read pointer */
-		}
-		for (i = 0; i<IBUFFSIZE - Xp + Xoff; i++) { /* Copy part of input signal */
-			X1[i] = X1[i + Xp - Xoff]; /* that must be re-used */
-			if (nChans == 2)
-				X2[i] = X2[i + Xp - Xoff]; /* that must be re-used */
-		}
-		if (last) {             /* If near end of sample... */
-			last -= Xp;         /* ...keep track were it ends */
-			if (!last)          /* Lengthen input by 1 sample if... */
-				last++;           /* ...needed to keep flag TRUE */
-		}
-		Xread = i;              /* Pos in input buff to read new data into */
-		Xp = Xoff;
-
-		Ycount += Nout;
-		if (Ycount>outCount) {
-			Nout -= (Ycount - outCount);
-			Ycount = outCount;
-		}
-
-		if (Nout > OBUFFSIZE) /* Check to see if output buff overflowed */
-			return -1;
-
-		if (nChans == 1) {
-			for (i = 0; i < Nout; i++) {
-				out[outseekpos] = Y1[i];
-				outseekpos++;
-			}
-		} else {
-			for (i = 0; i < Nout; i++) {
-				out[outseekpos * 2 + 0] = Y1[i];
-				out[outseekpos * 2 + 1] = Y2[i];
-				outseekpos++;
-			}
-		}
-
-	} while (Ycount<outCount); /* Continue until done */
-
-	return(Ycount);             /* Return # of samples in output file */
 }

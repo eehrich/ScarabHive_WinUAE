@@ -10,6 +10,8 @@
 #include "debugmem.h"
 #include "disasm.h"
 
+#define DIASM_BUFFER_SIZE 2000
+
 int disasm_flags = DISASM_FLAG_LC_MNEMO | DISASM_FLAG_LC_REG | DISASM_FLAG_LC_SIZE | DISASM_FLAG_LC_HEX |
 	DISASM_FLAG_CC | DISASM_FLAG_EA | DISASM_FLAG_VAL | DISASM_FLAG_WORDS | DISASM_FLAG_ABSSHORTLONG;
 int disasm_min_words = 5;
@@ -20,6 +22,7 @@ static TCHAR disasm_areg, disasm_dreg, disasm_byte, disasm_word, disasm_long;
 static TCHAR disasm_pcreg[3], disasm_fpreg[3];
 static bool absshort_long = false;
 
+#ifdef DEBUGGER
 void disasm_init(void)
 {
 	_tcscpy(disasm_pcreg, _T("PC"));
@@ -204,7 +207,7 @@ static void showea_val(TCHAR *buffer, uae_u16 opcode, uaecptr addr, int size)
 	struct instr *table = &table68k[opcode];
 
 #ifndef CPU_TESTER
-#if UAE
+#ifdef UAE
 	if (addr >= 0xe90000 && addr < 0xf00000)
 		goto skip;
 	if (addr >= 0xdff000 && addr < 0xe00000)
@@ -212,7 +215,7 @@ static void showea_val(TCHAR *buffer, uae_u16 opcode, uaecptr addr, int size)
 #endif
 #endif
 
-	if (!(disasm_flags & DISASM_FLAG_VAL)) {
+	if (!(disasm_flags & (DISASM_FLAG_VAL_FORCE | DISASM_FLAG_VAL))) {
 		goto skip;
 	}
 
@@ -449,7 +452,7 @@ uaecptr ShowEA_disp(uaecptr *pcp, uaecptr base, TCHAR *buffer, const TCHAR *name
 		addr = base + outer;
 
 		if (buffer) {
-			if (disasm_flags & DISASM_FLAG_VAL) {
+			if (disasm_flags & (DISASM_FLAG_VAL_FORCE | DISASM_FLAG_VAL)) {
 				_stprintf(p, disasm_lc_hex(_T(" == $%08X")), addr);
 				p += _tcslen(p);
 			}
@@ -471,17 +474,22 @@ uaecptr ShowEA_disp(uaecptr *pcp, uaecptr base, TCHAR *buffer, const TCHAR *name
 		_stprintf(regstr, _T(",%c%d.%c"), dp & 0x8000 ? disasm_areg : disasm_dreg, (int)r, dp & 0x800 ? disasm_long : disasm_word);
 		addr = base + (uae_s32)((uae_s8)disp8) + dispreg;
 		if (buffer) {
+			TCHAR offtxt[16];
+			if (disp8 < 0)
+				_stprintf(offtxt, disasm_lc_hex(_T("-$%02X")), -disp8);
+			else
+				_stprintf(offtxt, disasm_lc_hex(_T("$%02X")), disp8);
 			if (pcrel) {
-				if (disasm_flags & DISASM_FLAG_VAL) {
-					_stprintf(buffer, _T("(%s%s%s,$%02x=$%08x) == $%08x"), name, regstr, mult, (uae_u8)disp8, (*pcp) += disp8, addr);
+				if (disasm_flags & (DISASM_FLAG_VAL_FORCE | DISASM_FLAG_VAL)) {
+					_stprintf(buffer, _T("(%s,%s%s%s=%08x) == $%08x"), offtxt, name, regstr, mult, (*pcp) += disp8, addr);
 				} else {
-					_stprintf(buffer, _T("(%s%s%s,$%02x=$%08x)"), name, regstr, mult, (uae_u8)disp8, (*pcp) += disp8);
+					_stprintf(buffer, _T("(%s,%s%s%s=$%08x)"), offtxt, name, regstr, mult, (*pcp) += disp8);
 				}
 			} else {
-				if (disasm_flags & DISASM_FLAG_VAL) {
-					_stprintf(buffer, _T("(%s%s%s,$%02x) == $%08x"), name, regstr, mult, (uae_u8)disp8, addr);
+				if (disasm_flags & (DISASM_FLAG_VAL_FORCE | DISASM_FLAG_VAL)) {
+					_stprintf(buffer, _T("(%s,%s%s%s) == $%08x"), offtxt, name, regstr, mult, addr);
 				} else {
-					_stprintf(buffer, _T("(%s%s%s,$%02x)"), name, regstr, mult, (uae_u8)disp8);
+					_stprintf(buffer, _T("(%s,%s%s%s)"), offtxt, name, regstr, mult);
 				}
 			}
 			if (((dp & 0x0100) || m != 1) && currprefs.cpu_model < 68020) {
@@ -499,7 +507,7 @@ uaecptr ShowEA(void *f, uaecptr pc, uae_u16 opcode, int reg, amodes mode, wordsi
 	uaecptr addr = pc;
 	uae_s16 disp16;
 	uae_s32 offset = 0;
-	TCHAR buffer[80];
+	TCHAR buffer[DIASM_BUFFER_SIZE];
 
 	if (actualea)
 		*actualea = 1;
@@ -523,16 +531,25 @@ uaecptr ShowEA(void *f, uaecptr pc, uae_u16 opcode, int reg, amodes mode, wordsi
 	case Aind:
 		_stprintf(buffer, _T("(%c%d)"), disasm_areg, reg);
 		addr = regs.regs[reg + 8];
+		if (disasm_flags & DISASM_FLAG_VAL_FORCE) {
+			_stprintf(buffer + _tcslen(buffer), disasm_lc_hex(_T(" == $%08X")), addr);
+		}
 		showea_val(buffer, opcode, addr, size);
 		break;
 	case Aipi:
 		_stprintf(buffer, _T("(%c%d)+"), disasm_areg, reg);
 		addr = regs.regs[reg + 8];
+		if (disasm_flags & DISASM_FLAG_VAL_FORCE) {
+			_stprintf(buffer + _tcslen(buffer), disasm_lc_hex(_T(" == $%08X")), addr);
+		}
 		showea_val(buffer, opcode, addr, size);
 		break;
 	case Apdi:
 		_stprintf(buffer, _T("-(%c%d)"), disasm_areg, reg);
 		addr = regs.regs[reg + 8] - datasizes[size];
+		if (disasm_flags & DISASM_FLAG_VAL_FORCE) {
+			_stprintf(buffer + _tcslen(buffer), disasm_lc_hex(_T(" == $%08X")), addr);
+		}
 		showea_val(buffer, opcode, addr, size);
 		break;
 	case Ad16:
@@ -544,8 +561,8 @@ uaecptr ShowEA(void *f, uaecptr pc, uae_u16 opcode, int reg, amodes mode, wordsi
 			else
 				_stprintf (offtxt, disasm_lc_hex(_T("$%04X")), disp16);
 			addr = m68k_areg (regs, reg) + disp16;
-			_stprintf(buffer, _T("(%c%d,%s)"), disasm_areg, reg, offtxt);
-			if (disasm_flags & DISASM_FLAG_VAL) {
+			_stprintf(buffer, _T("(%s,%c%d)"), offtxt, disasm_areg, reg);
+			if (disasm_flags & (DISASM_FLAG_VAL_FORCE | DISASM_FLAG_VAL)) {
 				_stprintf(buffer + _tcslen(buffer), disasm_lc_hex(_T(" == $%08X")), addr);
 			}
 			showea_val(buffer, opcode, addr, size);
@@ -560,14 +577,20 @@ uaecptr ShowEA(void *f, uaecptr pc, uae_u16 opcode, int reg, amodes mode, wordsi
 		}
 		break;
 	case PC16:
-		disp16 = get_iword_debug (pc); pc += 2;
-		addr += (uae_s16)disp16;
-		_stprintf(buffer, _T("(%s"), disasm_pcreg);
-		_stprintf(buffer + _tcslen(buffer), disasm_lc_hex(_T(",$%04X)")), disp16 & 0xffff);
-		if (disasm_flags & DISASM_FLAG_VAL) {
-			_stprintf(buffer + _tcslen(buffer), disasm_lc_hex(_T(" == $%08X")), addr);
+		{
+			TCHAR offtxt[32];
+			disp16 = get_iword_debug (pc); pc += 2;
+			if (disp16 < 0)
+				_stprintf(offtxt, disasm_lc_hex(_T("-$%04X")), -disp16);
+			else
+				_stprintf(offtxt, disasm_lc_hex(_T("$%04X")), disp16);
+			addr += disp16;
+			_stprintf(buffer, _T("(%s,%s)"), offtxt, disasm_pcreg);
+			if (disasm_flags & (DISASM_FLAG_VAL_FORCE | DISASM_FLAG_VAL)) {
+				_stprintf(buffer + _tcslen(buffer), disasm_lc_hex(_T(" == $%08X")), addr);
+			}
+			showea_val(buffer, opcode, addr, size);
 		}
-		showea_val(buffer, opcode, addr, size);
 		break;
 	case PC8r:
 		{
@@ -1152,7 +1175,6 @@ static int asm_parse_mode(TCHAR *s, uae_u8 *reg, uae_u32 *v, int *extcnt, uae_u1
 				fullext = -1;
 			else
 				fullext = 2;
-			fullext++;
 		}
 	}
 	if (fullext < 0 || fullext == 1)
@@ -1468,11 +1490,8 @@ int m68k_asm(TCHAR *sline, uae_u16 *out, uaecptr pc)
 	} else if (!_tcscmp(ins, _T("BSR"))) {
 		immrelpc = true;
 	} else if (!_tcscmp(ins, _T("MOVEM"))) {
-		if (dmode >= Aind && _tcschr(dstea, '-') == NULL && _tcschr(dstea, '/') == NULL) {
-			_tcscpy(ins, _T("MVMLE"));
-			if (!m68k_asm_parse_movem(srcea, dmode == Apdi))
-				return -1;
-		} else {
+		_tcscpy(ins, _T("MVMLE"));
+		if (!m68k_asm_parse_movem(srcea, dmode == Apdi)) {
 			TCHAR tmp[256];
 			_tcscpy(ins, _T("MVMEL"));
 			_tcscpy(tmp, srcea);
@@ -1693,7 +1712,7 @@ static void resolve_if_jmp(TCHAR *s, uae_u32 addr)
 	if (opcode == 0x4ef9) { // JMP x.l
 		TCHAR *p = s + _tcslen(s);
 		uae_u32 addr2 = get_long_debug(addr + 2);
-		if (disasm_flags & DISASM_FLAG_VAL) {
+		if (disasm_flags & (DISASM_FLAG_VAL_FORCE | DISASM_FLAG_VAL)) {
 			_stprintf(p, disasm_lc_hex(_T(" == $%08X ")), addr2);
 			
 		}
@@ -1825,6 +1844,8 @@ static uaecptr disasm_mmu030(uaecptr pc, uae_u16 opcode, uae_u16 extra, struct i
 		case 0x02: // PLOAD R
 			if (mmu_op30_invea(opcode))
 				break;
+			if (!mmu_op30_helper_get_fc(extra, fc))
+				break;
 			_stprintf(instrname, _T("PLOAD%c"), mode == 0 ? 'W' : 'R');
 			disasm_lc_mnemo(instrname);
 			_stprintf(instrname + _tcslen(instrname), _T(" %s,"), fc);
@@ -1912,6 +1933,8 @@ static void add_disasm_word(uaecptr *pcp, uae_u16 **bufpcp, int *bufpcsizep, int
 
 uae_u32 m68k_disasm_2(TCHAR *buf, int bufsize, uaecptr pc, uae_u16 *bufpc, int bufpcsize, uaecptr *nextpc, int cnt, uae_u32 *seaddr, uae_u32 *deaddr, uaecptr lastpc, int safemode)
 {
+	TCHAR instrname[DIASM_BUFFER_SIZE];
+	TCHAR segout[DIASM_BUFFER_SIZE], segname[DIASM_BUFFER_SIZE];
 	uae_u32 seaddr2;
 	uae_u32 deaddr2;
 	int actualea_src = 0;
@@ -1920,8 +1943,7 @@ uae_u32 m68k_disasm_2(TCHAR *buf, int bufsize, uaecptr pc, uae_u16 *bufpc, int b
 	if (!table68k)
 		return 0;
 	while (cnt-- > 0) {
-		TCHAR instrname[256], *ccpt;
-		TCHAR segout[256], segname[256];
+		TCHAR *ccpt;
 		int i;
 		uae_u32 opcode;
 		uae_u16 extra;
@@ -2047,7 +2069,7 @@ uae_u32 m68k_disasm_2(TCHAR *buf, int bufsize, uaecptr pc, uae_u16 *bufpc, int b
 			_stprintf(p, _T("%c%d:%c%d,%c%d,%c%d,(%c%d):(%c%d)"),
 				disasm_dreg, extra & 7, disasm_dreg, extra2 & 7, disasm_dreg, (extra >> 6) & 7, disasm_dreg, (extra2 >> 6) & 7,
 				(extra & 0x8000) ? disasm_areg : disasm_dreg, (extra >> 12) & 7,
-				(extra2 & 0x8000) ? disasm_dreg : disasm_dreg, (extra2 >> 12) & 7);
+				(extra2 & 0x8000) ? disasm_areg : disasm_dreg, (extra2 >> 12) & 7);
 			add_disasm_word(&pc, &bufpc, &bufpcsize, 4);
 		} else if (lookup->mnemo == i_ORSR || lookup->mnemo == i_ANDSR || lookup->mnemo == i_EORSR) {
 			pc = ShowEA(NULL, pc, opcode, dp->sreg, dp->smode, dp->size, instrname, &seaddr2, &actualea_src, safemode);
@@ -2075,16 +2097,29 @@ uae_u32 m68k_disasm_2(TCHAR *buf, int bufsize, uaecptr pc, uae_u16 *bufpc, int b
 			if (movemout(instrname, mask, dp->dmode, 0, false))
 				_tcscat(instrname, _T(","));
 			pc = ShowEA(NULL, pc, opcode, dp->dreg, dp->dmode, dp->size, instrname, &deaddr2, &actualea_dst, safemode);
-		} else if (lookup->mnemo == i_DIVL || lookup->mnemo == i_MULL) {
-			TCHAR *p;
+		} else if (lookup->mnemo == i_MULL) {
 			extra = get_disasm_word(pc, bufpc, bufpcsize, 0);
 			add_disasm_word(&pc, &bufpc, &bufpcsize, 2);
 			if (extra & 0x0800) // signed/unsigned
 				instrname[3] = 'S';
 			else
 				instrname[3] = 'U';
-			if (lookup->mnemo == i_DIVL && !(extra & 0x0400)) {
-				// DIVSL.L/DIVUL.L
+			disasm_lc_mnemo(instrname);
+			pc = ShowEA(NULL, pc, opcode, dp->dreg, dp->dmode, dp->size, instrname, &seaddr2, &actualea_src, safemode);
+			TCHAR *p = instrname + _tcslen(instrname);
+			if (extra & 0x0400)
+				_stprintf(p, _T(",%c%d:%c%d"), disasm_dreg, extra & 7, disasm_dreg, (extra >> 12) & 7);
+			else
+				_stprintf(p, _T(",%c%d"), disasm_dreg, (extra >> 12) & 7);
+		} else if (lookup->mnemo == i_DIVL) {
+			extra = get_disasm_word(pc, bufpc, bufpcsize, 0);
+			add_disasm_word(&pc, &bufpc, &bufpcsize, 2);
+			if (extra & 0x0800) // signed/unsigned
+				instrname[3] = 'S';
+			else
+				instrname[3] = 'U';
+			if (!(extra & 0x0400)) {
+				// DIVS.L/DIVU.L->DIVSL.L/DIVUL.L
 				instrname[8] = 0;
 				instrname[7] = ' ';
 				instrname[6] = instrname[5];
@@ -2093,11 +2128,8 @@ uae_u32 m68k_disasm_2(TCHAR *buf, int bufsize, uaecptr pc, uae_u16 *bufpc, int b
 			}
 			disasm_lc_mnemo(instrname);
 			pc = ShowEA(NULL, pc, opcode, dp->dreg, dp->dmode, dp->size, instrname, &seaddr2, &actualea_src, safemode);
-			p = instrname + _tcslen(instrname);
-			if (extra & 0x0400)
-				_stprintf(p, _T(",%c%d:%c%d"), disasm_dreg, extra & 7, disasm_dreg, (extra >> 12) & 7);
-			else
-				_stprintf(p, _T(",%c%d"), disasm_dreg, (extra >> 12) & 7);
+			TCHAR* p = instrname + _tcslen(instrname);
+			_stprintf(p, _T(",%c%d:%c%d"), disasm_dreg, extra & 7, disasm_dreg, (extra >> 12) & 7);
 		} else if (lookup->mnemo == i_MOVES) {
 			TCHAR *p;
 			add_disasm_word(&pc, &bufpc, &bufpcsize, 2);
@@ -2250,6 +2282,14 @@ uae_u32 m68k_disasm_2(TCHAR *buf, int bufsize, uaecptr pc, uae_u16 *bufpc, int b
 					if (regmask == 1 || regmask == 2 || regmask == 4)
 						_tcscpy(instrname, _T("FMOVE.L "));
 					disasm_lc_mnemo(instrname);
+					int msk = regmask & 2;
+					if (regmask & 1) {
+						msk |= 4;
+					}
+					if (regmask & 4) {
+						msk |= 1;
+					}
+					regmask = msk;
 				}
 				p = instrname + _tcslen(instrname);
 				if (dr) {
@@ -2321,11 +2361,15 @@ uae_u32 m68k_disasm_2(TCHAR *buf, int bufsize, uaecptr pc, uae_u16 *bufpc, int b
 						_stprintf(p, _T(" %s%d"), disasm_fpreg, (extra >> 10) & 7);
 					}
 					p = instrname + _tcslen(instrname);
-					if ((extra & 0x4000) || (((extra >> 7) & 7) != ((extra >> 10) & 7)))
-						_stprintf(p, _T(",%s%d"), disasm_fpreg, (extra >> 7) & 7);
 					if (ins >= 0x30 && ins < 0x38) { // FSINCOS
 						p = instrname + _tcslen(instrname);
 						_stprintf(p, _T(",%s%d"), disasm_fpreg, extra & 7);
+						p = instrname + _tcslen(instrname);
+						_stprintf(p, _T(",%s%d"), disasm_fpreg, (extra >> 7) & 7);
+					} else {
+						if ((extra & 0x4000) || (((extra >> 7) & 7) != ((extra >> 10) & 7))) {
+							_stprintf(p, _T(",%s%d"), disasm_fpreg, (extra >> 7) & 7);
+						}
 					}
 				}
 				if (ins >= 0x40 && currprefs.fpu_model >= 68881 && fpuopcodes[ins]) {
@@ -2541,3 +2585,4 @@ void sm68k_disasm (TCHAR *instrname, TCHAR *instrcode, uaecptr addr, uaecptr *ne
 	if (nextpc)
 		*nextpc = pc;
 }
+#endif

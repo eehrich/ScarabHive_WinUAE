@@ -9,24 +9,14 @@
 #include "sysconfig.h"
 #include "sysdeps.h"
 
+#include "options.h"
+
 #include <windows.h>
-#include <stdlib.h>
-#include <stdarg.h>
-#include <commctrl.h>
-#include <commdlg.h>
-#include <stdio.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <io.h>
-#include <sys/types.h>
 #include <sys/timeb.h>
-#include <sys/utime.h>
 #include <process.h>
 
-#include "options.h"
 #include "posixemu.h"
 #include "threaddep/thread.h"
-#include "filesys.h"
 #include "win32.h"
 
 #include <Avrt.h>
@@ -107,6 +97,11 @@ void uae_sem_init (uae_sem_t * event, int manual_reset, int initial_state)
 void uae_sem_wait (uae_sem_t * event)
 {
 	WaitForSingleObject (*event, INFINITE);
+}
+
+void uae_sem_unpost (uae_sem_t * event)
+{
+	ResetEvent(*event);
 }
 
 void uae_sem_post (uae_sem_t * event)

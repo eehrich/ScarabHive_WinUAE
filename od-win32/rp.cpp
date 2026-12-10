@@ -1,7 +1,4 @@
 
-#include <stdlib.h>
-#include <stdarg.h>
-#include <signal.h>
 
 #include <windows.h>
 
@@ -13,20 +10,15 @@
 #include "options.h"
 #include "uae.h"
 #include "inputdevice.h"
-#include "audio.h"
 #include "sound.h"
 #include "disk.h"
 #include "xwin.h"
 #include "custom.h"
-#include "memory.h"
-#include "newcpu.h"
 #include "picasso96_win.h"
 #include "win32.h"
 #include "win32gfx.h"
 #include "filesys.h"
 #include "savestate.h"
-#include "gfxfilter.h"
-#include "blkdev.h"
 #include "registry.h"
 #include "win32gui.h"
 #include "drawing.h"
@@ -75,6 +67,7 @@ static int hwndset_delay;
 static int sendmouseevents;
 static int mouseevent_x, mouseevent_y, mouseevent_buttons;
 static uae_u64 delayed_refresh;
+static bool interpolation_v102;
 
 static int cando (void)
 {
@@ -172,6 +165,7 @@ static const TCHAR *getmsg (int msg)
 	case RP_IPC_TO_GUEST_EXECUTE: return _T("RP_IPC_TO_GUEST_EXECUTE");
 	case RP_IPC_TO_GUEST_DEVICEWRITEBYTE: return _T("RP_IPC_TO_GUEST_DEVICEWRITEBYTE");
 	case RP_IPC_TO_GUEST_DEVICESETSIGNALS: return _T("RP_IPC_TO_GUEST_DEVICESETSIGNALS");
+	case RP_IPC_TO_GUEST_SCREEN1X: return _T("RP_IPC_TO_GUEST_SCREEN1X");
 	default: return _T("UNKNOWN");
 	}
 }
@@ -392,7 +386,7 @@ static const TCHAR **getcustomeventorder(int *devicetype)
 	return NULL;
 }
 
-static bool port_get_custom (int inputmap_port, TCHAR *out)
+static bool port_get_custom (int inputmap_port, int sub, TCHAR *out)
 {
 	int kb;
 	bool first = true;
@@ -409,7 +403,7 @@ static bool port_get_custom (int inputmap_port, TCHAR *out)
 
 	int devicetype = -1;
 	for (int i = 0; inputdevmode[i * 2]; i++) {
-		if (inputdevmode[i * 2 + 1] == currprefs.jports[inputmap_port].mode) {
+		if (inputdevmode[i * 2 + 1] == currprefs.jports[inputmap_port].jd[sub].mode) {
 			devicetype = inputdevmode[i * 2 + 0];
 			break;
 		}
@@ -472,7 +466,7 @@ int port_insert_custom (int inputmap_port, int devicetype, DWORD flags, const TC
 	kb = inputdevice_get_device_total (IDTYPE_JOYSTICK) + inputdevice_get_device_total (IDTYPE_MOUSE);
 
 	inputdevice_copyconfig (&currprefs, &changed_prefs);
-	inputdevice_compa_prepare_custom (&changed_prefs, inputmap_port, devicetype, true);
+	inputdevice_compa_prepare_custom (&changed_prefs, inputmap_port, 0, devicetype, true);
 	inputdevice_updateconfig (NULL, &changed_prefs);
 	max = inputdevice_get_compatibility_input (&changed_prefs, inputmap_port, &mode, events, &axistable);
 	write_log (_T("custom='%s' max=%d port=%d dt=%d kb=%d kbnum=%d\n"), custom, max, inputmap_port, devicetype, kb, inputdevice_get_device_total (IDTYPE_KEYBOARD));
@@ -560,8 +554,8 @@ static int port_insert (int inputmap_port, int devicetype, DWORD flags, const TC
 	if (devicetype == RP_INPUTDEVICE_JOYSTICK || devicetype == RP_INPUTDEVICE_GAMEPAD || devicetype == RP_INPUTDEVICE_JOYPAD) {
 		if (inputmap_port >= 0 && inputmap_port < 4) {
 			dacttype[inputmap_port] = devicetype;
-			inputdevice_compa_clear(&changed_prefs, inputmap_port);
-			inputdevice_joyport_config(&changed_prefs, _T("none"), NULL, inputmap_port, 0, 0, 0, true);
+			inputdevice_compa_clear(&changed_prefs, inputmap_port, -1);
+			inputdevice_joyport_config(&changed_prefs, _T("none"), NULL, inputmap_port, 0, 0, 0, 0, true);
 			return 1;
 		}
 		return 0;
@@ -570,10 +564,10 @@ static int port_insert (int inputmap_port, int devicetype, DWORD flags, const TC
 	if (inputmap_port < 0 || inputmap_port >= maxjports)
 		return FALSE;
 	
-	inputdevice_compa_clear (&changed_prefs, inputmap_port);
+	inputdevice_compa_clear (&changed_prefs, inputmap_port, -1);
 	
 	if (name[0] == '\0') {
-		inputdevice_joyport_config (&changed_prefs, _T("none"), NULL, inputmap_port, 0, 0, 0, true);
+		inputdevice_joyport_config (&changed_prefs, _T("none"), NULL, inputmap_port, 0, 0, 0, 0, true);
 		return TRUE;
 	}
 	devicetype2 = -1;
@@ -595,11 +589,11 @@ static int port_insert (int inputmap_port, int devicetype, DWORD flags, const TC
 		_stprintf (tmp2, _T("KeyboardLayout%d"), i);
 		if (!_tcscmp (tmp2, name)) {
 			_stprintf (tmp2, _T("kbd%d"), i + 1);
-			ret = inputdevice_joyport_config (&changed_prefs, tmp2, NULL, inputmap_port, devicetype2, 0, 0, true);
+			ret = inputdevice_joyport_config (&changed_prefs, tmp2, NULL, inputmap_port, devicetype2, 0, 0, 0, true);
 			return ret;
 		}
 	}
-	ret = inputdevice_joyport_config (&changed_prefs, name, name, inputmap_port, devicetype2, 0, 1, true);
+	ret = inputdevice_joyport_config (&changed_prefs, name, name, inputmap_port, devicetype2, 0, 1, 0, true);
 	return ret;
 }
 
@@ -692,13 +686,13 @@ static void fixup_size (struct uae_prefs *prefs)
 	if (done)
 		return;
 	done = 1;
-	write_log(_T("fixup_size(%d,%d)\n"), prefs->gfx_xcenter_size, prefs->gfx_ycenter_size);
+	if (log_rp)
+		write_log(_T("fixup_size(%d,%d)\n"), prefs->gfx_xcenter_size, prefs->gfx_ycenter_size);
 	if (prefs->gfx_xcenter_size > 0) {
 		int hres = prefs->gfx_resolution;
 		if (prefs->gf[0].gfx_filter) {
 			if (prefs->gf[0].gfx_filter_horiz_zoom_mult)
 				hres += (int)prefs->gf[0].gfx_filter_horiz_zoom_mult - 1;
-			hres += uaefilters[prefs->gf[0].gfx_filter].intmul - 1;
 		}
 		if (hres > max_horiz_dbl)
 			hres = max_horiz_dbl;
@@ -710,7 +704,6 @@ static void fixup_size (struct uae_prefs *prefs)
 		if (prefs->gf[0].gfx_filter) {
 			if (prefs->gf[0].gfx_filter_vert_zoom_mult)
 				vres += (int)prefs->gf[0].gfx_filter_vert_zoom_mult - 1;
-			vres += uaefilters[prefs->gf[0].gfx_filter].intmul - 1;
 		}
 		if (vres > max_vert_dbl)
 			vres = max_vert_dbl;
@@ -746,6 +739,33 @@ static int shift (int val, int shift)
 	return val;
 }
 
+static void get_wh(int *wp, int *hp)
+{
+	struct AmigaMonitor *mon = &AMonitors[0];
+	int rtg = WIN32GFX_IsPicassoScreen(mon) != 0;
+	int w, h;
+
+	if (rtg) {
+
+		w = picasso96_state[mon->monitor_id].Width;
+		h = picasso96_state[mon->monitor_id].Height;
+
+	} else {
+
+		int rw, rh, rx, ry;
+		get_custom_raw_limits(&rw, &rh, &rx, &ry);
+		w = rw;
+		h = rh;
+
+	}
+
+	*wp = w;
+	*hp = h;
+}
+
+static int gfx_height_original;
+static bool ntsc_extended;
+
 static void get_screenmode (struct RPScreenMode *sm, struct uae_prefs *p, bool getclip)
 {
 	struct AmigaMonitor *mon = &AMonitors[0];
@@ -756,7 +776,8 @@ static void get_screenmode (struct RPScreenMode *sm, struct uae_prefs *p, bool g
 	int totalhdbl = -1, totalvdbl = -1;
 	float hmult, vmult;
 	bool half;
-	bool rtg;
+	int rtg;
+	int scalemode = p->gf[0].gfx_filter_autoscale;
 
 	hres = p->gfx_resolution;
 	vres = p->gfx_vresolution;
@@ -775,8 +796,8 @@ static void get_screenmode (struct RPScreenMode *sm, struct uae_prefs *p, bool g
 		full = p->gfx_apmode[1].gfx_fullscreen;
 		sm->lClipTop = -1;
 		sm->lClipLeft = -1;
-		sm->lClipWidth = -1;//picasso96_state.Width;
-		sm->lClipHeight = -1;//picasso96_state.Height;
+		sm->lClipWidth = -1;
+		sm->lClipHeight = -1;
 
 		for (int i = RP_SCREENMODE_SCALE_MAX_X; i >= RP_SCREENMODE_SCALE_2X; i--) {
 			if (hmult >= (float)i + 0.5) {
@@ -835,8 +856,8 @@ static void get_screenmode (struct RPScreenMode *sm, struct uae_prefs *p, bool g
 			sm->lClipWidth = rw;
 			sm->lClipHeight = rh;
 		} else {
-			sm->lClipLeft = p->gfx_xcenter_pos < 0 ? -1 : p->gfx_xcenter_pos;
-			sm->lClipTop = p->gfx_ycenter_pos < 0 ? -1 : p->gfx_ycenter_pos;
+			sm->lClipLeft = p->gfx_xcenter_pos < MANUAL_SCALE_MIN_RANGE ? -32768 : p->gfx_xcenter_pos;
+			sm->lClipTop = p->gfx_ycenter_pos < MANUAL_SCALE_MIN_RANGE ? -32768 : p->gfx_ycenter_pos;
 			sm->lClipWidth = p->gfx_xcenter_size <= 0 ? -1 : p->gfx_xcenter_size;
 			sm->lClipHeight = p->gfx_ycenter_size <= 0 ? -1 : p->gfx_ycenter_size;
 		}
@@ -844,18 +865,25 @@ static void get_screenmode (struct RPScreenMode *sm, struct uae_prefs *p, bool g
 		if (p->gf[0].gfx_filter_scanlines || p->gfx_pscanlines)
 			m |= RP_SCREENMODE_SCANLINES;
 
-		if (p->gfx_xcenter_pos == 0 && p->gfx_ycenter_pos == 0)
-			cf |= RP_CLIPFLAGS_NOCLIP;
-		else if (p->gf[0].gfx_filter_autoscale == AUTOSCALE_RESIZE || p->gf[0].gfx_filter_autoscale == AUTOSCALE_NORMAL)
+		if (scalemode == AUTOSCALE_RESIZE || scalemode == AUTOSCALE_NORMAL || scalemode == AUTOSCALE_INTEGER_AUTOSCALE)
 			cf |= RP_CLIPFLAGS_AUTOCLIP;
+		else if (p->gfx_xcenter_pos == 0 && p->gfx_ycenter_pos == 0)
+			cf |= RP_CLIPFLAGS_NOCLIP;
 	}
 
 	if (full) {
 		m &= ~RP_SCREENMODE_DISPLAYMASK;
 		m |= p->gfx_apmode[rtg ? APMODE_RTG : APMODE_NATIVE].gfx_display << 8;
 	}
-	if (full > 1)
+	if (full > 1) {
 		m |= RP_SCREENMODE_FULLSCREEN_SHARED;
+	}
+	if (p->gf[rtg].gfx_filter_bilinear) {
+		m |= RP_SCREENMODE_INTERPOLATION;
+	}
+	if (!rtg && p->gfx_ntscpixels) {
+		m |= RP_SCREENMODE_PIXEL_ORIGINAL_RATIO;
+	}
 
 	sm->dwScreenMode = m | (storeflags & (RP_SCREENMODE_SCALING_STRETCH | RP_SCREENMODE_SCALING_SUBPIXEL));
 	sm->lTargetHeight = 0;
@@ -865,14 +893,14 @@ static void get_screenmode (struct RPScreenMode *sm, struct uae_prefs *p, bool g
 		sm->dwScreenMode |= RP_SCREENMODE_SCALE_MAX;
 	} else if ((storeflags & RP_SCREENMODE_SCALEMASK) == RP_SCREENMODE_SCALE_TARGET) {
 		sm->dwScreenMode &= ~RP_SCREENMODE_SCALEMASK;
-		sm->dwScreenMode = RP_SCREENMODE_SCALE_TARGET;
+		sm->dwScreenMode |= RP_SCREENMODE_SCALE_TARGET;
 		sm->lTargetWidth = gm->gfx_size_win.width;
-		sm->lTargetHeight = gm->gfx_size_win.height;
+		sm->lTargetHeight = ntsc_extended && p->gfx_ntscpixels ? gfx_height_original : gm->gfx_size_win.height;
 	}
 	sm->dwClipFlags = cf;
 
 	if (log_rp & 2) {
-		write_log (_T("%sGET_RPSM: hres=%d (%d) vres=%d (%d) full=%d xcpos=%d ycpos=%d w=%d h=%d vm=%d hm=%d half=%d\n"),
+		write_log (_T("%sGET_RPSM: hres=%d (%d) vres=%d (%d) full=%d xcpos=%d ycpos=%d w=%d h=%d vm=%.2f hm=%.2f half=%d\n"),
 			rtg ? _T("RTG ") : _T(""),
 			totalhdbl, hres, totalvdbl, vres, full,
 			p->gfx_xcenter_pos,  p->gfx_ycenter_pos,
@@ -882,6 +910,12 @@ static void get_screenmode (struct RPScreenMode *sm, struct uae_prefs *p, bool g
 			sm->dwScreenMode, sm->lClipLeft, sm->lClipTop, sm->lClipWidth, sm->lClipHeight,
 			totalhdbl, hres, totalvdbl, vres, p->gfx_apmode[APMODE_NATIVE].gfx_display, full);
 	}
+}
+
+static bool interpolation_old(DWORD sm)
+{
+	return ((sm & (RP_SCREENMODE_PIXEL_ORIGINAL_RATIO | RP_SCREENMODE_SCALING_SUBPIXEL | RP_SCREENMODE_SCANLINES)) == 0 &&
+		RP_SCREENMODE_DISPLAY(sm) == 0) ? 0 : 1;
 }
 
 static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
@@ -898,17 +932,14 @@ static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
 	int hres, vres;
 	float hmult = 1, vmult = 1;
 	struct MultiDisplay *disp;
-	bool keepaspect = (sm->dwScreenMode & RP_SCREENMODE_SCALING_SUBPIXEL) && !(sm->dwScreenMode & RP_SCREENMODE_SCALING_STRETCH);
+	bool keepaspect = !(sm->dwScreenMode & RP_SCREENMODE_SCALING_STRETCH);
 	bool stretch = (sm->dwScreenMode & RP_SCREENMODE_SCALING_STRETCH) != 0;
 	bool forcesize = smm == RP_SCREENMODE_SCALE_TARGET && sm->lTargetWidth > 0 && sm->lTargetHeight > 0;
 	bool integerscale = !(sm->dwScreenMode & RP_SCREENMODE_SCALING_SUBPIXEL) && !(sm->dwScreenMode & RP_SCREENMODE_SCALING_STRETCH) && smm >= RP_SCREENMODE_SCALE_TARGET;
 	int width, height;
 	bool half;
 
-//	Sleep(10000);
-//	smm = RP_SCREENMODE_SCALE_4X + 0;
-//	smm_m = smm;
-
+	gfx_height_original = gm->gfx_size_win.height;
 	storeflags = sm->dwScreenMode;
 	minimized = 0;
 	if (display) {
@@ -919,9 +950,13 @@ static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
 		else
 			fs = 1;
 	}
-	p->gf[0].gfx_filter_left_border = 0;
-	p->gf[0].gfx_filter_top_border = 0;
+	p->gf[0].gfx_filter_left_border = -1;
+	p->gf[0].gfx_filter_top_border = -1;
+	p->gf[0].gfx_filter_right_border = 0;
+	p->gf[0].gfx_filter_bottom_border = 0;
 	p->gf[0].gfx_filter_autoscale = AUTOSCALE_CENTER;
+	p->gfx_ntscpixels = false;
+
 	disp = getdisplay(p, 0);
 
 	if (log_rp & 2) {
@@ -990,7 +1025,7 @@ static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
 				vres = max_vert_dbl;
 			}
 
-			if (smm_m > RP_SCREENMODE_SCALE_4X) {
+			if (smm_m > RP_SCREENMODE_SCALE_4X && smm < RP_SCREENMODE_SCALE_TARGET) {
 				xtramult = (smm_m + 1.0f) / 4.0f;
 				hmult *= xtramult;
 				vmult *= xtramult;
@@ -1051,7 +1086,7 @@ static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
 
 	int m = 1;
 	if (fs < 2) {
-		if (smm_m >= RP_SCREENMODE_SCALE_2X) {
+		if (smm_m >= RP_SCREENMODE_SCALE_2X && smm < RP_SCREENMODE_SCALE_TARGET) {
 			m = smm_m - RP_SCREENMODE_SCALE_2X + 2;
 		}
 	}
@@ -1061,16 +1096,33 @@ static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
 
 		int m = 1;
 		if (fs == 2) {
-			p->gf[1].gfx_filter_autoscale = 1;
+			p->gf[GF_RTG].gfx_filter_autoscale = RTG_MODE_SCALE;
 		} else {
-			p->gf[1].gfx_filter_autoscale = 0;
-			if (smm_m >= RP_SCREENMODE_SCALE_2X) {
+			p->gf[GF_RTG].gfx_filter_autoscale = 0;
+			if (smm_m >= RP_SCREENMODE_SCALE_2X && smm < RP_SCREENMODE_SCALE_TARGET) {
 				m = smm_m - RP_SCREENMODE_SCALE_2X + 2;
 			}
 		}
 
+		p->host_rtgallowscaling = false;
+		p->host_rtgscaleaspectratio = keepaspect ? -1 : 0;
+		if (interpolation_v102) {
+			p->gf[GF_RTG].gfx_filter_bilinear = (sm->dwScreenMode & RP_SCREENMODE_INTERPOLATION) != 0;
+		} else {
+			p->gf[GF_RTG].gfx_filter_bilinear = interpolation_old(sm->dwScreenMode);
+		}
+
+		if (integerscale) {
+			p->gf[GF_RTG].gfx_filter_autoscale = RTG_MODE_INTEGER_SCALE;
+		}
 		gm->gfx_size_win.width = vidinfo->width * m;
 		gm->gfx_size_win.height = vidinfo->height * m;
+		if (forcesize && !integerscale) {
+			gm->gfx_size_win.width = sm->lTargetWidth;
+			gm->gfx_size_win.height = sm->lTargetHeight;
+			p->gf[GF_RTG].gfx_filter_autoscale = RTG_MODE_SCALE;
+			p->host_rtgallowscaling = true;
+		}
 
 		hmult = (float)m;
 		vmult = (float)m;
@@ -1084,8 +1136,8 @@ static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
 			p->gf[0].gfx_filter_integerscalelimit = 0;
 			if (sm->dwClipFlags & RP_CLIPFLAGS_AUTOCLIP) {
 				p->gf[0].gfx_filter_autoscale = AUTOSCALE_INTEGER_AUTOSCALE;
-				p->gfx_xcenter_pos = -1;
-				p->gfx_ycenter_pos = -1;
+				p->gfx_xcenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
+				p->gfx_ycenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
 				p->gfx_xcenter_size = -1;
 				p->gfx_ycenter_size = -1;
 			} else {
@@ -1094,48 +1146,84 @@ static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
 					p->gfx_xcenter_size = sm->lClipWidth;
 				if (sm->lClipHeight > 0)
 					p->gfx_ycenter_size = sm->lClipHeight;
+				p->gf[0].gfx_filter_top_border = sm->lClipTop;
+				p->gf[0].gfx_filter_bottom_border = sm->lClipTop + sm->lClipHeight;
+				p->gf[0].gfx_filter_left_border = sm->lClipLeft;
+				p->gf[0].gfx_filter_right_border = p->gf[0].gfx_filter_left_border + sm->lClipWidth;
+				// backwards compatibility fix
+				p->gf[0].gfx_filter_left_border -= 0x38 * 4;
+				p->gf[0].gfx_filter_right_border -= 0x38 * 4;
 			}
 			
 		}
 
-		if (keepaspect) {
-			p->gf[0].gfx_filter_aspect = -1;
-			p->gf[0].gfx_filter_keep_aspect = 1;
-		} else {
-			p->gf[0].gfx_filter_aspect = 0;
-			p->gf[0].gfx_filter_keep_aspect = 0;
-		}
-
 		if (!integerscale) {
 			if (sm->dwClipFlags & RP_CLIPFLAGS_AUTOCLIP) {
-				if (!forcesize)
+				if (!forcesize) {
 					p->gf[0].gfx_filter_autoscale = AUTOSCALE_RESIZE;
-				else
+					if (sm->dwScreenMode & RP_SCREENMODE_PIXEL_ORIGINAL_RATIO) {
+						p->gfx_ntscpixels = true;
+					}
+				} else {
 					p->gf[0].gfx_filter_autoscale = AUTOSCALE_NORMAL;
-				p->gfx_xcenter_pos = -1;
-				p->gfx_ycenter_pos = -1;
+				}
+				p->gfx_xcenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
+				p->gfx_ycenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
 				p->gfx_xcenter_size = -1;
 				p->gfx_ycenter_size = -1;
 			} else if (sm->dwClipFlags & RP_CLIPFLAGS_NOCLIP) {
 				p->gf[0].gfx_filter_autoscale = AUTOSCALE_STATIC_MAX;
-				p->gfx_xcenter_pos = -1;
-				p->gfx_ycenter_pos = -1;
+				p->gfx_xcenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
+				p->gfx_ycenter_pos = MANUAL_SCALE_MIN_RANGE - 1;
 				p->gfx_xcenter_size = -1;
 				p->gfx_ycenter_size = -1;
 				if (!forcesize) {
 					gm->gfx_size_win.width = AMIGA_WIDTH_MAX << currprefs.gfx_resolution;
-					gm->gfx_size_win.height = AMIGA_HEIGHT_MAX << currprefs.gfx_vresolution;;
+					gm->gfx_size_win.height = AMIGA_HEIGHT_MAX << currprefs.gfx_vresolution;
 				}
 			}
 
-			if (sm->lClipWidth > 0)
+			if (sm->lClipWidth > 0) {
 				p->gfx_xcenter_size = sm->lClipWidth;
-			if (sm->lClipHeight > 0)
-				p->gfx_ycenter_size = sm->lClipHeight;
-
-			if ((p->gfx_xcenter_pos >= 0 && p->gfx_ycenter_pos >= 0) || (p->gfx_xcenter_size > 0 && p->gfx_ycenter_size > 0)) {
-				p->gf[0].gfx_filter_autoscale = AUTOSCALE_MANUAL;
 			}
+			if (sm->lClipHeight > 0) {
+				p->gfx_ycenter_size = sm->lClipHeight;
+			}
+
+			gfx_height_original = gm->gfx_size_win.height;
+
+			ntsc_extended = false;
+			if ((p->gfx_xcenter_pos >= MANUAL_SCALE_MIN_RANGE && p->gfx_ycenter_pos >= MANUAL_SCALE_MIN_RANGE) || (p->gfx_xcenter_size > 0 && p->gfx_ycenter_size > 0)) {
+				p->gf[0].gfx_filter_autoscale = AUTOSCALE_MANUAL;
+				if ((sm->dwScreenMode & RP_SCREENMODE_PIXEL_ORIGINAL_RATIO) && currprefs.ntscmode) {
+					int lh;
+					bool isp = ispal(&lh);
+					if (!isp) {
+						float palh = (313 - 25) * 2 + 1.0f;
+						float ntsch = (263 - 20) * 2 + 1.0f;
+						float ll = lh * 2 + 1.0f;
+						if (abs(lh - (263 - 20)) <= 22) {
+							ll = ntsch;
+						}
+						if (abs(lh - (313 - 25)) <= 22) {
+							ll = palh;
+						}
+						gm->gfx_size_win.height = (int)(gm->gfx_size_win.height * palh / ll + 0.5f);
+						ntsc_extended = true;
+					}
+				}
+			}
+		}
+
+		p->gfx_ntscpixels = (sm->dwScreenMode & RP_SCREENMODE_PIXEL_ORIGINAL_RATIO) != 0;
+		if (keepaspect) {
+			p->gf[0].gfx_filter_aspect = ntsc_extended ? 0 : -1;
+			p->gf[0].gfx_filter_keep_autoscale_aspect = ntsc_extended || fs ? 0 : 1;
+			p->gf[0].gfx_filter_aspect_type = 0;
+		} else {
+			p->gf[0].gfx_filter_aspect = 0;
+			p->gf[0].gfx_filter_keep_autoscale_aspect = 0;
+			p->gf[0].gfx_filter_aspect_type = 0;
 		}
 
 		p->gf[0].gfx_filter_horiz_zoom_mult = hmult;
@@ -1154,31 +1242,40 @@ static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
 		if (sm->dwClipFlags & RP_CLIPFLAGS_AUTOCLIP) {
 			p->gf[0].gfx_filter_left_border = -1;
 			p->gf[0].gfx_filter_top_border = -1;
+			p->gf[0].gfx_filter_right_border = -1;
+			p->gf[0].gfx_filter_bottom_border = -1;
 		}
+		if (interpolation_v102) {
+			p->gf[0].gfx_filter_bilinear = (sm->dwScreenMode & RP_SCREENMODE_INTERPOLATION) != 0;
+		} else {
+			p->gf[0].gfx_filter_bilinear = interpolation_old(sm->dwScreenMode);
+		}
+
 	}
 
 	if (log_rp & 2) {
 		write_log(_T("%dx%d %dx%d %dx%d %08x HM=%.1f VM=%.1f\n"),
 			sm->lClipLeft, sm->lClipTop, sm->lClipWidth, sm->lClipHeight, sm->lTargetWidth, sm->lTargetHeight, sm->dwClipFlags, hmult, vmult);
 		if (WIN32GFX_IsPicassoScreen(mon)) {
-			write_log (_T("RTG WW=%d WH=%d FW=%d FH=%d HM=%.1f VM=%.1f\n"),
+			write_log(_T("RTG WW=%d WH=%d FW=%d FH=%d HM=%.1f VM=%.1f\n"),
 				gm->gfx_size_win.width, gm->gfx_size_win.height,
 				gm->gfx_size_fs.width, gm->gfx_size_fs.height,
 				p->rtg_horiz_zoom_mult, p->rtg_vert_zoom_mult);
 		} else {
-			write_log (_T("WW=%d (%d) WH=%d (%d) FW=%d (%d) FH=%d (%d) HM=%.1f VM=%.1f XP=%d YP=%d XS=%d YS=%d AS=%d AR=%d,%d\n"),
+			write_log(_T("WW=%d (%d) WH=%d (%d) FW=%d (%d) FH=%d (%d) HM=%.1f VM=%.1f XP=%d YP=%d XS=%d YS=%d AS=%d AR=%d,%d, N=%d (%d)\n"),
 				gm->gfx_size_win.width, gmc->gfx_size_win.width, gm->gfx_size_win.height, gmc->gfx_size.height,
 				gm->gfx_size_fs.width, gmc->gfx_size_fs.width, gm->gfx_size_fs.height, gmc->gfx_size_fs.height,
 				p->gf[0].gfx_filter_horiz_zoom_mult, p->gf[0].gfx_filter_vert_zoom_mult,
 				p->gfx_xcenter_pos, p->gfx_ycenter_pos,
 				p->gfx_xcenter_size, p->gfx_ycenter_size,
-				p->gf[0].gfx_filter_autoscale, p->gf[0].gfx_filter_aspect, p->gf[0].gfx_filter_keep_aspect);
+				p->gf[0].gfx_filter_autoscale, p->gf[0].gfx_filter_aspect, p->gf[0].gfx_filter_aspect_type,
+				gfx_height_original, p->gfx_ntscpixels);
 		}
 	}
 
 	updatewinfsmode(0, p);
 	hwndset = 0;
-	set_config_changed ();
+	set_config_changed();
 #if 0
 	write_log (_T("AFTER WW=%d (%d) WH=%d (%d) FW=%d (%d) FH=%d (%d) HM=%.1f VM=%.1f XP=%d YP=%d XS=%d YS=%d AS=%d AR=%d,%d\n"),
 		gm->gfx_size_win.width, currprefs.gfx_size_win.width, gm->gfx_size_win.height, currprefs.gfx_size.height,
@@ -1186,7 +1283,7 @@ static void set_screenmode (struct RPScreenMode *sm, struct uae_prefs *p)
 		p->gf[0].gfx_filter_horiz_zoom_mult, p->gf[0].gfx_filter_vert_zoom_mult,
 		p->gfx_xcenter_pos, p->gfx_ycenter_pos,
 		p->gfx_xcenter_size, p->gfx_ycenter_size,
-		p->gf[0].gfx_filter_autoscale, p->gf[0].gfx_filter_aspect, p->gf[0].gfx_filter_keep_aspect);
+		p->gf[0].gfx_filter_autoscale, p->gf[0].gfx_filter_aspect, p->gf[0].gfx_filter_aspect_type);
 	write_log (_T("AFTER W=%d (%d) H=%d (%d)\n"), gm->gfx_size.width, currprefs.gfx_size.width, gm->gfx_size.height, currprefs.gfx_size.height);
 #endif
 }
@@ -1234,7 +1331,7 @@ static int movescreenoverlay(WPARAM wParam, LPARAM lParam)
 	eo.idx = (int)wParam;
 	eo.xpos = LOWORD(lParam);
 	eo.ypos = HIWORD(lParam);
-	int ret = D3D_extoverlay(&eo);
+	int ret = D3D_extoverlay(&eo, 0);
 	if (pause_emulation && D3D_refresh) {
 		D3D_refresh(0);
 		delayed_refresh = 0;
@@ -1251,7 +1348,7 @@ static int deletescreenoverlay(WPARAM wParam)
 	eo.idx = (int)wParam;
 	eo.width = -1;
 	eo.height = -1;
-	return D3D_extoverlay(&eo);
+	return D3D_extoverlay(&eo, 0);
 }
 
 static int screenoverlay(LPCVOID pData)
@@ -1269,7 +1366,7 @@ static int screenoverlay(LPCVOID pData)
 	eo.width = rpo->lWidth;
 	eo.height = rpo->lHeight;
 	eo.data = rpo->btData;
-	return D3D_extoverlay(&eo);
+	return D3D_extoverlay(&eo, 0);
 }
 
 static void dos_execute_callback(uae_u32 id, uae_u32 status, uae_u32 flags, const char *outbuf, void *userdata)
@@ -1368,21 +1465,7 @@ static int screencap(LPCVOID pData, struct AmigaMonitor *mon)
 		if (rpsc->szScreenFiltered[0])
 			ok = screenshotf(0, rpsc->szScreenFiltered, 1, 1, 0, NULL);
 		if (rpsc->szScreenRaw[0]) {
-#if 0
-			struct vidbuf_description *avidinfo = &adisplays[0].gfxvidinfo;
-			struct vidbuffer vb;
-			int w = avidinfo->drawbuffer.inwidth;
-			int h = get_vertical_visible_height(true);
-			allocvidbuffer(0, &vb, w, h, avidinfo->drawbuffer.pixbytes * 8);
-			set_custom_limits(-1, -1, -1, -1);
-			draw_frame(&vb);
-			ok |= screenshotf(0, rpsc->szScreenRaw, 1, 1, 1, &vb);
-			if (log_rp & 2)
-				write_log(_T("Rawscreenshot %dx%d\n"), w, h);
-			freevidbuffer(0, &vb);
-#else
 			ok |= screenshotf(0, rpsc->szScreenRaw, 1, 1, 1, NULL);
-#endif
 		}
 		screenshotmode = ossm;
 		if (log_rp & 2)
@@ -1522,7 +1605,7 @@ static LRESULT CALLBACK RPHostMsgFunction2 (UINT uMessage, WPARAM wParam, LPARAM
 				savestate_initsave (NULL, 0, TRUE, true);
 				return 1;
 			}
-			if (vpos == maxvpos_display_vsync) {
+			if (vpos == vsync_startline + 1) {
 				savestate_initsave (_T(""), 1, TRUE, true);
 				save_state (s, _T("AmigaForever"));
 				ret = 1;
@@ -1551,7 +1634,7 @@ static LRESULT CALLBACK RPHostMsgFunction2 (UINT uMessage, WPARAM wParam, LPARAM
 			int device = LOBYTE(wParam);
 			if (device == RP_DEVICECATEGORY_FLOPPY) {
 				int num = HIBYTE(wParam);
-				if (lParam == RP_DEVICE_READONLY || lParam == RP_DEVICE_READWRITE) {
+				if ((lParam == RP_DEVICE_READONLY || lParam == RP_DEVICE_READWRITE) && num >= 0 && num <= 4) {
 					ret = disk_setwriteprotect (&currprefs, num, currprefs.floppyslots[num].df, lParam == RP_DEVICE_READONLY);
 					if (ret)
 						DISK_reinsert(num);
@@ -1564,8 +1647,17 @@ static LRESULT CALLBACK RPHostMsgFunction2 (UINT uMessage, WPARAM wParam, LPARAM
 	case RP_IPC_TO_GUEST_QUERYSCREENMODE:
 		{
 			screenmode_request = 1;
-			//write_log (_T("RP_IPC_TO_GUEST_QUERYSCREENMODE -> RP_IPC_TO_HOST_SCREENMODE screenmode_request started\n"));
+			write_log (_T("RP_IPC_TO_GUEST_QUERYSCREENMODE -> RP_IPC_TO_HOST_SCREENMODE screenmode_request started\n"));
 			return 1;
+		}
+	case RP_IPC_TO_GUEST_SCREEN1X:
+		{
+			int w = 0, h = 0;
+			get_wh(&w, &h);
+			if (w > 0 && h > 0) {
+				return MAKELONG(w, h);
+			}
+			return MAKELONG(-1, -1);
 		}
 	case RP_IPC_TO_GUEST_GUESTAPIVERSION:
 		{
@@ -1759,9 +1851,7 @@ static void sendfeatures (void)
 	feat = RP_FEATURE_POWERLED | RP_FEATURE_SCREEN1X | RP_FEATURE_FULLSCREEN;
 	feat |= RP_FEATURE_PAUSE | RP_FEATURE_TURBO_CPU | RP_FEATURE_TURBO_FLOPPY | RP_FEATURE_VOLUME | RP_FEATURE_SCREENCAPTURE;
 	feat |= RP_FEATURE_DEVICEREADWRITE;
-	if (currprefs.gfx_api) {
-		feat |= RP_FEATURE_SCREENOVERLAY;
-	}
+	feat |= RP_FEATURE_SCREENOVERLAY;
 	if (WIN32GFX_IsPicassoScreen(mon)) {
 		feat |= RP_FEATURE_SCREEN2X | RP_FEATURE_SCREEN3X | RP_FEATURE_SCREEN4X;
 	} else {
@@ -1802,12 +1892,19 @@ void rp_fixup_options (struct uae_prefs *p)
 {
 	struct monconfig *gm = &p->gfx_monitor[0];
 	struct RPScreenMode sm;
+	LRESULT lr;
 
 	if (!initialized)
 		return;
 
 	write_log (_T("rp_fixup_options(escapekey=%d,escapeholdtime=%d,screenmode=%d,inputmode=%d)\n"),
 		rp_rpescapekey, rp_rpescapeholdtime, rp_screenmode, rp_inputmode);
+
+	if (RPSendMessage(RP_IPC_TO_HOST_HOSTAPIVERSION, 0, 0, NULL, 0, &guestinfo, &lr)) {
+		WORD major = LOWORD(lr);
+		WORD minor = HIWORD(lr);
+		interpolation_v102 = major > 10 || (major == 10 && minor >= 2);
+	}
 
 	sendmouseevents = 0;
 	mouseevent_x = mouseevent_y = 0;
@@ -1828,12 +1925,10 @@ void rp_fixup_options (struct uae_prefs *p)
 
 	changed_prefs.win32_borderless = currprefs.win32_borderless = 1;
 	rp_filter_default = rp_filter = currprefs.gf[0].gfx_filter;
-	if (rp_filter == 0) {
-		rp_filter = UAE_FILTER_NULL;
-		changed_prefs.gf[0].gfx_filter = currprefs.gf[0].gfx_filter = rp_filter;
-	}
 
 	fixup_size (p);
+	currprefs.gfx_ntscpixels = changed_prefs.gfx_ntscpixels = (rp_screenmode & RP_SCREENMODE_PIXEL_ORIGINAL_RATIO) != 0;
+	currprefs.gf[0].gfx_filter_bilinear = changed_prefs.gf[0].gfx_filter_bilinear = (rp_screenmode & RP_SCREENMODE_INTERPOLATION) != 0;
 	get_screenmode (&sm, p, false);
 	sm.dwScreenMode &= ~RP_SCREENMODE_SCALEMASK;
 	sm.dwScreenMode |= rp_screenmode;
@@ -1855,8 +1950,10 @@ void rp_fixup_options (struct uae_prefs *p)
 
 	int parportmask = 0;
 	for (int i = 0; i < 2; i++) {
-		if (p->jports[i + 2].idc.configname[0] || p->jports[i + 2].idc.name[0] || p->jports[i + 2].idc.shortid[0])
-			parportmask |= 1 << i;
+		for (int j = 0; j < MAX_JPORT_DEVS; j++) {
+			if (p->jports[i + 2].jd[j].idc.configname[0] || p->jports[i + 2].jd[j].idc.name[0] || p->jports[i + 2].jd[j].idc.shortid[0])
+				parportmask |= 1 << i;
+		}
 	}
 	if (parportmask) {
 		RPSendMessagex (RP_IPC_TO_HOST_DEVICES, RP_DEVICECATEGORY_MULTITAPPORT, parportmask, NULL, 0, &guestinfo, NULL);
@@ -1935,9 +2032,10 @@ static void rp_device_change (int dev, int num, int mode, bool readonly, const T
 
 void rp_input_change (int num)
 {
-	int j = jsem_isjoy (num, &currprefs);
-	int m = jsem_ismouse (num, &currprefs);
-	int k = jsem_iskbdjoy (num, &currprefs);
+	int sub = 0;
+	int j = jsem_isjoy(num, sub, &currprefs);
+	int m = jsem_ismouse(num, sub, &currprefs);
+	int k = jsem_iskbdjoy(num, &currprefs);
 	TCHAR name[MAX_DPATH];
 	int mode;
 
@@ -1945,8 +2043,8 @@ void rp_input_change (int num)
 		return;
 
 	name[0] = 0;
-	if (JSEM_ISCUSTOM(num, &currprefs)) {
-		port_get_custom (num, name);
+	if (JSEM_ISCUSTOM(num, sub, &currprefs)) {
+		port_get_custom (num, sub, name);
 	} else if (k >= 0) {
 		_stprintf (name, _T("KeyboardLayout%d"), k);
 	} else if (j >= 0) {
@@ -1956,7 +2054,7 @@ void rp_input_change (int num)
 	}
 	mode = RP_INPUTDEVICE_EMPTY;
 	for (int i = 0; inputdevmode[i * 2]; i++) {
-		if (inputdevmode[i * 2 + 1] == currprefs.jports[num].mode) {
+		if (inputdevmode[i * 2 + 1] == currprefs.jports[num].jd[sub].mode) {
 			mode = inputdevmode[i * 2 + 0];
 			break;
 		}
@@ -2213,8 +2311,16 @@ void rp_turbo_floppy (int active)
 
 void rp_set_hwnd_delayed (void)
 {
-	hwndset_delay = 4;
-	//write_log (_T("RP_IPC_TO_HOST_SCREENMODE delay started\n"));
+	struct amigadisplay *ad = &adisplays[0];
+	hwndset_delay = 3;
+	int idx = ad->gf_index;
+	if (currprefs.gf[idx].gfx_filter_autoscale == AUTOSCALE_RESIZE) {
+		hwndset_delay += 10;
+	}
+	if (log_rp && initialized)
+		write_log (_T("RP_IPC_TO_HOST_SCREENMODE delay started (%d)\n"), hwndset_delay);
+
+	screenmode_request = 0;
 }
 
 void rp_set_hwnd (HWND hWnd)
@@ -2224,10 +2330,15 @@ void rp_set_hwnd (HWND hWnd)
 	if (!initialized)
 		return;
 	if (hwndset_delay) {
-		//write_log (_T("RP_IPC_TO_HOST_SCREENMODE, delay=%d\n"), hwndset_delay);
-		return;
+		if (hWnd) {
+			if (log_rp)
+				write_log (_T("RP_IPC_TO_HOST_SCREENMODE, delay=%d\n"), hwndset_delay);
+			return;
+		}
+		hwndset_delay = 0;
 	}
-	//write_log (_T("RP_IPC_TO_HOST_SCREENMODE\n"));
+	if (log_rp)
+		write_log (_T("RP_IPC_TO_HOST_SCREENMODE\n"));
 	guestwindow = hWnd;
 	get_screenmode (&sm, &currprefs, false);
 	if (hWnd != NULL)
@@ -2235,12 +2346,16 @@ void rp_set_hwnd (HWND hWnd)
 	RPSendMessagex (RP_IPC_TO_HOST_SCREENMODE, 0, 0, &sm, sizeof sm, &guestinfo, NULL); 
 }
 
-void rp_screenmode_changed (void)
+void rp_screenmode_changed(void)
 {
-	//write_log (_T("rp_screenmode_changed\n"));
-	if (!screenmode_request) {
+	if (!initialized)
+		return;
+	if (log_rp)
+		write_log (_T("rp_screenmode_changed\n"));
+	if (!screenmode_request && !hwndset_delay) {
 		screenmode_request = 6;
-		//write_log (_T("rp_screenmode_changed -> screenmode_request started\n"));
+		if (log_rp)
+			write_log (_T("rp_screenmode_changed -> screenmode_request started\n"));
 	}
 }
 
@@ -2274,6 +2389,8 @@ void rp_vsync(void)
 		if (x != rp_prev_x || y != rp_prev_y ||
 			w != rp_prev_w || h != rp_prev_h) {
 			screenmode_request = 6;
+			if (log_rp)
+				write_log(_T("screenmode_request = %d\n"), screenmode_request);
 			rp_prev_x = x;
 			rp_prev_y = y;
 			rp_prev_w = w;
@@ -2290,14 +2407,18 @@ void rp_vsync(void)
 	}
 	if (hwndset_delay > 0) {
 		hwndset_delay--;
-		if (hwndset_delay == 0)
+		if (hwndset_delay == 0) {
+			if (log_rp)
+				write_log(_T("rp_set_hwnd delay expired\n"));
 			rp_set_hwnd(mon->hAmigaWnd);
+		}
 	}
 
 	if (screenmode_request) {
 		screenmode_request--;
 		if (screenmode_request == 0) {
-			//write_log (_T("RP_IPC_TO_HOST_SCREENMODE screenmode_request timeout\n"));
+			if (log_rp)
+				write_log (_T("RP_IPC_TO_HOST_SCREENMODE screenmode_request expired\n"));
 			struct RPScreenMode sm = { 0 };
 			get_screenmode (&sm, &currprefs, true);
 			RPSendMessagex (RP_IPC_TO_HOST_SCREENMODE, 0, 0, &sm, sizeof sm, &guestinfo, NULL);
@@ -2470,10 +2591,12 @@ void rp_modemstate(int state)
 	}
 	WPARAM unit = MAKEWORD(RP_DEVICECATEGORY_MODEM, 0);
 	if (state) {
-		write_log(_T("RP: modem open\n"));
+		if (log_rp)
+			write_log(_T("RP: modem open\n"));
 		RPSendMessagex(RP_IPC_TO_HOST_DEVICEOPEN, unit, 0, NULL, 0, &guestinfo, NULL);
 	} else {
-		write_log(_T("RP: modem close\n"));
+		if (log_rp)
+			write_log(_T("RP: modem close\n"));
 		RPSendMessagex(RP_IPC_TO_HOST_DEVICECLOSE, unit, 0, NULL, 0, &guestinfo, NULL);
 	}
 	rp_modemopen = state;
@@ -2505,18 +2628,30 @@ void rp_writeprinter(uae_char *b, int len)
 	WPARAM unit = MAKEWORD(RP_DEVICECATEGORY_PRINTER, 0);
 	if (!b) {
 		if (rp_printeropen) {
-			write_log(_T("RP: printer close\n"));
+			if (log_rp)
+				write_log(_T("RP: printer close\n"));
 			RPSendMessagex(RP_IPC_TO_HOST_DEVICECLOSE, unit, 0, NULL, 0, &guestinfo, NULL);
 		}
 		rp_printeropen = 0;
 		return;
 	}
 	if (!rp_printeropen) {
-		write_log(_T("RP: printer open\n"));
+		if (log_rp)
+			write_log(_T("RP: printer open\n"));
 		RPSendMessagex(RP_IPC_TO_HOST_DEVICEOPEN, unit, 0, NULL, 0, &guestinfo, NULL);
 		rp_printeropen = 1;
 	}
-	RPSendMessagex(RP_IPC_TO_HOST_DEVICEWRITEBYTES, unit, 0, b, len, &guestinfo, NULL);
+	if (len == 1)
+		RPSendMessagex(RP_IPC_TO_HOST_DEVICEWRITEBYTE, unit, (LPARAM)*b & 0xFF, 0, 0, &guestinfo, NULL);
+	else
+		RPSendMessagex(RP_IPC_TO_HOST_DEVICEWRITEBYTES, unit, 0, b, len, &guestinfo, NULL);
+}
+
+void rp_drive_access_error(int error)
+{
+	if (!initialized)
+		return;
+	RPSendMessage(RP_IPC_TO_HOST_STATUS, RP_STATUS_PARTITION_TABLE_WRITE_ERROR, error, NULL, 0, &guestinfo, NULL);
 }
 
 void rp_test(void)
