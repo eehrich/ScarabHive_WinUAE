@@ -16,15 +16,21 @@
 #include "debugmem.h"
 #include "render.h" // AmigaMonitor
 #include "custom.h"
-#include "xwin.h" // xcolnr
+#include "xwin.h"
 #include "drawing.h" // color_entry
 #include "win32.h"
 #include "savestate.h"
+#include "inputdevice.h"
+#include "xwin.h"
+#include "sounddep/sound.h"
 
 extern BITMAPINFO* screenshot_get_bi();
 extern void* screenshot_get_bits();
 extern int screenshot_prepare(int monid, struct vidbuffer* vb);
 extern void vsync_display_render();
+
+// from sound.cpp
+extern void pause_sound();
 
 // from main.cpp
 extern struct uae_prefs currprefs;
@@ -62,6 +68,10 @@ namespace barto_gdbserver {
 	bool is_connected();
 	bool data_available();
 	void disconnect();
+	static void release();
+	static void remove_internal_breakpoints();
+	static void wait_for_trigger();
+	static void arm_breakpoints();
 
 	static bool in_handle_packet = false;
 	struct tracker {
@@ -308,9 +318,36 @@ namespace barto_gdbserver {
 		return true;
 	}
 
+	static bool started = false; // init() has run with the gdbserver on
+
 	bool init() {
-		if(currprefs.debugging_features & (1 << 2)) { // "gdbserver"
-			close();
+		if(!(currprefs.debugging_features & (1 << 2))) { // "gdbserver"
+			if(started) {
+				started = false;
+				release();
+				debugger_state = state::inited;
+				close();
+			}
+			return true;
+		}
+
+		static TCHAR rom[MAX_DPATH];
+		if(_tcscmp(rom, currprefs.romfile)) {
+			remove_internal_breakpoints(); // addresses in the other Kickstart
+			_tcscpy(rom, currprefs.romfile);
+		}
+
+		if(started && (debugger_state != state::inited || gdbsocket == INVALID_SOCKET)) {
+			// WinUAE restarts from its GUI (other model, configuration): the connection and the breakpoints stay and
+			// the Amiga runs on. No warp and no waiting for GDB as at the start: nobody would end either.
+			initialize_memwatch(0);
+			arm_breakpoints(); // uae_quit() has switched the checks off
+		} else {
+			// the start, or a restart before GDB was served: it is still to come
+			const bool restart = started;
+			started = true;
+			if(!restart)
+				close();
 
 			warpmode(1);
 			//cfgfile_modify(-1, _T("cpu_speed max"), 0, nullptr, 0);
@@ -327,12 +364,7 @@ namespace barto_gdbserver {
 			initialize_memwatch(0);
 
 			if(currprefs.debugging_trigger[0]) {
-				// from debug.cpp@process_breakpoint()
-				processptr = 0;
-				xfree(processname);
-				processname = nullptr;
-				processname = ua(currprefs.debugging_trigger);
-				trace_mode = TRACE_CHECKONLY;
+				wait_for_trigger();
 			} else {
 				// savestate debugging
 				baseText = 0;
@@ -340,7 +372,8 @@ namespace barto_gdbserver {
 			}
 
 			// call as early as possible to avoid delays with GDB having to retry to connect...
-			listen();
+			if(!restart)
+				listen();
 		}
 
 		return true;
@@ -358,6 +391,50 @@ namespace barto_gdbserver {
 			FreeAddrInfoW(socketinfo);
 		socketinfo = nullptr;
 		WSACleanup();
+	}
+
+	static void wait_for_trigger() {
+		// from debug.cpp@process_breakpoint()
+		processptr = 0;
+		xfree(processname);
+		processname = ua(currprefs.debugging_trigger);
+		trace_mode = TRACE_CHECKONLY;
+	}
+
+	// start the checks as the end of debug() does, for breakpoints that come (or stay) while the Amiga runs
+	static void arm_breakpoints() {
+		for(const auto& bpn : bpnodes) {
+			if(bpn.enabled && !trace_mode)
+				trace_mode = TRACE_CHECKONLY;
+		}
+		if(trace_mode) {
+			set_special(SPCFLAG_BRK);
+			debugging = -1;
+		}
+	}
+
+	// GDB is gone: nothing may stop the Amiga any more, there is nobody to continue it
+	static void release() {
+		for(auto& bpn : bpnodes)
+			bpn.enabled = 0;
+		for(auto& mwn : mwnodes)
+			mwn.size = 0;
+		if(memwatch_enabled)
+			memwatch_setup();
+		debug_illegal = 0;
+		trace_mode = 0;
+		deactivate_debugger();
+	}
+
+	// while the Amiga stands: the window, WinUAE's own keys (its GUI, reset) and IPC, as in its pause
+	static void pump_messages() {
+		rawinput_alloc(); // debug() has released it, and with it the keys
+		handle_msgpump(true);
+		inputdevice_handle_inputcode();
+		// closing the GUI captures the mouse and turns the sound on
+		if(ismouseactive())
+			setmouseactive(0, 0);
+		pause_sound();
 	}
 
 	void disconnect() {
@@ -458,7 +535,7 @@ namespace barto_gdbserver {
 	void handle_packet() {
 		tracker _;
 		if(data_available()) {
-			char buf[512];
+			char buf[4096]; // PacketSize=512 is hexadecimal: 1298 bytes
 			auto result = recv(gdbconn, buf, sizeof(buf) - 1, 0);
 			if(result > 0) {
 				buf[result] = '\0';
@@ -933,7 +1010,7 @@ namespace barto_gdbserver {
 		if(!is_connected()) {
 			debugger_state = state::inited;
 			close();
-			deactivate_debugger();
+			release();
 		}
 	}
 
@@ -1171,6 +1248,10 @@ start_profile:
 
 		if(debugger_state == state::connected && data_available()) {
 			handle_packet();
+			// after a reset in the GUI the Amiga runs while GDB takes it for stopped: its breakpoints and its continue
+			// come here, not in debug(), which would start the checks for them
+			if(debugger_state == state::connected)
+				arm_breakpoints();
 		}
 	}
 
@@ -1184,6 +1265,18 @@ start_profile:
 	uaecptr AddressError{};
 	uaecptr IllegalError{};
 	std::string KPutCharOutput;
+
+	static void remove_internal_breakpoints() {
+		for(auto addr : { &KPutCharX, &Trap7, &AddressError, &IllegalError }) {
+			for(auto& bpn : bpnodes) {
+				if(*addr && bpn.enabled && bpn.type == BREAKPOINT_REG_PC && bpn.value1 == *addr) {
+					bpn.enabled = 0;
+					break; // GDB may have one of its own there
+				}
+			}
+			*addr = 0;
+		}
+	}
 
 	void output(const char* string) {
 		if(gdbconn != INVALID_SOCKET && !in_handle_packet) {
@@ -1235,6 +1328,12 @@ start_profile:
 	bool debug() {
 		if(!(currprefs.debugging_features & (1 << 2))) // "gdbserver"
 			return false;
+
+		// GDB has disconnected: nobody to wait for (its socket is closed, only a start opens it)
+		if(debugger_state == state::inited && gdbsocket == INVALID_SOCKET) {
+			release();
+			return true;
+		}
 
 		warpmode(0);
 		//cfgfile_modify(-1, _T("warp false"), 0, nullptr, 0);
@@ -1342,6 +1441,14 @@ start_profile:
 			}
 			barto_log("GDBSERVER: Waiting for connection...\n");
 			while(!is_connected()) {
+				pump_messages();
+				if(quit_program) { // reset or quit in the window; after a reset it waits for GDB again
+					if(currprefs.debugging_trigger[0]) {
+						remove_internal_breakpoints();
+						wait_for_trigger();
+					}
+					return true;
+				}
 				barto_log(".");
 				Sleep(100);
 			}
@@ -1433,11 +1540,11 @@ send_response:
 		// debugger active
 		while(debugger_state == state::debugging) {
 			handle_packet();
-
-			MSG msg{};
-			while(PeekMessage(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
-				TranslateMessage(&msg);
-				DispatchMessage(&msg);
+			pump_messages();
+			if(quit_program && debugger_state == state::debugging) {
+				// reset, restart or quit in the window while GDB holds the Amiga: do it, as if GDB had continued
+				debugger_state = state::connected;
+				deactivate_debugger();
 			}
 			Sleep(1);
 		}

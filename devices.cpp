@@ -436,7 +436,6 @@ void virtualdevice_free(void)
 	inputdevice_close();
 	DISK_free();
 	dump_counts();
-	barto_gdbserver::close();
 #ifdef SERIAL_PORT
 	serial_exit();
 #endif

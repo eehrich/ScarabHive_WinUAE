@@ -29,6 +29,7 @@
 #include "inputdevice.h"
 #include "keybuf.h"
 #include "gui.h"
+#include "barto_gdbserver.h"
 #include "target_main.h"
 #include "zfile.h"
 #include "autoconf.h"
@@ -1588,6 +1589,7 @@ void real_main (int argc, TCHAR **argv)
 		leave_program ();
 		quit_program = 0;
 	}
+	barto_gdbserver::close(); // BARTO: not in virtualdevice_free: GDB stays connected over a restart
 	zfile_exit ();
 }
 

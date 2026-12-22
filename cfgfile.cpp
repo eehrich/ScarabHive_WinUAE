@@ -2089,6 +2089,8 @@ void cfgfile_save_options (struct zfile *f, struct uae_prefs *p, int type)
 	cfgfile_write_bool (f, _T("use_debugger"), p->start_debugger);
 	cfgfile_write_multichoice(f, _T("debugging_features"), debugfeatures, p->debugging_features);
 	cfgfile_dwrite_str(f, _T("debugging_options"), p->debugging_options);
+	if (p->debugging_features & (1 << 2)) // BARTO "gdbserver": an empty trigger (stop at the reset) is not the default
+		cfgfile_write_str(f, _T("debugging_trigger"), p->debugging_trigger);
 	if (p->debugging_port > 0 && p->debugging_port != 2345)
 		cfgfile_dwrite(f, _T("debugging_port"), _T("%d"), p->debugging_port);
 #ifdef GDBSERVER
@@ -6646,6 +6648,8 @@ static int cfgfile_parse_hardware (struct uae_prefs *p, const TCHAR *option, TCH
 			if (model >= 0) {
 				int config = _tstol (tmpp);
 				built_in_prefs (p, model, config, 0, 0);
+				// BARTO: here, not in buildin_default_prefs: a model picked in the GUI keeps the debugger's settings
+				_tcscpy(p->debugging_trigger, _T(":runme.exe"));
 			}
 		}
 		return 1;
@@ -9070,8 +9074,6 @@ static void buildin_default_prefs (struct uae_prefs *p)
 	p->mountitems = 0;
 
 	p->debug_mem = false;
-	_tcscpy(p->debugging_trigger, _T(":runme.exe"));
-	p->debugging_port = 2345;
 #ifdef GDBSERVER
 	p->gdb_port = 2345;
 #endif
