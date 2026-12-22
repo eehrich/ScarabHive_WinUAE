@@ -111,19 +111,22 @@ static int listenIPC (void *vipc)
 	ipc->ol.hEvent = ipc->olevent;
 	if (ConnectNamedPipe(ipc->hipc, &ipc->ol)) {
 		write_log (_T("IPC: ConnectNamedPipe init failed, err=%d\n"), GetLastError());
-		closeIPC(ipc);
 		return 0;
 	}
 	err = GetLastError();
+	if (err == ERROR_NO_DATA) {
+		// a client came and went before we listened
+		DisconnectNamedPipe(ipc->hipc);
+		ConnectNamedPipe(ipc->hipc, &ipc->ol);
+		err = GetLastError();
+	}
 	if (err == ERROR_PIPE_CONNECTED) {
-		if (SetEvent(ipc->olevent)) {
+		if (!SetEvent(ipc->olevent)) {
 			write_log (_T("IPC: ConnectNamedPipe SetEvent failed, err=%d\n"), GetLastError());
-			closeIPC(ipc);
 			return 0;
 		}
 	} else if (err != ERROR_IO_PENDING) {
 		write_log (_T("IPC: ConnectNamedPipe failed, err=%d\n"), err);
-		closeIPC(ipc);
 		return 0;
 	}
 	return 1;
@@ -143,6 +146,7 @@ static void disconnectIPC (void *vipc)
 static void resetIPC (void *vipc)
 {
 	struct uaeipc *ipc = (struct uaeipc*)vipc;
+	ipc->connected = TRUE; // also a client that left without a word has to be disconnected before the next can come
 	disconnectIPC (ipc);
 	listenIPC (ipc);
 }

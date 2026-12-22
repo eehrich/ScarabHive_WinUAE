@@ -5,6 +5,8 @@
 #include <thread>
 #include <vector>
 #include <array>
+#include <deque>
+#include <mutex>
 #include <string>
 
 #include "options.h"
@@ -19,6 +21,7 @@
 #include "xwin.h"
 #include "drawing.h" // color_entry
 #include "win32.h"
+#include "uaeipc.h"
 #include "savestate.h"
 #include "inputdevice.h"
 #include "xwin.h"
@@ -73,7 +76,7 @@ namespace barto_gdbserver {
 	static void wait_for_trigger();
 	static void arm_breakpoints();
 
-	static bool in_handle_packet = false;
+	static thread_local bool in_handle_packet = false; // other threads log too
 	struct tracker {
 		tracker() { backup = in_handle_packet; in_handle_packet = true; }
 		~tracker() { in_handle_packet = backup; }
@@ -224,6 +227,29 @@ namespace barto_gdbserver {
 
 	state debugger_state{ state::inited };
 
+	// GDB takes console output ("O" packets) only while it waits for a stop or for a monitor command's answer. At any
+	// other time it would read the packet as the answer to its next command ("Invalid hex digit 79"): the output is
+	// held until GDB waits again.
+	static bool gdb_waits = false;
+	static std::deque<std::string> held_output; // as logged, one packet each: a client tells them apart by their prefix
+	static size_t held_output_size = 0, held_output_lost = 0;
+	static constexpr size_t HELD_OUTPUT_MAX = 256 * 1024;
+	static std::mutex output_mutex; // for the above, and so that no output follows the packet that ends GDB's wait
+
+	// before the packet that ends the wait is sent
+	static void gdb_stops_waiting() {
+		std::lock_guard<std::mutex> lock(output_mutex);
+		gdb_waits = false;
+	}
+
+	// GDB is gone, and what it was to get
+	static void forget_output() {
+		std::lock_guard<std::mutex> lock(output_mutex);
+		gdb_waits = false;
+		held_output.clear();
+		held_output_size = held_output_lost = 0;
+	}
+
 	bool is_connected() {
 		socklen_t sa_len = sizeof(SOCKADDR_INET);
 		if(gdbsocket == INVALID_SOCKET)
@@ -346,8 +372,13 @@ namespace barto_gdbserver {
 			// the start, or a restart before GDB was served: it is still to come
 			const bool restart = started;
 			started = true;
-			if(!restart)
+			if(!restart) {
 				close();
+				// the IPC pipe is named after the process: whoever started this emulator finds it without knocking on
+				// every other WinUAE's, and the user's own keeps the plain name
+				closeIPC(globalipc);
+				globalipc = createIPC((_T("WinUAE_gdb_") + std::to_wstring(GetCurrentProcessId())).c_str(), 0);
+			}
 
 			warpmode(1);
 			//cfgfile_modify(-1, _T("cpu_speed max"), 0, nullptr, 0);
@@ -384,6 +415,7 @@ namespace barto_gdbserver {
 		if(gdbconn != INVALID_SOCKET)
 			closesocket(gdbconn);
 		gdbconn = INVALID_SOCKET;
+		forget_output();
 		if(gdbsocket != INVALID_SOCKET)
 			closesocket(gdbsocket);
 		gdbsocket = INVALID_SOCKET;
@@ -442,6 +474,7 @@ namespace barto_gdbserver {
 			return;
 		closesocket(gdbconn);
 		gdbconn = INVALID_SOCKET;
+		forget_output();
 		barto_log(_T("GDBSERVER: disconnect\n"));
 	}
 
@@ -532,6 +565,25 @@ namespace barto_gdbserver {
 		}
 	}
 
+	static void send_output(const std::string& text) {
+		std::string response = "$O";
+		for(const auto& ch : text)
+			response += hex8(ch);
+		send_response(response);
+	}
+
+	// GDB was told to wait: what was logged while it did not comes first
+	static void gdb_starts_waiting() {
+		std::lock_guard<std::mutex> lock(output_mutex);
+		gdb_waits = true;
+		if(held_output_lost)
+			send_output("GDBSERVER: " + std::to_string(held_output_lost) + " outputs lost while GDB did not wait\n");
+		for(const auto& text : held_output)
+			send_output(text);
+		held_output.clear();
+		held_output_size = held_output_lost = 0;
+	}
+
 	void handle_packet() {
 		tracker _;
 		if(data_available()) {
@@ -554,6 +606,7 @@ namespace barto_gdbserver {
 					ack = "+";
 					response = "$";
 					response += "S05"; // SIGTRAP
+					gdb_stops_waiting();
 					debugger_state = state::debugging;
 					activate_debugger();
 				} else if(!request.empty() && request[0] == '$') {
@@ -709,6 +762,7 @@ namespace barto_gdbserver {
 
 										if(!profile_outname.empty()) {
 											send_ack(ack);
+											gdb_starts_waiting();
 											profile_frame_count = 0;
 											debugger_state = state::profile;
 											deactivate_debugger();
@@ -789,6 +843,7 @@ namespace barto_gdbserver {
 											exception_debugging = 1;
 											debugger_state = state::connected;
 											send_ack(ack);
+											gdb_starts_waiting();
 											return;
 										} else if(action == "c") { // continue
 											debugger_state = state::connected;
@@ -799,6 +854,7 @@ namespace barto_gdbserver {
 											//SetForegroundWindow(AMonitors[0].hAmigaWnd);
 											//setmouseactive(0, 2);
 											send_ack(ack);
+											gdb_starts_waiting();
 											return;
 										} else if(action[0] == 'r') { // keep stepping in range
 											auto comma = action.find(',', 3);
@@ -810,6 +866,7 @@ namespace barto_gdbserver {
 												trace_param[1] = end;
 												debugger_state = state::connected;
 												send_ack(ack);
+												gdb_starts_waiting();
 												return;
 											}
 										} else {
@@ -1044,6 +1101,7 @@ start_profile:
 			if(profile_frame_count == 0) {
 				profile_outfile = fopen(profile_outname.c_str(), "wb");
 				if(!profile_outfile) {
+					gdb_stops_waiting();
 					send_response("$E01");
 					debugger_state = state::debugging;
 					activate_debugger();
@@ -1236,6 +1294,7 @@ start_profile:
 
 			if(profile_frame_count == profile_num_frames) {
 				fclose(profile_outfile);
+				gdb_stops_waiting();
 				send_response("$OK");
 
 				debugger_state = state::debugging;
@@ -1280,10 +1339,18 @@ start_profile:
 
 	void output(const char* string) {
 		if(gdbconn != INVALID_SOCKET && !in_handle_packet) {
-			std::string response = "$O";
-			while(*string)
-				response += hex8(*string++);
-			send_response(response);
+			std::lock_guard<std::mutex> lock(output_mutex);
+			if(gdb_waits) {
+				send_output(string);
+				return;
+			}
+			held_output.emplace_back(string);
+			held_output_size += held_output.back().size();
+			while(held_output_size > HELD_OUTPUT_MAX) {
+				held_output_size -= held_output.front().size();
+				held_output.pop_front();
+				held_output_lost++;
+			}
 		}
 	}
 
@@ -1308,7 +1375,7 @@ start_profile:
 		char buffer[16*1024];
 		va_list parms;
 		va_start(parms, format);
-		vsprintf(buffer, format, parms);
+		_vsnprintf_s(buffer, _TRUNCATE, format, parms);
 		OutputDebugStringA(buffer);
 		output(buffer);
 		va_end(parms);
@@ -1318,7 +1385,7 @@ start_profile:
 		wchar_t buffer[16*1024];
 		va_list parms;
 		va_start(parms, format);
-		vswprintf(buffer, format, parms);
+		_vsnwprintf_s(buffer, _TRUNCATE, format, parms);
 		OutputDebugStringW(buffer);
 		output(string_to_utf8(buffer).c_str());
 		va_end(parms);
@@ -1468,10 +1535,7 @@ start_profile:
 				auto ascii = static_cast<uint8_t>(m68k_dreg(regs, 0));
 				KPutCharOutput += ascii;
 				if(ascii == '\0') {
-					std::string response = "$O";
-					for(const auto& ch : KPutCharOutput)
-						response += hex8(ch);
-					send_response(response);
+					output(KPutCharOutput.c_str());
 					KPutCharOutput.clear();
 				}
 				deactivate_debugger();
@@ -1532,6 +1596,7 @@ start_profile:
 				}
 			}
 send_response:
+			gdb_stops_waiting();
 			send_response("$" + response);
 			trace_mode = 0;
 			debugger_state = state::debugging;

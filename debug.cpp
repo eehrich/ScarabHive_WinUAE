@@ -127,7 +127,8 @@ void deactivate_debugger (void)
 	processname = NULL;
 	debugmem_enable();
 	debug_pc = 0xffffffff;
-	keybuf_ignore_next_release();
+	if (!(currprefs.debugging_features & (1 << 2))) // BARTO: the key was typed into WinUAE's console, GDB has none
+		keybuf_ignore_next_release();
 	deactivate_console();
 }
 
